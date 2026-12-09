@@ -276,10 +276,18 @@ fn kerchunk_inline_payloads_obey_max_chunk_bytes() {
         block_on(store.get_range("a/0", 0, 16)),
         Err(VirtualStoreError::ChunkTooLarge { .. })
     ));
-    assert_eq!(
-        block_on(store.get_range("a/0", 0, 4)).unwrap(),
-        Some(b"0123".to_vec())
-    );
+    // Oversized inline payloads are refused before being cloned, even for small range reads.
+    assert!(matches!(
+        block_on(store.get_range("a/0", 0, 4)),
+        Err(VirtualStoreError::ChunkTooLarge { .. })
+    ));
+    let dup = vec!["a/0".to_string(); 64];
+    assert!(matches!(
+        block_on(crate::store::VirtualChunkResolver::resolve_chunks(
+            &store, &dup
+        )),
+        Err(VirtualStoreError::ChunkTooLarge { .. })
+    ));
     assert!(matches!(
         block_on(store.get_ranges_for_key("a/0", &[(0, 16)])),
         Err(VirtualStoreError::ChunkTooLarge { .. })

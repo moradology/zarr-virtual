@@ -276,31 +276,50 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChunkLocation>, VirtualStoreError>> {
         let trimmed = key.trim_start_matches('/');
-        let loc = self.refs.get(trimmed).cloned();
-        Box::pin(async move { Ok(loc) })
+        let loc = self.clone_location_capped(trimmed, key);
+        Box::pin(async move { loc })
     }
 
     fn resolve_chunks<'a>(
         &'a self,
         keys: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, VirtualStoreError>> {
-        let out: Vec<Option<ChunkLocation>> = keys
+        let out: Result<Vec<Option<ChunkLocation>>, VirtualStoreError> = keys
             .iter()
-            .map(|k| self.refs.get(k.trim_start_matches('/')).cloned())
+            .map(|k| self.clone_location_capped(k.trim_start_matches('/'), k))
             .collect();
-        Box::pin(async move { Ok(out) })
+        Box::pin(async move { out })
     }
 }
 
 impl<S: ZarrStore> KerchunkStore<S> {
-    fn resolve_target(&self, trimmed: &str) -> Option<ChunkTarget> {
-        if let Some(loc) = self.refs.get(trimmed) {
-            return Some(ChunkTarget::from(loc.clone()));
+    /// Clone the location for `trimmed`, refusing an inline payload over the read cap *before*
+    /// copying it, so oversized inline keys never allocate per request.
+    fn clone_location_capped(
+        &self,
+        trimmed: &str,
+        logical_key: &str,
+    ) -> Result<Option<ChunkLocation>, VirtualStoreError> {
+        match self.refs.get(trimmed) {
+            Some(ChunkLocation::Inline(b)) if b.len() > self.config.max_chunk_bytes => {
+                Err(VirtualStoreError::ChunkTooLarge {
+                    chunk_key: logical_key.to_string(),
+                    bytes: b.len(),
+                    cap: self.config.max_chunk_bytes,
+                })
+            }
+            other => Ok(other.cloned()),
+        }
+    }
+
+    fn resolve_target(&self, trimmed: &str) -> Result<Option<ChunkTarget>, VirtualStoreError> {
+        if let Some(loc) = self.clone_location_capped(trimmed, trimmed)? {
+            return Ok(Some(ChunkTarget::from(loc)));
         }
         if trimmed == ".zmetadata" {
-            return self.synthesize_v2_consolidated().map(ChunkTarget::Inline);
+            return Ok(self.synthesize_v2_consolidated().map(ChunkTarget::Inline));
         }
-        None
+        Ok(None)
     }
 
     fn prepare_read<'a>(
@@ -313,7 +332,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
     ) {
         let trimmed = key.trim_start_matches('/');
         let target = self.resolve_target(trimmed);
-        (&self.inner, trimmed, std::future::ready(Ok(target)))
+        (&self.inner, trimmed, std::future::ready(target))
     }
 }
 
