@@ -169,6 +169,8 @@ pub fn targets_private_network(uri: &str) -> bool {
     let Some(host) = http_host(uri) else {
         return false;
     };
+    let host = percent_decode_host(&host);
+    let host = host.trim_end_matches('.');
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
@@ -178,11 +180,10 @@ pub fn targets_private_network(uri: &str) -> bool {
     {
         return true;
     }
-    let host = percent_decode_host(&host);
     if let Ok(v6) = host.parse::<Ipv6Addr>() {
         return is_private_network_addr(IpAddr::V6(v6));
     }
-    match parse_whatwg_ipv4(&host) {
+    match parse_whatwg_ipv4(host) {
         Some(v4) => is_private_network_addr(IpAddr::V4(v4)),
         None => false,
     }

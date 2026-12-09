@@ -378,3 +378,17 @@ fn zero_length_ranges_agree_across_read_paths_without_backend_reads() {
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn percent_encoded_denied_hostnames_are_forbidden() {
+    use crate::policy::authorize_endpoint;
+    let cfg = VirtualStoreConfig::default();
+    for u in [
+        "http://local%68ost/x",
+        "http://%6cocalhost:8080/x",
+        "http://metadata.google.%69nternal/x",
+        "http://foo.local%68ost/x",
+    ] {
+        assert!(authorize_endpoint(&cfg, true, u).is_err(), "{u}");
+    }
+}
