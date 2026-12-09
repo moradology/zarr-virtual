@@ -1,0 +1,435 @@
+//! Test-only builders that write Icechunk snapshot / manifest / repo files.
+
+use crate::icechunk::{
+    COMP_NONE, COMP_ZSTD, FILE_TYPE_MANIFEST, FILE_TYPE_REPO, FILE_TYPE_SNAPSHOT, HEADER_LEN,
+    ICECHUNK_MAGIC, IMPL_NAME_LEN,
+};
+
+/// Field value for [`FbBuilder::push_table`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FbField<'a> {
+    /// Inline `u8` scalar.
+    U8(u8),
+    /// Inline `u64` scalar.
+    U64(u64),
+    /// Arbitrary inline bytes (scalar or fixed-size struct).
+    Inline(&'a [u8]),
+    /// Indirect `uoffset` targeting a previously pushed table, string, or vector.
+    Offset(usize),
+}
+
+/// Minimal bottom-up FlatBuffers encoder (bytes written right-to-left and reversed on [`Self::finish`]).
+///
+/// Returned offsets represent byte distances from the end of the buffer and are passed back into
+/// [`FbField::Offset`] or [`Self::push_offset_vec`] when constructing parent tables or vectors.
+#[derive(Debug, Default)]
+pub(crate) struct FbBuilder {
+    buf: Vec<u8>,
+}
+
+impl FbBuilder {
+    /// Create a new empty FlatBuffers builder.
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn cur_off(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn align(&mut self, a: usize) {
+        while !self.buf.len().is_multiple_of(a) {
+            self.buf.push(0);
+        }
+    }
+
+    fn write_bytes_rev(&mut self, b: &[u8]) {
+        self.buf.extend(b.iter().rev().copied());
+    }
+
+    fn pad_to_align_after(&mut self, payload_len: usize, align: usize) {
+        let rem = (self.buf.len() + payload_len) % align;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (align - rem), 0);
+        }
+    }
+
+    /// Push a NUL-terminated raw byte string (allowing arbitrary non-UTF-8 test bytes) and return its offset.
+    pub(crate) fn push_str_raw(&mut self, bytes: &[u8]) -> usize {
+        self.pad_to_align_after(bytes.len() + 1, 4);
+        self.buf.push(0);
+        self.write_bytes_rev(bytes);
+        self.write_bytes_rev(&(bytes.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a NUL-terminated UTF-8 string and return its offset.
+    pub(crate) fn push_str(&mut self, s: &str) -> usize {
+        self.push_str_raw(s.as_bytes())
+    }
+
+    /// Push a byte vector and return its offset.
+    pub(crate) fn push_bytes(&mut self, b: &[u8]) -> usize {
+        self.pad_to_align_after(b.len(), 4);
+        self.write_bytes_rev(b);
+        self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a `u32` vector and return its offset.
+    pub(crate) fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
+        self.align(4);
+        for v in vals.iter().rev() {
+            self.write_bytes_rev(&v.to_le_bytes());
+        }
+        self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a vector of inline fixed-size structs and return its offset.
+    pub(crate) fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
+        self.align(4);
+        for it in items.iter().rev() {
+            self.write_bytes_rev(it);
+        }
+        self.write_bytes_rev(&(items.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a vector of indirect offsets (tables or strings) and return its offset.
+    pub(crate) fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
+        self.align(4);
+        for &t in targets.iter().rev() {
+            let elem_off = self.cur_off() + 4;
+            let rel = (elem_off - t) as u32;
+            self.write_bytes_rev(&rel.to_le_bytes());
+        }
+        self.write_bytes_rev(&(targets.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a table with `num_slots` 0-based vtable slots and return its offset.
+    pub(crate) fn push_table(
+        &mut self,
+        num_slots: usize,
+        fields: &[(usize, FbField<'_>)],
+    ) -> usize {
+        let mut slot_voffs = vec![0u16; num_slots];
+        let mut body = Vec::<u8>::new();
+        let mut offset_patches: Vec<(usize, usize)> = Vec::new();
+        let mut cur_rel = 4usize;
+
+        for &(slot, field) in fields {
+            let align = match field {
+                FbField::U8(_) => 1,
+                FbField::Offset(_) => 4,
+                FbField::U64(_) => 8,
+                FbField::Inline(b) if b.len() >= 8 => 8,
+                FbField::Inline(b) if b.len() >= 4 => 4,
+                FbField::Inline(_) => 1,
+            };
+            let padded = cur_rel.div_ceil(align) * align;
+            body.resize(body.len() + (padded - cur_rel), 0);
+            cur_rel = padded;
+            slot_voffs[slot] = cur_rel as u16;
+            match field {
+                FbField::U8(v) => {
+                    body.push(v);
+                    cur_rel += 1;
+                }
+                FbField::U64(v) => {
+                    body.extend_from_slice(&v.to_le_bytes());
+                    cur_rel += 8;
+                }
+                FbField::Inline(b) => {
+                    body.extend_from_slice(b);
+                    cur_rel += b.len();
+                }
+                FbField::Offset(target) => {
+                    offset_patches.push((cur_rel, target));
+                    body.extend_from_slice(&0u32.to_le_bytes());
+                    cur_rel += 4;
+                }
+            }
+        }
+
+        self.align(8);
+        let tbl_len = 4 + body.len();
+        let tbl_start = self.cur_off() + tbl_len;
+        for (rel_off, target) in offset_patches {
+            let field_off = tbl_start - rel_off;
+            let uoff = (field_off - target) as u32;
+            body[rel_off - 4..rel_off].copy_from_slice(&uoff.to_le_bytes());
+        }
+        self.write_bytes_rev(&body);
+        let vtable_len = (4 + num_slots * 2) as u16;
+        self.write_bytes_rev(&(vtable_len as i32).to_le_bytes());
+        let tbl_pos = self.cur_off();
+
+        let mut vt = Vec::with_capacity(vtable_len as usize);
+        vt.extend_from_slice(&vtable_len.to_le_bytes());
+        vt.extend_from_slice(&(tbl_len as u16).to_le_bytes());
+        for s in slot_voffs {
+            vt.extend_from_slice(&s.to_le_bytes());
+        }
+        self.write_bytes_rev(&vt);
+        tbl_pos
+    }
+
+    /// Finalize the buffer with `root` as the root table offset.
+    pub(crate) fn finish(mut self, root: usize) -> Vec<u8> {
+        let root_uoff = (self.cur_off() + 4 - root) as u32;
+        self.write_bytes_rev(&root_uoff.to_le_bytes());
+        self.buf.reverse();
+        self.buf
+    }
+}
+
+/// Chunk reference entry for [`build_icechunk_manifest`].
+#[derive(Debug, Clone)]
+pub(crate) enum IcechunkTestChunk {
+    /// Inline chunk payload stored directly in the manifest.
+    Inline(Vec<u32>, Vec<u8>),
+    /// Native chunk object stored under `chunks/<crockford-id>`.
+    Native(Vec<u32>, [u8; 12], u64, u64),
+    /// Virtual chunk reference pointing at an external URI + byte range.
+    Virtual(Vec<u32>, String, u64, u64),
+}
+
+/// Manifest reference entry for [`IcechunkArraySpec`]: `(manifest_id, chunk_index_ranges)`.
+pub(crate) type IcechunkManifestRef = ([u8; 12], Vec<(u32, u32)>);
+
+/// Array node specification for [`build_icechunk_snapshot`].
+#[derive(Debug, Clone)]
+pub(crate) struct IcechunkArraySpec {
+    /// 8-byte Icechunk node identifier.
+    pub(crate) node_id: [u8; 8],
+    /// Leading-slash path within the repository (e.g. `"/elev"`).
+    pub(crate) path: String,
+    /// Raw Zarr v3 `zarr.json` user-data payload.
+    pub(crate) zarr_json: Vec<u8>,
+    /// Per-axis `(array_len, num_chunks)` pairs.
+    pub(crate) shape: Vec<(u64, u32)>,
+    /// Per-axis dimension names.
+    pub(crate) dim_names: Vec<String>,
+    /// Manifest references covering this array's chunk grid.
+    pub(crate) manifests: Vec<IcechunkManifestRef>,
+}
+
+/// Wrap a FlatBuffers payload in an Icechunk v1 binary header (with optional zstd compression).
+pub(crate) fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
+    out.extend_from_slice(ICECHUNK_MAGIC);
+    let mut impl_name = [b' '; IMPL_NAME_LEN];
+    let tag = b"zarr-virtual-test-1.0";
+    impl_name[..tag.len()].copy_from_slice(tag);
+    out.extend_from_slice(&impl_name);
+    out.push(1); // spec_version = V1
+    out.push(file_type);
+    out.push(if zstd { COMP_ZSTD } else { COMP_NONE });
+    if zstd {
+        out.extend_from_slice(&ruzstd::encoding::compress_to_vec(
+            fb_payload,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ));
+    } else {
+        out.extend_from_slice(fb_payload);
+    }
+    out
+}
+
+/// Build an Icechunk binary manifest containing one or more `(node_id, chunks)` entries.
+pub(crate) fn build_icechunk_manifest(
+    id: [u8; 12],
+    arrays: &[([u8; 8], &[IcechunkTestChunk])],
+) -> Vec<u8> {
+    let mut fb = FbBuilder::new();
+    let arr_tabs: Vec<usize> = arrays
+        .iter()
+        .map(|(node_id, chunks)| {
+            let cref_tabs: Vec<usize> = chunks
+                .iter()
+                .map(|ch| match ch {
+                    IcechunkTestChunk::Inline(idx, data) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let dp = fb.push_bytes(data);
+                        fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
+                    }
+                    IcechunkTestChunk::Native(idx, cid, off, len) => {
+                        let ip = fb.push_u32_vec(idx);
+                        fb.push_table(
+                            5,
+                            &[
+                                (0, FbField::Offset(ip)),
+                                (2, FbField::U64(*off)),
+                                (3, FbField::U64(*len)),
+                                (4, FbField::Inline(cid)),
+                            ],
+                        )
+                    }
+                    IcechunkTestChunk::Virtual(idx, loc, off, len) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let lp = fb.push_str(loc);
+                        fb.push_table(
+                            6,
+                            &[
+                                (0, FbField::Offset(ip)),
+                                (2, FbField::U64(*off)),
+                                (3, FbField::U64(*len)),
+                                (5, FbField::Offset(lp)),
+                            ],
+                        )
+                    }
+                })
+                .collect();
+            let crefs_vec = fb.push_offset_vec(&cref_tabs);
+            fb.push_table(
+                2,
+                &[
+                    (0, FbField::Inline(node_id)),
+                    (1, FbField::Offset(crefs_vec)),
+                ],
+            )
+        })
+        .collect();
+    let arrs_vec = fb.push_offset_vec(&arr_tabs);
+    let root = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))],
+    );
+    wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
+}
+
+/// Build an Icechunk binary snapshot containing a root group and the given arrays.
+pub(crate) fn build_icechunk_snapshot(
+    snap_id: [u8; 12],
+    root_attrs_json: &[u8],
+    arrays: &[IcechunkArraySpec],
+) -> Vec<u8> {
+    let mut fb = FbBuilder::new();
+    let (rp, rud, gt) = (
+        fb.push_str("/"),
+        fb.push_bytes(root_attrs_json),
+        fb.push_table(1, &[]),
+    );
+    let mut node_tabs = vec![fb.push_table(
+        5,
+        &[
+            (0, FbField::Inline(&[0u8; 8])),
+            (1, FbField::Offset(rp)),
+            (2, FbField::Offset(rud)),
+            (3, FbField::U8(2)), // Group = 2
+            (4, FbField::Offset(gt)),
+        ],
+    )];
+
+    for arr in arrays {
+        let dim_bytes: Vec<[u8; 16]> = arr
+            .shape
+            .iter()
+            .map(|&(len, nc)| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&len.to_le_bytes());
+                b[8..12].copy_from_slice(&nc.to_le_bytes());
+                b
+            })
+            .collect();
+        let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
+        let shape_vec = fb.push_struct_vec(&dim_slices);
+
+        let dn_tabs: Vec<usize> = arr
+            .dim_names
+            .iter()
+            .map(|name| {
+                let np = fb.push_str(name);
+                fb.push_table(1, &[(0, FbField::Offset(np))])
+            })
+            .collect();
+        let dn_vec = fb.push_offset_vec(&dn_tabs);
+
+        let mr_tabs: Vec<usize> = arr
+            .manifests
+            .iter()
+            .map(|(mid, extents)| {
+                let ex_bytes: Vec<[u8; 8]> = extents
+                    .iter()
+                    .map(|&(from, to)| {
+                        let mut b = [0u8; 8];
+                        b[0..4].copy_from_slice(&from.to_le_bytes());
+                        b[4..8].copy_from_slice(&to.to_le_bytes());
+                        b
+                    })
+                    .collect();
+                let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
+                let ex_vec = fb.push_struct_vec(&ex_slices);
+                fb.push_table(
+                    2,
+                    &[(0, FbField::Inline(mid)), (1, FbField::Offset(ex_vec))],
+                )
+            })
+            .collect();
+        let mr_vec = fb.push_offset_vec(&mr_tabs);
+
+        let arr_data = fb.push_table(
+            3,
+            &[
+                (0, FbField::Offset(shape_vec)),
+                (1, FbField::Offset(dn_vec)),
+                (2, FbField::Offset(mr_vec)),
+            ],
+        );
+        let (p_str, ud) = (fb.push_str(&arr.path), fb.push_bytes(&arr.zarr_json));
+        node_tabs.push(fb.push_table(
+            5,
+            &[
+                (0, FbField::Inline(&arr.node_id)),
+                (1, FbField::Offset(p_str)),
+                (2, FbField::Offset(ud)),
+                (3, FbField::U8(1)), // Array = 1
+                (4, FbField::Offset(arr_data)),
+            ],
+        ));
+    }
+
+    let nodes_vec = fb.push_offset_vec(&node_tabs);
+    let snap_tab = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
+    wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
+}
+
+/// Build an Icechunk v2 `repo` metadata file referencing `snaps` and `branches`.
+pub(crate) fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
+    let mut fb = FbBuilder::new();
+    let snap_tabs: Vec<usize> = snaps
+        .iter()
+        .map(|sid| fb.push_table(1, &[(0, FbField::Inline(sid))]))
+        .collect();
+    let snap_vec = fb.push_offset_vec(&snap_tabs);
+    let branch_tabs: Vec<usize> = branches
+        .iter()
+        .map(|(name, idx)| {
+            let np = fb.push_str(name);
+            fb.push_table(
+                2,
+                &[
+                    (0, FbField::Offset(np)),
+                    (1, FbField::Inline(&idx.to_le_bytes())),
+                ],
+            )
+        })
+        .collect();
+    let branch_vec = fb.push_offset_vec(&branch_tabs);
+    let root = fb.push_table(
+        5,
+        &[
+            (2, FbField::Offset(branch_vec)),
+            (4, FbField::Offset(snap_vec)),
+        ],
+    );
+    wrap_icechunk_binary(FILE_TYPE_REPO, true, &fb.finish(root))
+}

@@ -1,0 +1,26 @@
+[package]
+name = "zarr-virtual"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/zarr-virtual"
+description = "Pure-Rust, sans-IO, WASM-ready read-only Icechunk v1/v2 and Kerchunk v1 virtual Zarr stores"
+readme = "README.md"
+keywords = ["zarr", "icechunk", "kerchunk", "wasm", "virtual"]
+categories = ["science", "wasm", "encoding"]
+
+[dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ruzstd = "0.8"
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
