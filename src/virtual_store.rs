@@ -212,6 +212,13 @@ pub fn fetch_chunk_payloads<'a>(
                         });
                     }
                     check_virtual_range(orig_key, offset, length)?;
+                    if length == 0 {
+                        // Match single-key reads: an authorized empty range is empty bytes and
+                        // never touches the backend.
+                        store.check_external_uri(&uri)?;
+                        out[slot] = Some(Vec::new());
+                        continue;
+                    }
                     if !range_groups.contains_key(&uri) {
                         store.check_external_uri(&uri)?;
                     }
@@ -482,6 +489,30 @@ fn validate_range_batch_payloads(
         }
     }
     Ok(out)
+}
+
+/// Non-empty subset of `translated` `(offset, len)` ranges, in order. Empty ranges are served as
+/// empty bytes without a backend read, matching single-range reads.
+fn nonempty_ranges(translated: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    translated.iter().copied().filter(|&(_, l)| l > 0).collect()
+}
+
+/// Re-interleave `fetched` payloads for the non-empty ranges with empty payloads for the rest.
+fn merge_empty_ranges(
+    translated: &[(u64, u64)],
+    fetched: Vec<Option<Vec<u8>>>,
+) -> Vec<Option<Vec<u8>>> {
+    let mut fetched = fetched.into_iter();
+    translated
+        .iter()
+        .map(|&(_, l)| {
+            if l == 0 {
+                Some(Vec::new())
+            } else {
+                fetched.next().flatten()
+            }
+        })
+        .collect()
 }
 
 async fn fetch_single_external_range(
@@ -919,11 +950,17 @@ pub async fn fetch_target_ranges_for_key(
                 length,
                 ranges,
             )?;
-            let payloads = inner
-                .get_ranges_for_key(&key, &translated)
-                .await
-                .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?;
-            validate_range_batch_payloads(logical_key, &key, ranges.len(), payloads)
+            let wanted = nonempty_ranges(&translated);
+            let payloads = if wanted.is_empty() {
+                Vec::new()
+            } else {
+                inner
+                    .get_ranges_for_key(&key, &wanted)
+                    .await
+                    .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?
+            };
+            let fetched = validate_range_batch_payloads(logical_key, &key, wanted.len(), payloads)?;
+            Ok(merge_empty_ranges(&translated, fetched))
         }
         ChunkTarget::ExternalByteRange {
             uri,
@@ -941,11 +978,17 @@ pub async fn fetch_target_ranges_for_key(
                 length,
                 ranges,
             )?;
-            let payloads = outer
-                .get_external_ranges(&uri, &translated)
-                .await
-                .map_err(|err| virtual_target_error(logical_key, &uri, Some(err)))?;
-            validate_range_batch_payloads(logical_key, &uri, ranges.len(), payloads)
+            let wanted = nonempty_ranges(&translated);
+            let payloads = if wanted.is_empty() {
+                Vec::new()
+            } else {
+                outer
+                    .get_external_ranges(&uri, &wanted)
+                    .await
+                    .map_err(|err| virtual_target_error(logical_key, &uri, Some(err)))?
+            };
+            let fetched = validate_range_batch_payloads(logical_key, &uri, wanted.len(), payloads)?;
+            Ok(merge_empty_ranges(&translated, fetched))
         }
         ChunkTarget::ExternalWholeObject { uri } => {
             outer.check_external_uri(&uri)?;
@@ -1009,11 +1052,17 @@ pub async fn fetch_target_ranges_for_key_validated(
                 length,
                 ranges,
             )?;
-            let payloads = inner
-                .get_ranges_for_key_validated(&key, &translated, validator)
-                .await
-                .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?;
-            validate_range_batch_payloads(logical_key, &key, ranges.len(), payloads)
+            let wanted = nonempty_ranges(&translated);
+            let payloads = if wanted.is_empty() {
+                Vec::new()
+            } else {
+                inner
+                    .get_ranges_for_key_validated(&key, &wanted, validator)
+                    .await
+                    .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?
+            };
+            let fetched = validate_range_batch_payloads(logical_key, &key, wanted.len(), payloads)?;
+            Ok(merge_empty_ranges(&translated, fetched))
         }
         other => fetch_target_ranges_for_key(outer, inner, logical_key, other, ranges).await,
     }

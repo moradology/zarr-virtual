@@ -1,4 +1,7 @@
-//! Test-only builders that write Icechunk snapshot / manifest / repo files.
+//! Builders that write Icechunk snapshot / manifest / repo files.
+//!
+//! Used by the unit tests and the `fuzz/` harness (via the private `__fixtures` feature). Not part
+//! of the public API: no stability guarantees.
 
 use crate::icechunk::{
     COMP_NONE, COMP_ZSTD, FILE_TYPE_MANIFEST, FILE_TYPE_REPO, FILE_TYPE_SNAPSHOT, HEADER_LEN,
@@ -7,7 +10,7 @@ use crate::icechunk::{
 
 /// Field value for [`FbBuilder::push_table`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum FbField<'a> {
+pub enum FbField<'a> {
     /// Inline `u8` scalar.
     U8(u8),
     /// Inline `u64` scalar.
@@ -23,13 +26,13 @@ pub(crate) enum FbField<'a> {
 /// Returned offsets represent byte distances from the end of the buffer and are passed back into
 /// [`FbField::Offset`] or [`Self::push_offset_vec`] when constructing parent tables or vectors.
 #[derive(Debug, Default)]
-pub(crate) struct FbBuilder {
+pub struct FbBuilder {
     buf: Vec<u8>,
 }
 
 impl FbBuilder {
     /// Create a new empty FlatBuffers builder.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
@@ -55,7 +58,7 @@ impl FbBuilder {
     }
 
     /// Push a NUL-terminated raw byte string (allowing arbitrary non-UTF-8 test bytes) and return its offset.
-    pub(crate) fn push_str_raw(&mut self, bytes: &[u8]) -> usize {
+    pub fn push_str_raw(&mut self, bytes: &[u8]) -> usize {
         self.pad_to_align_after(bytes.len() + 1, 4);
         self.buf.push(0);
         self.write_bytes_rev(bytes);
@@ -64,12 +67,12 @@ impl FbBuilder {
     }
 
     /// Push a NUL-terminated UTF-8 string and return its offset.
-    pub(crate) fn push_str(&mut self, s: &str) -> usize {
+    pub fn push_str(&mut self, s: &str) -> usize {
         self.push_str_raw(s.as_bytes())
     }
 
     /// Push a byte vector and return its offset.
-    pub(crate) fn push_bytes(&mut self, b: &[u8]) -> usize {
+    pub fn push_bytes(&mut self, b: &[u8]) -> usize {
         self.pad_to_align_after(b.len(), 4);
         self.write_bytes_rev(b);
         self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
@@ -77,7 +80,7 @@ impl FbBuilder {
     }
 
     /// Push a `u32` vector and return its offset.
-    pub(crate) fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
+    pub fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
         self.align(4);
         for v in vals.iter().rev() {
             self.write_bytes_rev(&v.to_le_bytes());
@@ -87,7 +90,7 @@ impl FbBuilder {
     }
 
     /// Push a vector of inline fixed-size structs and return its offset.
-    pub(crate) fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
+    pub fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
         self.align(4);
         for it in items.iter().rev() {
             self.write_bytes_rev(it);
@@ -97,7 +100,7 @@ impl FbBuilder {
     }
 
     /// Push a vector of indirect offsets (tables or strings) and return its offset.
-    pub(crate) fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
+    pub fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
         self.align(4);
         for &t in targets.iter().rev() {
             let elem_off = self.cur_off() + 4;
@@ -109,11 +112,7 @@ impl FbBuilder {
     }
 
     /// Push a table with `num_slots` 0-based vtable slots and return its offset.
-    pub(crate) fn push_table(
-        &mut self,
-        num_slots: usize,
-        fields: &[(usize, FbField<'_>)],
-    ) -> usize {
+    pub fn push_table(&mut self, num_slots: usize, fields: &[(usize, FbField<'_>)]) -> usize {
         let mut slot_voffs = vec![0u16; num_slots];
         let mut body = Vec::<u8>::new();
         let mut offset_patches: Vec<(usize, usize)> = Vec::new();
@@ -177,7 +176,7 @@ impl FbBuilder {
     }
 
     /// Finalize the buffer with `root` as the root table offset.
-    pub(crate) fn finish(mut self, root: usize) -> Vec<u8> {
+    pub fn finish(mut self, root: usize) -> Vec<u8> {
         let root_uoff = (self.cur_off() + 4 - root) as u32;
         self.write_bytes_rev(&root_uoff.to_le_bytes());
         self.buf.reverse();
@@ -187,7 +186,7 @@ impl FbBuilder {
 
 /// Chunk reference entry for [`build_icechunk_manifest`].
 #[derive(Debug, Clone)]
-pub(crate) enum IcechunkTestChunk {
+pub enum IcechunkTestChunk {
     /// Inline chunk payload stored directly in the manifest.
     Inline(Vec<u32>, Vec<u8>),
     /// Native chunk object stored under `chunks/<crockford-id>`.
@@ -197,27 +196,27 @@ pub(crate) enum IcechunkTestChunk {
 }
 
 /// Manifest reference entry for [`IcechunkArraySpec`]: `(manifest_id, chunk_index_ranges)`.
-pub(crate) type IcechunkManifestRef = ([u8; 12], Vec<(u32, u32)>);
+pub type IcechunkManifestRef = ([u8; 12], Vec<(u32, u32)>);
 
 /// Array node specification for [`build_icechunk_snapshot`].
 #[derive(Debug, Clone)]
-pub(crate) struct IcechunkArraySpec {
+pub struct IcechunkArraySpec {
     /// 8-byte Icechunk node identifier.
-    pub(crate) node_id: [u8; 8],
+    pub node_id: [u8; 8],
     /// Leading-slash path within the repository (e.g. `"/elev"`).
-    pub(crate) path: String,
+    pub path: String,
     /// Raw Zarr v3 `zarr.json` user-data payload.
-    pub(crate) zarr_json: Vec<u8>,
+    pub zarr_json: Vec<u8>,
     /// Per-axis `(array_len, num_chunks)` pairs.
-    pub(crate) shape: Vec<(u64, u32)>,
+    pub shape: Vec<(u64, u32)>,
     /// Per-axis dimension names.
-    pub(crate) dim_names: Vec<String>,
+    pub dim_names: Vec<String>,
     /// Manifest references covering this array's chunk grid.
-    pub(crate) manifests: Vec<IcechunkManifestRef>,
+    pub manifests: Vec<IcechunkManifestRef>,
 }
 
 /// Wrap a FlatBuffers payload in an Icechunk v1 binary header (with optional zstd compression).
-pub(crate) fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
+pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
     out.extend_from_slice(ICECHUNK_MAGIC);
     let mut impl_name = [b' '; IMPL_NAME_LEN];
@@ -239,7 +238,7 @@ pub(crate) fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8])
 }
 
 /// Build an Icechunk binary manifest containing one or more `(node_id, chunks)` entries.
-pub(crate) fn build_icechunk_manifest(
+pub fn build_icechunk_manifest(
     id: [u8; 12],
     arrays: &[([u8; 8], &[IcechunkTestChunk])],
 ) -> Vec<u8> {
@@ -301,7 +300,7 @@ pub(crate) fn build_icechunk_manifest(
 }
 
 /// Build an Icechunk binary snapshot containing a root group and the given arrays.
-pub(crate) fn build_icechunk_snapshot(
+pub fn build_icechunk_snapshot(
     snap_id: [u8; 12],
     root_attrs_json: &[u8],
     arrays: &[IcechunkArraySpec],
@@ -403,7 +402,7 @@ pub(crate) fn build_icechunk_snapshot(
 }
 
 /// Build an Icechunk v2 `repo` metadata file referencing `snaps` and `branches`.
-pub(crate) fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
+pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
     let mut fb = FbBuilder::new();
     let snap_tabs: Vec<usize> = snaps
         .iter()

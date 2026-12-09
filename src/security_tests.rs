@@ -351,3 +351,30 @@ fn zstd_cap_arithmetic_is_overflow_safe() {
     ));
     assert_eq!(max_raw_object_bytes(usize::MAX), usize::MAX);
 }
+
+// --- Found by the `kerchunk_policy` fuzz target ------------------------------------------------
+
+#[test]
+fn zero_length_ranges_agree_across_read_paths_without_backend_reads() {
+    // Offset far beyond the object: an empty range is still empty bytes on every path.
+    let (backing, reads) = recording(&[("https://cdn.example/a", b"abc")], true);
+    let manifest = kerchunk_manifest(serde_json::json!({
+        "a/0": ["https://cdn.example/a", 29696, 0],
+        "a/1": ["https://cdn.example/missing", 0, 0],
+    }));
+    let store =
+        KerchunkStore::from_json_bytes(backing, "https://cdn.example/m.json", &manifest).unwrap();
+    for key in ["a/0", "a/1"] {
+        assert_eq!(block_on(store.get(key)).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            block_on(store.get_ranges_for_key(key, &[(0, 0), (0, 0)])).unwrap(),
+            vec![Some(Vec::new()), Some(Vec::new())]
+        );
+        let keys = vec![key.to_string()];
+        assert_eq!(
+            block_on(fetch_chunk_payloads(&store, &keys, false, 2)).unwrap(),
+            vec![Some(Vec::new())]
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}

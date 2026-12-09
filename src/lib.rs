@@ -123,8 +123,9 @@ mod text;
 mod uri;
 pub mod virtual_store;
 
-#[cfg(all(test, feature = "icechunk"))]
-mod fixture;
+#[cfg(all(feature = "icechunk", any(test, feature = "__fixtures")))]
+#[doc(hidden)]
+pub mod fixture;
 #[cfg(all(test, feature = "kerchunk", feature = "icechunk"))]
 mod security_tests;
 

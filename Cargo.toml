@@ -17,6 +17,8 @@ default = ["kerchunk", "icechunk"]
 kerchunk = ["dep:base64"]
 ## Icechunk v1/v2 repositories (`IcechunkStore`); pulls in `ruzstd`.
 icechunk = ["dep:ruzstd"]
+## Private: exposes Icechunk test-file builders to the `fuzz/` harness. Not covered by semver.
+__fixtures = ["icechunk"]
 
 [package.metadata.docs.rs]
 all-features = true
