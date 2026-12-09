@@ -392,3 +392,14 @@ fn percent_encoded_denied_hostnames_are_forbidden() {
         assert!(authorize_endpoint(&cfg, true, u).is_err(), "{u}");
     }
 }
+
+#[test]
+fn local_root_rejects_sibling_with_query_or_fragment_chars() {
+    use crate::policy::authorize_endpoint;
+    let cfg = VirtualStoreConfig::default().with_local_target_roots(["/srv/data"]);
+    assert!(authorize_endpoint(&cfg, false, "/srv/data/a").is_ok());
+    assert!(authorize_endpoint(&cfg, false, "/srv/data").is_ok());
+    assert!(authorize_endpoint(&cfg, false, "/srv/data?x/secret").is_err());
+    assert!(authorize_endpoint(&cfg, false, "/srv/data#x/secret").is_err());
+    assert!(authorize_endpoint(&cfg, false, "/srv/data2/a").is_err());
+}

@@ -27,7 +27,7 @@ use crate::config::VirtualStoreConfig;
 use crate::error::VirtualStoreError;
 use crate::text::has_encoded_traversal_or_control;
 use crate::uri::{UriSchemeClass, classify_uri_scheme, is_remote_uri};
-use crate::virtual_store::{is_allowed_by_prefixes, uri_prefix_matches};
+use crate::virtual_store::is_allowed_by_prefixes;
 
 fn forbidden(uri: &str) -> VirtualStoreError {
     VirtualStoreError::Forbidden(uri.to_string())
@@ -100,7 +100,7 @@ pub fn authorize_endpoint(
     }
     if let Some(roots) = &config.local_target_roots {
         let path = strip_file_scheme(uri);
-        if !roots.iter().any(|root| uri_prefix_matches(root, path)) {
+        if !roots.iter().any(|root| local_root_contains(root, path)) {
             return Err(forbidden(uri));
         }
     }
@@ -126,6 +126,19 @@ pub fn authorize_redirect(
         return Err(forbidden(to_uri));
     }
     Ok(())
+}
+
+/// Filesystem-component containment: `path` equals `root` or lies beneath it. Unlike URI prefix
+/// matching, `?` and `#` are ordinary filename characters and never act as boundaries.
+fn local_root_contains(root: &str, path: &str) -> bool {
+    let root = strip_file_scheme(root);
+    if root.is_empty() || path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return false;
+    }
+    match path.strip_prefix(root) {
+        Some(rest) => rest.is_empty() || root.ends_with('/') || rest.starts_with('/'),
+        None => false,
+    }
 }
 
 fn strip_file_scheme(uri: &str) -> &str {
