@@ -368,8 +368,36 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         None
     }
 
+    /// Fetch `key` but fail with [`VirtualStoreError::CapExceeded`] when the object is larger than
+    /// `max_bytes`.
+    ///
+    /// Used for Icechunk snapshot / manifest / repo objects and whole-object virtual reads, so a
+    /// hostile repository cannot make the reader buffer arbitrarily large objects. The default
+    /// implementation fetches with [`Self::get`] and checks afterwards; network adapters should
+    /// override it to refuse early (e.g. from `Content-Length`) or abort the transfer once more
+    /// than `max_bytes` have arrived.
+    fn get_bounded<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        Box::pin(async move {
+            match self.get(key).await? {
+                Some(bytes) if bytes.len() > max_bytes => Err(VirtualStoreError::CapExceeded {
+                    kind: "object_bytes",
+                    computed: bytes.len(),
+                    cap: max_bytes,
+                }),
+                other => Ok(other),
+            }
+        })
+    }
+
     /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.). Remote stores
     /// refuse manifest targets that resolve to local files.
+    ///
+    /// Adapters over a network transport should return `true`: the default `false` means "local
+    /// origin", under which manifests may name local paths.
     fn is_remote_store(&self) -> bool {
         false
     }
@@ -380,11 +408,14 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     }
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
+    ///
+    /// The default applies [`crate::policy::check_origin`]: empty targets and control characters
+    /// are refused, and remote stores refuse local / non-remote targets. Config-aware stores
+    /// ([`KerchunkStore`](crate::KerchunkStore), [`IcechunkStore`](crate::IcechunkStore)) layer
+    /// [`crate::policy::authorize_endpoint`] on top. Adapters that follow HTTP redirects must
+    /// authorize each hop (see [`crate::policy::authorize_redirect`]).
     fn check_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
-        Ok(())
+        crate::policy::check_origin(self.is_remote_store(), uri)
     }
 
     /// Fetch multiple `(offset, length)` byte ranges from an external `uri` in caller order.
@@ -412,13 +443,15 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
         Box::pin(async move {
             self.check_external_uri(uri)?;
-            match self.get(uri).await? {
-                Some(bytes) if bytes.len() > max_bytes => Err(VirtualStoreError::ChunkTooLarge {
-                    chunk_key: uri.to_string(),
-                    bytes: bytes.len(),
-                    cap: max_bytes,
-                }),
-                other => Ok(other),
+            match self.get_bounded(uri, max_bytes).await {
+                Err(VirtualStoreError::CapExceeded { computed, cap, .. }) => {
+                    Err(VirtualStoreError::ChunkTooLarge {
+                        chunk_key: uri.to_string(),
+                        bytes: computed,
+                        cap,
+                    })
+                }
+                other => other,
             }
         })
     }

@@ -13,7 +13,6 @@ use crate::error::VirtualStoreError;
 use crate::store::{
     BoxFuture, ChunkLocation, RangeWithValidator, ShardIndexTail, SuffixWithSize,
     SuffixWithSizeAndValidator, VirtualChunkResolver, ZarrStore, checked_range_end,
-    is_local_or_non_remote_uri,
 };
 
 /// Boundary-aware allowlist prefix match for external (virtual chunk) URIs:
@@ -58,6 +57,19 @@ fn check_virtual_range(chunk_key: &str, offset: u64, length: u64) -> Result<(), 
         return Err(VirtualStoreError::InvalidRange {
             chunk_key: chunk_key.to_string(),
             detail: format!("virtual byte range {offset}+{length} overflows u64"),
+        });
+    }
+    Ok(())
+}
+
+/// Reject an inline payload larger than the per-read cap, so inline and external chunks obey the
+/// same [`ZarrStore::max_chunk_bytes`] limit.
+fn check_inline_cap(cap: usize, logical_key: &str, len: usize) -> Result<(), VirtualStoreError> {
+    if len > cap {
+        return Err(VirtualStoreError::ChunkTooLarge {
+            chunk_key: logical_key.to_string(),
+            bytes: len,
+            cap,
         });
     }
     Ok(())
@@ -177,6 +189,7 @@ pub fn fetch_chunk_payloads<'a>(
             };
             match loc {
                 ChunkLocation::Inline(bytes) => {
+                    check_inline_cap(cap, orig_key, bytes.len())?;
                     out[slot] = Some(bytes);
                 }
                 ChunkLocation::StoreKey(k) => {
@@ -509,7 +522,10 @@ pub async fn fetch_target_get(
     target: ChunkTarget,
 ) -> Result<Option<Vec<u8>>, VirtualStoreError> {
     match target {
-        ChunkTarget::Inline(bytes) => Ok(Some(bytes)),
+        ChunkTarget::Inline(bytes) => {
+            check_inline_cap(outer.max_chunk_bytes(), logical_key, bytes.len())?;
+            Ok(Some(bytes))
+        }
         ChunkTarget::StoreKey(k) => inner.get(&k).await,
         ChunkTarget::StoreByteRange {
             key,
@@ -608,7 +624,14 @@ pub async fn fetch_target_range(
     end: u64,
 ) -> Result<Option<Vec<u8>>, VirtualStoreError> {
     match target {
-        ChunkTarget::Inline(bytes) => Ok(Some(slice_inline(logical_key, &bytes, start, end)?)),
+        ChunkTarget::Inline(bytes) => {
+            check_inline_cap(
+                outer.max_chunk_bytes(),
+                logical_key,
+                usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX),
+            )?;
+            Ok(Some(slice_inline(logical_key, &bytes, start, end)?))
+        }
         ChunkTarget::StoreKey(k) => inner.get_range(&k, start, end).await,
         ChunkTarget::StoreByteRange {
             key,
@@ -757,6 +780,7 @@ pub async fn fetch_target_suffix_with_size(
         ChunkTarget::Inline(bytes) => {
             let total = bytes.len() as u64;
             let start = total.saturating_sub(suffix_bytes) as usize;
+            check_inline_cap(outer.max_chunk_bytes(), logical_key, bytes.len() - start)?;
             Ok(Some((bytes[start..].to_vec(), total)))
         }
         ChunkTarget::StoreByteRange { length, .. }
@@ -864,7 +888,13 @@ pub async fn fetch_target_ranges_for_key(
 ) -> Result<Vec<Option<Vec<u8>>>, VirtualStoreError> {
     match target {
         ChunkTarget::StoreKey(k) => inner.get_ranges_for_key(&k, ranges).await,
-        ChunkTarget::Inline(bytes) => slice_inline_ranges(logical_key, &bytes, ranges),
+        ChunkTarget::Inline(bytes) => {
+            let cap = outer.max_chunk_bytes();
+            for &(_, len) in ranges {
+                check_inline_cap(cap, logical_key, usize::try_from(len).unwrap_or(usize::MAX))?;
+            }
+            slice_inline_ranges(logical_key, &bytes, ranges)
+        }
         ChunkTarget::StoreByteRange {
             key,
             offset,
@@ -1324,9 +1354,7 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
+        crate::policy::check_origin(self.is_remote_store(), uri)?;
         self.inner.check_external_uri(uri)
     }
 

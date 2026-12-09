@@ -29,9 +29,8 @@ use crate::error::VirtualStoreError;
 use crate::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode};
 use crate::meta::{ArrayMeta, GroupMeta};
-use crate::store::{
-    BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore, is_local_or_non_remote_uri,
-};
+use crate::policy::authorize_endpoint;
+use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
 use crate::virtual_store::{ChunkTarget, fetch_target_get, is_allowed_by_prefixes};
 
 pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
@@ -156,7 +155,7 @@ fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Virtual
     let mut out = Vec::new();
     decoder
         .by_ref()
-        .take(cap as u64 + 1)
+        .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| decode_err(e.to_string()))?;
     if out.len() > cap {
@@ -167,6 +166,15 @@ fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Virtual
         });
     }
     Ok(out)
+}
+
+/// Upper bound on the raw (on-disk) size of an Icechunk metadata object whose decoded payload is
+/// capped at `max_decoded`: header plus payload plus worst-case Zstd framing overhead.
+/// Overflow-safe for any `max_decoded`, including `usize::MAX`.
+pub fn max_raw_object_bytes(max_decoded: usize) -> usize {
+    max_decoded
+        .saturating_add(max_decoded / 128)
+        .saturating_add(HEADER_LEN + 1024)
 }
 
 /// Unwrap the 39-byte Icechunk binary file header and decompress Zstd payloads if configured.
@@ -595,6 +603,11 @@ fn parse_vcc_prefixes_from_config_yaml(text: &str) -> Vec<String> {
     out
 }
 
+/// Cap on a `refs/**/ref.json` object (a tiny JSON document naming one snapshot id).
+const MAX_REF_JSON_BYTES: usize = 64 * 1024;
+/// Cap on a repository `config.yaml`.
+const MAX_CONFIG_YAML_BYTES: usize = 4 * 1024 * 1024;
+
 /// Probe whether `store` looks like an Icechunk repository (used to distinguish plain Zarr stores
 /// cleanly with zero false positives).
 pub async fn looks_like_icechunk(store: &dyn ZarrStore, explicit_ref: &IcechunkRef) -> bool {
@@ -634,6 +647,7 @@ pub async fn resolve_snapshot_id_with_config(
     config: &VirtualStoreConfig,
 ) -> Result<String, VirtualStoreError> {
     let max_bytes = config.max_manifest_bytes;
+    let raw_cap = max_raw_object_bytes(max_bytes);
     match ref_spec {
         IcechunkRef::Snapshot(s) => Ok(s.clone()),
         IcechunkRef::Tag(name) => {
@@ -647,10 +661,10 @@ pub async fn resolve_snapshot_id_with_config(
                 });
             }
             let key = format!("refs/tag.{name}/ref.json");
-            if let Some(bytes) = store.get(&key).await? {
+            if let Some(bytes) = store.get_bounded(&key, MAX_REF_JSON_BYTES).await? {
                 return parse_ref_json_snapshot(&bytes, &key);
             }
-            if let Some(repo_raw) = store.get("repo").await?
+            if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
                 && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
             {
                 return Ok(snap);
@@ -663,7 +677,7 @@ pub async fn resolve_snapshot_id_with_config(
                 _ => "main",
             };
             let ref_json_key = format!("refs/branch.{branch}/ref.json");
-            if let Some(bytes) = store.get(&ref_json_key).await? {
+            if let Some(bytes) = store.get_bounded(&ref_json_key, MAX_REF_JSON_BYTES).await? {
                 return parse_ref_json_snapshot(&bytes, &ref_json_key);
             }
             let prefix = format!("refs/branch.{branch}/");
@@ -675,14 +689,15 @@ pub async fn resolve_snapshot_id_with_config(
                         .find(|k| k.ends_with(".json") && !k.ends_with(".deleted"))
                     {
                         let full_key = format!("{prefix}{first_json}");
-                        let Some(bytes) = store.get(&full_key).await? else {
+                        let Some(bytes) = store.get_bounded(&full_key, MAX_REF_JSON_BYTES).await?
+                        else {
                             return Err(VirtualStoreError::NotFound { key: full_key });
                         };
                         return parse_ref_json_snapshot(&bytes, &full_key);
                     }
                 }
                 Ok(None) | Err(VirtualStoreError::UnsupportedOperation { .. }) => {
-                    if let Some(repo_raw) = store.get("repo").await?
+                    if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
                         && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
                     {
                         return Ok(snap);
@@ -697,7 +712,7 @@ pub async fn resolve_snapshot_id_with_config(
                 }
                 Err(e) => return Err(e),
             }
-            if let Some(repo_raw) = store.get("repo").await?
+            if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
                 && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
             {
                 return Ok(snap);
@@ -800,7 +815,9 @@ impl IcechunkStore {
         snapshot_id: &str,
         config: VirtualStoreConfig,
     ) -> Result<Arc<Self>, VirtualStoreError> {
-        let cfg_bytes = backing.get("config.yaml").await?;
+        let cfg_bytes = backing
+            .get_bounded("config.yaml", MAX_CONFIG_YAML_BYTES)
+            .await?;
         Self::open_snapshot_with_config_yaml(backing, snapshot_id, cfg_bytes.as_deref(), config)
             .await
     }
@@ -816,7 +833,7 @@ impl IcechunkStore {
         validate_ref_token("snapshot", snapshot_id)?;
         let snap_key = format!("snapshots/{snapshot_id}");
         let snap_raw = backing
-            .get(&snap_key)
+            .get_bounded(&snap_key, max_raw_object_bytes(config.max_manifest_bytes))
             .await?
             .ok_or(VirtualStoreError::NotFound { key: snap_key })?;
         let snapshot = parse_snapshot_bytes(&snap_raw, config.max_manifest_bytes)?;
@@ -942,7 +959,7 @@ impl IcechunkStore {
         let mkey = format!("manifests/{manifest_id}");
         let raw = self
             .backing
-            .get(&mkey)
+            .get_bounded(&mkey, max_raw_object_bytes(self.config.max_manifest_bytes))
             .await?
             .ok_or(VirtualStoreError::NotFound { key: mkey })?;
         let parsed = Arc::new(parse_manifest_bytes(&raw, self.config.max_manifest_bytes)?);
@@ -959,14 +976,7 @@ impl IcechunkStore {
         {
             return Err(VirtualStoreError::Forbidden(uri.to_string()));
         }
-        if let Some(prefixes) = &self.config.allowed_url_prefixes
-            && !is_allowed_by_prefixes(prefixes, uri)
-        {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
-        if self.backing.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
+        authorize_endpoint(&self.config, self.backing.is_remote_store(), uri)?;
         self.backing.check_external_uri(uri)
     }
 

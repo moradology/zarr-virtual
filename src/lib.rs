@@ -91,6 +91,7 @@ pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
 pub mod meta;
+pub mod policy;
 pub mod store;
 mod text;
 mod uri;
@@ -98,6 +99,8 @@ pub mod virtual_store;
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod security_tests;
 
 pub use config::VirtualStoreConfig;
 pub use error::VirtualStoreError;

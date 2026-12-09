@@ -173,6 +173,10 @@ mod tests {
         assert_eq!(err.to_string(), "custom upstream failure 403");
         let src = err.backing_source().expect("backing source");
         assert_eq!(src.downcast_ref::<Custom>().map(|c| c.0), Some(403));
-        assert!(VirtualStoreError::Forbidden("x".into()).backing_source().is_none());
+        assert!(
+            VirtualStoreError::Forbidden("x".into())
+                .backing_source()
+                .is_none()
+        );
     }
 }

@@ -19,10 +19,11 @@ use crate::config::{DEFAULT_MAX_KERCHUNK_MANIFEST_BYTES, VirtualStoreConfig};
 use crate::error::VirtualStoreError;
 use crate::hierarchy::ZarrHierarchy;
 use crate::meta::ZarrVersion;
+use crate::policy::authorize_endpoint;
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
 use crate::text::normalize_path_segments as normalize_rel_segments;
-use crate::uri::{classify_uri_base, resolve_against_base};
-use crate::virtual_store::{ChunkTarget, is_allowed_by_prefixes};
+use crate::uri::{classify_uri_base, is_remote_uri, resolve_against_base};
+use crate::virtual_store::ChunkTarget;
 
 /// Default upper bound (128 MiB) when loading a Kerchunk v1 JSON manifest.
 pub const MAX_KERCHUNK_MANIFEST_BYTES: usize = DEFAULT_MAX_KERCHUNK_MANIFEST_BYTES;
@@ -41,6 +42,7 @@ pub struct KerchunkStore<S> {
     has_external_meta: bool,
     has_v3_root: bool,
     unique_external_uris: usize,
+    manifest_remote: bool,
     config: VirtualStoreConfig,
 }
 
@@ -51,6 +53,7 @@ impl<S> std::fmt::Debug for KerchunkStore<S> {
             .field("has_external_meta", &self.has_external_meta)
             .field("has_v3_root", &self.has_v3_root)
             .field("unique_external_uris", &self.unique_external_uris)
+            .field("manifest_remote", &self.manifest_remote)
             .finish_non_exhaustive()
     }
 }
@@ -137,6 +140,11 @@ impl<S: ZarrStore> KerchunkStore<S> {
         let mut v2_meta_inline: Vec<(String, Value)> = Vec::new();
         let mut has_external_meta = false;
         let mut has_v3_root = false;
+        let mut budget = ExpansionBudget {
+            per_target: config.max_kerchunk_target_uri_bytes,
+            remaining: config.max_kerchunk_expanded_bytes,
+            cap: config.max_kerchunk_expanded_bytes,
+        };
 
         for (raw_key, raw_val) in refs_obj {
             let key = raw_key.trim_start_matches('/').to_string();
@@ -147,7 +155,14 @@ impl<S: ZarrStore> KerchunkStore<S> {
                 has_v3_root = true;
             }
 
-            let loc = parse_ref_entry(&key, raw_val, manifest_uri, &templates, &mut uri_interner)?;
+            let loc = parse_ref_entry(
+                &key,
+                raw_val,
+                manifest_uri,
+                &templates,
+                &mut uri_interner,
+                &mut budget,
+            )?;
 
             if is_metadata_key(&key) {
                 record_dir_ancestors(&key, &mut dir_sets);
@@ -198,6 +213,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
             has_external_meta,
             has_v3_root,
             unique_external_uris,
+            manifest_remote: is_remote_uri(manifest_uri),
             config,
         })
     }
@@ -305,8 +321,10 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
     crate::impl_store_forwarding!(inner; resolved_key);
     crate::impl_resolved_reads!();
 
+    /// Remote when either the backing store is remote or the manifest itself was loaded from a
+    /// remote URI: a remote manifest may never name local files, whatever the backend claims.
     fn is_remote_store(&self) -> bool {
-        self.inner.is_remote_store()
+        self.manifest_remote || self.inner.is_remote_store()
     }
 
     fn max_chunk_bytes(&self) -> usize {
@@ -314,11 +332,7 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        if let Some(prefixes) = &self.config.allowed_url_prefixes
-            && !is_allowed_by_prefixes(prefixes, uri)
-        {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
+        authorize_endpoint(&self.config, self.is_remote_store(), uri)?;
         self.inner.check_external_uri(uri)
     }
 
@@ -393,6 +407,7 @@ fn parse_ref_entry(
     manifest_uri: &str,
     templates: &KerchunkMap<String, String>,
     interner: &mut KerchunkMap<String, Arc<str>>,
+    budget: &mut ExpansionBudget,
 ) -> Result<ChunkLocation, VirtualStoreError> {
     match val {
         Value::String(s) => {
@@ -409,7 +424,7 @@ fn parse_ref_entry(
                     field: "refs",
                     detail: format!("reference URI at {key:?} must be a string"),
                 })?;
-                let expanded = expand_templates(raw_uri, templates, key)?;
+                let expanded = expand_templates(raw_uri, templates, key, budget)?;
                 let resolved = resolve_target_uri(manifest_uri, &expanded)?;
                 Ok(ChunkLocation::WholeObject {
                     uri: intern_uri(interner, resolved),
@@ -434,7 +449,7 @@ fn parse_ref_entry(
                         detail: format!("byte range {offset}+{length} at {key:?} overflows u64"),
                     });
                 }
-                let expanded = expand_templates(raw_uri, templates, key)?;
+                let expanded = expand_templates(raw_uri, templates, key, budget)?;
                 let resolved = resolve_target_uri(manifest_uri, &expanded)?;
                 Ok(ChunkLocation::ByteRange {
                     uri: intern_uri(interner, resolved),
@@ -478,17 +493,50 @@ fn decode_base64_str(raw: &str, key: &str) -> Result<Vec<u8>, VirtualStoreError>
         })
 }
 
+/// Byte budget for `{{template}}` expansion: per target URI and cumulative across a manifest.
+#[derive(Debug)]
+struct ExpansionBudget {
+    per_target: usize,
+    remaining: usize,
+    cap: usize,
+}
+
+impl ExpansionBudget {
+    /// Reserve room for appending `add` bytes to a target currently `cur` bytes long.
+    fn reserve(&mut self, cur: usize, add: usize) -> Result<(), VirtualStoreError> {
+        let next = cur.saturating_add(add);
+        if next > self.per_target {
+            return Err(VirtualStoreError::CapExceeded {
+                kind: "kerchunk_target_uri_bytes",
+                computed: next,
+                cap: self.per_target,
+            });
+        }
+        if add > self.remaining {
+            return Err(VirtualStoreError::CapExceeded {
+                kind: "kerchunk_expanded_bytes",
+                computed: self.cap.saturating_sub(self.remaining).saturating_add(add),
+                cap: self.cap,
+            });
+        }
+        self.remaining -= add;
+        Ok(())
+    }
+}
+
 fn expand_templates(
     input: &str,
     templates: &KerchunkMap<String, String>,
     key: &str,
+    budget: &mut ExpansionBudget,
 ) -> Result<String, VirtualStoreError> {
     if !input.contains("{{") {
         return Ok(input.to_string());
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
+        budget.reserve(out.len(), start)?;
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find("}}") else {
@@ -504,9 +552,12 @@ fn expand_templates(
                 detail: format!("unknown template key {tmpl_name:?} in reference at {key:?}"),
             });
         };
+        // Check the budget *before* growing the buffer.
+        budget.reserve(out.len(), tmpl_val.len())?;
         out.push_str(tmpl_val);
         rest = &after_open[end + 2..];
     }
+    budget.reserve(out.len(), rest.len())?;
     out.push_str(rest);
     Ok(out)
 }
