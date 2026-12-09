@@ -550,6 +550,14 @@ fn expand_templates(
     budget: &mut ExpansionBudget,
 ) -> Result<String, VirtualStoreError> {
     if !input.contains("{{") {
+        // Literal targets obey the same per-target cap as template-expanded ones.
+        if input.len() > budget.per_target {
+            return Err(VirtualStoreError::CapExceeded {
+                kind: "kerchunk_target_uri_bytes",
+                computed: input.len(),
+                cap: budget.per_target,
+            });
+        }
         return Ok(input.to_string());
     }
     let mut out = String::new();

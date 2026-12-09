@@ -456,3 +456,23 @@ fn icechunk_probe_and_tag_resolution_use_bounded_reads() {
     // Tag resolution must not panic through an unbounded read of the deletion marker.
     let _ = block_on(resolve_snapshot_id(&store, &IcechunkRef::Tag("t".into())));
 }
+
+#[test]
+fn kerchunk_literal_targets_obey_per_target_uri_cap() {
+    let literal = format!("https://cdn.example/{}", "x".repeat(200));
+    let manifest = kerchunk_manifest(serde_json::json!({ "a/0": [literal] }));
+    let cfg = VirtualStoreConfig::default().with_max_kerchunk_target_uri_bytes(64);
+    let err =
+        KerchunkStore::from_json_bytes_with_config(MemoryStore::new(), "m.json", &manifest, cfg)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VirtualStoreError::CapExceeded {
+                kind: "kerchunk_target_uri_bytes",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
