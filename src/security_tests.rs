@@ -416,3 +416,35 @@ fn icechunk_zstd_window_is_bounded_by_the_cap() {
         "{err:?}"
     );
 }
+
+/// Store whose unbounded `get` is forbidden; only `get_bounded` may touch objects.
+#[derive(Debug)]
+struct BoundedOnlyStore(MemoryStore);
+
+impl ZarrStore for BoundedOnlyStore {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        panic!("unbounded get({key})");
+    }
+
+    fn get_bounded<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        self.0.get_bounded(key, max_bytes)
+    }
+}
+
+#[test]
+fn icechunk_probe_and_tag_resolution_use_bounded_reads() {
+    use crate::icechunk::{looks_like_icechunk, resolve_snapshot_id};
+    let mut mem = MemoryStore::new();
+    mem.insert("config.yaml", b"x".to_vec());
+    let store = BoundedOnlyStore(mem);
+    assert!(block_on(looks_like_icechunk(&store, &IcechunkRef::Default)));
+    // Tag resolution must not panic through an unbounded read of the deletion marker.
+    let _ = block_on(resolve_snapshot_id(&store, &IcechunkRef::Tag("t".into())));
+}

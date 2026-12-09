@@ -626,20 +626,26 @@ const MAX_REF_JSON_BYTES: usize = 64 * 1024;
 /// Cap on a repository `config.yaml`.
 const MAX_CONFIG_YAML_BYTES: usize = 4 * 1024 * 1024;
 
+/// Existence probe that never buffers more than `cap` bytes (via [`ZarrStore::get_bounded`]).
+/// An object over the cap still exists; any other error counts as absent.
+async fn object_exists_bounded(store: &dyn ZarrStore, key: &str, cap: usize) -> bool {
+    match store.get_bounded(key, cap).await {
+        Ok(found) => found.is_some(),
+        Err(VirtualStoreError::CapExceeded { .. }) => true,
+        Err(_) => false,
+    }
+}
+
 /// Probe whether `store` looks like an Icechunk repository (used to distinguish plain Zarr stores
 /// cleanly with zero false positives).
 pub async fn looks_like_icechunk(store: &dyn ZarrStore, explicit_ref: &IcechunkRef) -> bool {
     if *explicit_ref != IcechunkRef::Default {
         return true;
     }
-    if store
-        .get("refs/branch.main/ref.json")
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-        || store.get("repo").await.ok().flatten().is_some()
-        || store.get("config.yaml").await.ok().flatten().is_some()
+    let repo_cap = max_raw_object_bytes(VirtualStoreConfig::default().max_manifest_bytes);
+    if object_exists_bounded(store, "refs/branch.main/ref.json", MAX_REF_JSON_BYTES).await
+        || object_exists_bounded(store, "repo", repo_cap).await
+        || object_exists_bounded(store, "config.yaml", MAX_CONFIG_YAML_BYTES).await
     {
         return true;
     }
@@ -670,7 +676,10 @@ pub async fn resolve_snapshot_id_with_config(
         IcechunkRef::Snapshot(s) => Ok(s.clone()),
         IcechunkRef::Tag(name) => {
             if store
-                .get(&format!("refs/tag.{name}/ref.json.deleted"))
+                .get_bounded(
+                    &format!("refs/tag.{name}/ref.json.deleted"),
+                    MAX_REF_JSON_BYTES,
+                )
                 .await?
                 .is_some()
             {
