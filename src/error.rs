@@ -122,6 +122,13 @@ pub enum VirtualStoreError {
         /// Human-readable description.
         detail: String,
     },
+    /// An error from the embedder's own backing store that has no dedicated variant here (for
+    /// example an HTTP 403 or a timeout from a custom transport). It is carried opaquely so a
+    /// bridge between this crate's [`ZarrStore`](crate::ZarrStore) and another store trait can
+    /// round-trip its native error type through [`std::error::Error::downcast_ref`] on
+    /// [`Self::backing_source`].
+    #[error("{0}")]
+    Backing(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     /// A configured size limit was exceeded.
     #[error("{kind} ({computed}) exceeds configured cap ({cap})")]
     CapExceeded {
@@ -132,4 +139,40 @@ pub enum VirtualStoreError {
         /// Configured limit.
         cap: usize,
     },
+}
+
+impl VirtualStoreError {
+    /// Wrap an arbitrary backing-store error (see [`Self::Backing`]).
+    pub fn backing<E>(err: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self::Backing(Box::new(err))
+    }
+
+    /// The opaque backing-store error carried by [`Self::Backing`], if any.
+    pub fn backing_source(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        match self {
+            Self::Backing(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VirtualStoreError;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("custom upstream failure {0}")]
+    struct Custom(u16);
+
+    #[test]
+    fn backing_error_round_trips_through_downcast() {
+        let err = VirtualStoreError::backing(Custom(403));
+        assert_eq!(err.to_string(), "custom upstream failure 403");
+        let src = err.backing_source().expect("backing source");
+        assert_eq!(src.downcast_ref::<Custom>().map(|c| c.0), Some(403));
+        assert!(VirtualStoreError::Forbidden("x".into()).backing_source().is_none());
+    }
 }
