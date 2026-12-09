@@ -152,14 +152,24 @@ pub fn encode_crockford(bytes: &[u8]) -> String {
     out
 }
 
+/// Minimum zstd window limit, so small caps still accept frames from streaming encoders.
+const MIN_ZSTD_WINDOW_ALLOWANCE: u64 = 8 * 1024 * 1024;
+
 /// Decompress a Zstd frame, failing once the output would exceed `cap` bytes.
 fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, VirtualStoreError> {
     let decode_err = |detail: String| VirtualStoreError::Decompress {
         what: "icechunk metadata (zstd)",
         detail,
     };
-    let mut decoder =
-        ruzstd::decoding::StreamingDecoder::new(payload).map_err(|e| decode_err(e.to_string()))?;
+    // The decoder buffers a whole window (plus blocks) internally before yielding bytes, so the
+    // window limit, not just the `Read` cap below, bounds its allocation. Frames that declare a
+    // window beyond the cap (floored at a small allowance for streaming encoders) are refused.
+    let window = u64::try_from(cap).unwrap_or(u64::MAX).clamp(
+        MIN_ZSTD_WINDOW_ALLOWANCE,
+        ruzstd::decoding::DEFAULT_MAX_WINDOW_SIZE,
+    );
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(payload, window)
+        .map_err(|e| decode_err(e.to_string()))?;
     let mut out = Vec::new();
     decoder
         .by_ref()

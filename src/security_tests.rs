@@ -403,3 +403,16 @@ fn local_root_rejects_sibling_with_query_or_fragment_chars() {
     assert!(authorize_endpoint(&cfg, false, "/srv/data#x/secret").is_err());
     assert!(authorize_endpoint(&cfg, false, "/srv/data2/a").is_err());
 }
+
+#[test]
+fn icechunk_zstd_window_is_bounded_by_the_cap() {
+    let mut raw = wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, false, &[]);
+    *raw.last_mut().unwrap() = 1; // COMP_ZSTD
+    // Zstd frame: magic, descriptor (windowed, no checksum), window = 2^26 (64 MiB), empty last block.
+    raw.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x80, 0x01, 0x00, 0x00]);
+    let err = unwrap_icechunk_file(&raw, FILE_TYPE_SNAPSHOT, 1024).unwrap_err();
+    assert!(
+        matches!(err, VirtualStoreError::Decompress { .. }),
+        "{err:?}"
+    );
+}
