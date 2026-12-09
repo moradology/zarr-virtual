@@ -341,20 +341,29 @@ pub enum ChunkTarget {
     /// content-addressed Icechunk `chunks/{id}` objects). Read helpers treat the slice as
     /// immutable when omitting validator capture on `get_range_with_validator` / suffix reads.
     StoreByteRange {
+        /// Backing-store key holding the slice.
         key: String,
+        /// Start offset in bytes.
         offset: u64,
+        /// Length in bytes.
         length: u64,
     },
     /// Inline bytes embedded directly inside a manifest.
     Inline(Vec<u8>),
     /// Byte slice `[offset .. offset + length)` inside an external URI.
     ExternalByteRange {
+        /// Interned target URI.
         uri: Arc<str>,
+        /// Start offset in bytes.
         offset: u64,
+        /// Length in bytes.
         length: u64,
     },
     /// Entire external object.
-    ExternalWholeObject { uri: Arc<str> },
+    ExternalWholeObject {
+        /// Interned target URI.
+        uri: Arc<str>,
+    },
 }
 
 impl From<ChunkLocation> for ChunkTarget {
@@ -1012,8 +1021,11 @@ pub async fn fetch_target_ranges_for_key_validated(
 
 /// Adapter attaching a [`VirtualChunkResolver`] to any underlying [`ZarrStore`].
 pub struct VirtualZarrStore<S, R> {
+    /// Backing store that serves unresolved keys, store keys, and external reads.
     pub inner: S,
+    /// Resolver translating logical keys into [`ChunkLocation`]s.
     pub resolver: R,
+    /// Treat this store as remote-origin (refusing local targets) even if `inner` is not.
     pub remote: bool,
 }
 
@@ -1026,6 +1038,7 @@ impl<S, R> std::fmt::Debug for VirtualZarrStore<S, R> {
 }
 
 impl<S, R> VirtualZarrStore<S, R> {
+    /// Wrap `inner` with `resolver`; `remote` forces remote-origin endpoint policy.
     pub fn new(inner: S, resolver: R, remote: bool) -> Self {
         Self {
             inner,
@@ -1381,5 +1394,5 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kerchunk"))]
 mod tests;

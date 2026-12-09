@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![warn(unreachable_pub, missing_debug_implementations)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 //! Pure-Rust, sans-IO, WASM-ready **read-only** virtual Zarr stores:
 //! [Icechunk](https://icechunk.io) v1/v2 repositories and Kerchunk v1 reference JSON.
@@ -21,6 +21,8 @@
 //! # Quickstart: Kerchunk
 //!
 //! ```
+//! # #[cfg(feature = "kerchunk")]
+//! # fn main() {
 //! use zarr_virtual::{KerchunkStore, MemoryStore, ZarrHierarchy, ZarrStore};
 //!
 //! # futures_executor::block_on(async {
@@ -52,11 +54,16 @@
 //! assert_eq!(store.get("temp/9.9").await?, None); // hole: use the fill value
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! # }).unwrap();
+//! # }
+//! # #[cfg(not(feature = "kerchunk"))]
+//! # fn main() {}
 //! ```
 //!
 //! # Quickstart: Icechunk
 //!
 //! ```no_run
+//! # #[cfg(feature = "icechunk")]
+//! # mod demo {
 //! use std::sync::Arc;
 //! use zarr_virtual::{IcechunkRef, IcechunkStore, VirtualStoreConfig, ZarrStore};
 //!
@@ -73,6 +80,8 @@
 //! let chunk = repo.get("temp/c/0/0").await?; // inline, native, or virtual: resolved for you
 //! # let _ = (hierarchy, chunk);
 //! # Ok(()) }
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! # Security
@@ -83,29 +92,48 @@
 //! allowlist matched at clean boundaries with percent-encoded traversal rejected; Icechunk
 //! `virtual_chunk_containers` from `config.yaml` are enforced; and all manifest sizes and
 //! per-chunk lengths are capped.
+//! See [`policy`] for the endpoint rules applied to every external target.
+//!
+//! # Cargo features
+//!
+//! - `kerchunk` (default): [`KerchunkStore`] (pulls in `base64`).
+//! - `icechunk` (default): [`IcechunkStore`] (pulls in `ruzstd`).
+//!
+//! With `default-features = false` the store traits, [`VirtualZarrStore`],
+//! [`fetch_chunk_payloads`], hierarchy and metadata parsing remain available.
 
 pub mod config;
 pub mod error;
+#[cfg(feature = "icechunk")]
 mod flatbuffers;
 pub mod hierarchy;
+#[cfg(feature = "icechunk")]
+#[cfg_attr(docsrs, doc(cfg(feature = "icechunk")))]
 pub mod icechunk;
+#[cfg(feature = "kerchunk")]
+#[cfg_attr(docsrs, doc(cfg(feature = "kerchunk")))]
 pub mod kerchunk;
 pub mod meta;
 pub mod policy;
 pub mod store;
+// Relative-reference resolution helpers are only consumed by the Kerchunk reader.
+#[cfg_attr(not(feature = "kerchunk"), allow(dead_code))]
 mod text;
+#[cfg_attr(not(feature = "kerchunk"), allow(dead_code))]
 mod uri;
 pub mod virtual_store;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "icechunk"))]
 mod fixture;
-#[cfg(test)]
+#[cfg(all(test, feature = "kerchunk", feature = "icechunk"))]
 mod security_tests;
 
 pub use config::VirtualStoreConfig;
 pub use error::VirtualStoreError;
 pub use hierarchy::{MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
+#[cfg(feature = "icechunk")]
 pub use icechunk::{IcechunkRef, IcechunkStore};
+#[cfg(feature = "kerchunk")]
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};
 pub use store::{

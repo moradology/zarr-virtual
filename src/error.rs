@@ -125,8 +125,9 @@ pub enum VirtualStoreError {
     /// An error from the embedder's own backing store that has no dedicated variant here (for
     /// example an HTTP 403 or a timeout from a custom transport). It is carried opaquely so a
     /// bridge between this crate's [`ZarrStore`](crate::ZarrStore) and another store trait can
-    /// round-trip its native error type through [`std::error::Error::downcast_ref`] on
-    /// [`Self::backing_source`].
+    /// round-trip its native error type through
+    /// [`downcast_ref`](https://doc.rust-lang.org/std/error/trait.Error.html#method.downcast_ref)
+    /// on [`Self::backing_source`].
     #[error("{0}")]
     Backing(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     /// A configured size limit was exceeded.

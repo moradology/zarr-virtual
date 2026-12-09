@@ -49,9 +49,13 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Reference target inside an Icechunk repository.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IcechunkRef {
+    /// The repository's default branch (`main`).
     Default,
+    /// The tip of the named branch.
     Branch(String),
+    /// The snapshot the named tag points at.
     Tag(String),
+    /// An explicit Crockford-Base32 snapshot id.
     Snapshot(String),
 }
 
@@ -86,10 +90,14 @@ impl IcechunkRef {
         Ok(Self::Default)
     }
 
+    /// Whether this ref always resolves to the same snapshot (only explicit snapshot ids do;
+    /// branches and tags can move).
     pub fn is_immutable(&self) -> bool {
         matches!(self, Self::Snapshot(_))
     }
 
+    /// Stable string identifying this ref (e.g. `branch:main`, `snapshot:<id>`) for use in
+    /// external cache keys.
     pub fn cache_key_suffix(&self) -> String {
         match self {
             Self::Default => "branch:main".to_string(),
@@ -900,10 +908,12 @@ impl IcechunkStore {
         &self.allowed_vcc_prefixes
     }
 
+    /// Crockford-Base32 id of the pinned snapshot.
     pub fn snapshot_id(&self) -> &str {
         &self.snapshot.snapshot_id
     }
 
+    /// Zarr hierarchy (groups and arrays) of the pinned snapshot.
     pub fn hierarchy(&self) -> Arc<ZarrHierarchy> {
         Arc::clone(&self.hierarchy)
     }

@@ -9,11 +9,23 @@ description = "Pure-Rust, sans-IO, WASM-ready read-only Icechunk v1/v2 and Kerch
 readme = "README.md"
 keywords = ["zarr", "icechunk", "kerchunk", "wasm", "virtual"]
 categories = ["science", "wasm", "encoding"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[features]
+default = ["kerchunk", "icechunk"]
+## Kerchunk v1 JSON reference stores (`KerchunkStore`); pulls in `base64`.
+kerchunk = ["dep:base64"]
+## Icechunk v1/v2 repositories (`IcechunkStore`); pulls in `ruzstd`.
+icechunk = ["dep:ruzstd"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-base64 = "0.22"
+base64 = { version = "0.22", optional = true, default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-ruzstd = "0.8"
+ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 serde_json = "1"
 thiserror = "2"
 
@@ -24,3 +36,5 @@ futures-executor = "0.3"
 unsafe_code = "forbid"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(fuzzing)'] }
