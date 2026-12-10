@@ -1019,7 +1019,14 @@ fn fetch_chunk_payloads_caps_native_and_store_key_paths() {
     let keys = vec!["a/0".to_string()];
     let err = run_async(fetch_chunk_payloads(&BigNativeStore, &keys, false, 1)).unwrap_err();
     assert!(
-        matches!(err, VirtualStoreError::ChunkTooLarge { cap: 16, bytes: 64, .. }),
+        matches!(
+            err,
+            VirtualStoreError::ChunkTooLarge {
+                cap: 16,
+                bytes: 64,
+                ..
+            }
+        ),
         "{err:?}"
     );
 
@@ -1050,9 +1057,15 @@ fn get_external_ranges_enforces_the_cap_on_wrappers() {
     );
     let cap = store.max_chunk_bytes() as u64;
     let err = run_async(store.get_external_ranges("/tmp/x", &[(0, cap + 1)])).unwrap_err();
-    assert!(matches!(err, VirtualStoreError::ChunkTooLarge { .. }), "{err:?}");
+    assert!(
+        matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
+        "{err:?}"
+    );
     let err = run_async(store.get_external_ranges("/tmp/x", &[(u64::MAX, 2)])).unwrap_err();
-    assert!(matches!(err, VirtualStoreError::InvalidRange { .. }), "{err:?}");
+    assert!(
+        matches!(err, VirtualStoreError::InvalidRange { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -1073,7 +1086,9 @@ fn empty_store_byte_range_never_touches_the_backend_on_any_read_path() {
     run_async(async {
         let inner = &store.inner;
         assert_eq!(
-            fetch_target_range(&store, inner, "k", target(), 3, 3).await.unwrap(),
+            fetch_target_range(&store, inner, "k", target(), 3, 3)
+                .await
+                .unwrap(),
             Some(vec![])
         );
         assert_eq!(

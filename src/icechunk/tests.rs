@@ -376,7 +376,8 @@ fn icechunk_rejects_oversized_native_and_virtual_chunk_lengths() {
             "{err:?}"
         );
         // The resolver-minted StoreKey redeems through the snapshot and obeys the same cap.
-        let Some(ChunkLocation::StoreKey(minted)) = store.resolve_chunk("temp/c/0/0").await.unwrap()
+        let Some(ChunkLocation::StoreKey(minted)) =
+            store.resolve_chunk("temp/c/0/0").await.unwrap()
         else {
             panic!("native chunk should resolve to a StoreKey");
         };
@@ -1001,10 +1002,7 @@ fn forged_native_sentinel_keys_cannot_read_raw_chunk_objects() {
         );
         mem.insert(
             format!("manifests/{}", encode_crockford(&man)),
-            build_icechunk_manifest(
-                man,
-                &[(node, &[TestChunk::Native(vec![0, 0], cid, 2, 3)])],
-            ),
+            build_icechunk_manifest(man, &[(node, &[TestChunk::Native(vec![0, 0], cid, 2, 3)])]),
         );
         // A raw object (e.g. another array's chunk) that no manifest entry points at in full.
         mem.insert(chunk_key, b"abSECRETcd".to_vec());
