@@ -143,20 +143,25 @@ impl ZarrHierarchy {
     pub async fn open(store: &dyn Store, limits: &ReadLimits) -> Result<Self, Error> {
         if let Some(raw) = fetch(store, "zarr.json", limits).await? {
             let root: Value = serde_json::from_slice(&raw)?;
-            return Self::open_v3(store, &root, limits).await;
+            return Self::open_v3(store, &root, raw.len(), limits).await;
         }
         if let Some(raw) = fetch(store, ".zmetadata", limits).await? {
             return Self::open_v2_consolidated(&raw);
         }
         if let Some(raw) = fetch(store, ".zgroup", limits).await? {
             validate_v2_group(&raw)?;
-            let attrs = match fetch(store, ".zattrs", limits).await? {
-                Some(bytes) => object_map(&serde_json::from_slice::<Value>(&bytes)?),
-                None => BTreeMap::new(),
+            let (attrs, zattrs_len) = match fetch(store, ".zattrs", limits).await? {
+                Some(bytes) => (
+                    object_map(&serde_json::from_slice::<Value>(&bytes)?),
+                    bytes.len(),
+                ),
+                None => (BTreeMap::new(), 0),
             };
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Group(GroupMeta::new(attrs)));
-            let unlistable = walk_group(store, ZarrVersion::V2, &mut nodes, limits).await?;
+            let root_bytes = raw.len() + zattrs_len;
+            let unlistable =
+                walk_group(store, ZarrVersion::V2, &mut nodes, root_bytes, limits).await?;
             return Ok(Self::walked(ZarrVersion::V2, nodes, unlistable));
         }
         if let Some(raw) = fetch(store, ".zarray", limits).await? {
@@ -180,6 +185,7 @@ impl ZarrHierarchy {
     async fn open_v3(
         store: &dyn Store,
         root_val: &Value,
+        root_bytes: usize,
         limits: &ReadLimits,
     ) -> Result<Self, Error> {
         match root_val.get("zarr_format").and_then(Value::as_u64) {
@@ -248,7 +254,7 @@ impl ZarrHierarchy {
                 unlistable: BTreeSet::new(),
             });
         }
-        let unlistable = walk_group(store, ZarrVersion::V3, &mut nodes, limits).await?;
+        let unlistable = walk_group(store, ZarrVersion::V3, &mut nodes, root_bytes, limits).await?;
         Ok(Self::walked(ZarrVersion::V3, nodes, unlistable))
     }
 
@@ -361,6 +367,7 @@ async fn walk_group(
     store: &dyn Store,
     version: ZarrVersion,
     nodes: &mut BTreeMap<String, ZarrNode>,
+    root_bytes: usize,
     limits: &ReadLimits,
 ) -> Result<BTreeSet<String>, Error> {
     let mut unlistable = BTreeSet::new();
@@ -387,6 +394,9 @@ async fn walk_group(
         }
         Ok(())
     };
+
+    // The root node was inserted by the caller; it counts against both budgets.
+    charge(root_bytes, 0)?;
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
@@ -563,5 +573,32 @@ mod tests {
         let err = block_on(ZarrHierarchy::open(&mem, &limits)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         assert_eq!(open(&mem).unwrap().nodes().len(), 5);
+    }
+
+    #[test]
+    fn walk_budgets_include_the_root() {
+        let mut v2 = MemoryStore::new();
+        v2.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
+        v2.insert(".zattrs", b"{}".to_vec());
+        // 19 bytes of root metadata exceed a 16-byte walk budget even with no children.
+        let tight = ReadLimits::default().with_max_hierarchy_metadata_bytes(16);
+        let err = block_on(ZarrHierarchy::open(&v2, &tight)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        // The root itself is a node.
+        let none = ReadLimits::default().with_max_hierarchy_nodes(0);
+        let err = block_on(ZarrHierarchy::open(&v2, &none)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        let exact = ReadLimits::default()
+            .with_max_hierarchy_nodes(1)
+            .with_max_hierarchy_metadata_bytes(19);
+        assert!(block_on(ZarrHierarchy::open(&v2, &exact)).is_ok());
+
+        let mut v3 = MemoryStore::new();
+        v3.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        let err = block_on(ZarrHierarchy::open(&v3, &none)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     }
 }
