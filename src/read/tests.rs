@@ -1617,3 +1617,40 @@ fn range_lists_refuse_in_the_same_order_as_single_reads() {
     );
     assert_eq!(store.inner().call_count(), 0);
 }
+
+/// A backend that answers every read with two bytes while claiming a 10-byte object.
+#[derive(Debug)]
+struct ShortTailStore;
+
+impl Store for ShortTailStore {
+    fn get<'a>(
+        &'a self,
+        _key: &'a str,
+        _opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<GetResult>> {
+        Box::pin(async { Ok(Some(GetResult::new(vec![0u8; 2]).with_total_size(10))) })
+    }
+
+    fn origin(&self) -> Origin {
+        Origin::Local
+    }
+}
+
+#[test]
+fn truncated_suffix_with_known_total_size_is_rejected() {
+    let store = vstore(
+        ShortTailStore,
+        resolver([("k", store_whole("blob"))]),
+        Unresolved::Missing,
+    );
+    // Four bytes of a 10-byte object were requested; two came back.
+    assert_eq!(
+        kind_of(read(&store, "k", with_range(GetRange::Suffix(4)))),
+        ErrorKind::Backend
+    );
+    // A suffix longer than the object must return the whole 10 bytes, not two.
+    assert_eq!(
+        kind_of(read(&store, "k", with_range(GetRange::Suffix(100)))),
+        ErrorKind::Backend
+    );
+}

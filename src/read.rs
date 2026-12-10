@@ -111,14 +111,22 @@ fn finish_whole(
             let bytes = check_len(key, res.bytes, r.len())?;
             Ok(GetResult { bytes, ..res })
         }
-        Some(GetRange::Suffix(n)) if res.bytes.len() as u64 > n => Err(Error::new(
-            ErrorKind::Backend,
-            format!(
-                "store returned {} bytes for a {n}-byte suffix",
-                res.bytes.len()
-            ),
-        )
-        .with_key(key)),
+        Some(GetRange::Suffix(n)) => {
+            let got = res.bytes.len() as u64;
+            // With a known object size the tail length is exact; otherwise only bound it.
+            let bad = match res.total_size {
+                Some(total) => got != n.min(total),
+                None => got > n,
+            };
+            if bad {
+                return Err(Error::new(
+                    ErrorKind::Backend,
+                    format!("store returned {got} bytes for a {n}-byte suffix"),
+                )
+                .with_key(key));
+            }
+            Ok(res)
+        }
         _ => Ok(res),
     }
 }
