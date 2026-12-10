@@ -1035,3 +1035,35 @@ fn forged_native_sentinel_keys_cannot_read_raw_chunk_objects() {
         assert_eq!(got, vec![Some(b"SEC".to_vec())]);
     });
 }
+
+#[test]
+fn directly_constructed_refs_are_revalidated_on_resolution() {
+    block_on(async {
+        let backing = MemoryStore::new();
+        for bad in [
+            IcechunkRef::Branch("../../etc".into()),
+            IcechunkRef::Branch(String::new()),
+            IcechunkRef::Tag("v1/foo".into()),
+            IcechunkRef::Tag("a?b".into()),
+            IcechunkRef::Snapshot("snap%201".into()),
+            IcechunkRef::Snapshot("a/b".into()),
+        ] {
+            let err = resolve_snapshot_id(&backing, &bad).await.unwrap_err();
+            assert!(
+                matches!(err, VirtualStoreError::InvalidRef { .. }),
+                "{bad:?}: {err:?}"
+            );
+            let backing: Arc<dyn ZarrStore> = Arc::new(MemoryStore::new());
+            assert!(matches!(
+                IcechunkStore::open(backing, &bad).await,
+                Err(VirtualStoreError::InvalidRef { .. })
+            ));
+        }
+        assert_eq!(
+            resolve_snapshot_id(&backing, &IcechunkRef::Snapshot("ABC".into()))
+                .await
+                .unwrap(),
+            "ABC"
+        );
+    });
+}

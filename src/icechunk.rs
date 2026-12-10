@@ -707,6 +707,13 @@ pub async fn resolve_snapshot_id_with_config(
     ref_spec: &IcechunkRef,
     config: &VirtualStoreConfig,
 ) -> Result<String, VirtualStoreError> {
+    // `IcechunkRef` variants are public, so re-validate here rather than trusting `from_parts`.
+    match ref_spec {
+        IcechunkRef::Default => {}
+        IcechunkRef::Branch(b) => validate_ref_token("branch", b)?,
+        IcechunkRef::Tag(t) => validate_ref_token("tag", t)?,
+        IcechunkRef::Snapshot(s) => validate_ref_token("snapshot", s)?,
+    }
     let max_bytes = config.max_manifest_bytes;
     let raw_cap = max_raw_object_bytes(max_bytes);
     match ref_spec {
