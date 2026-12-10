@@ -827,6 +827,11 @@ pub async fn fetch_target_range_validated(
                 start,
                 end,
             )?;
+            if abs_start == abs_end && validator.is_none() {
+                // Same policy as `fetch_target_range`: an empty slice never touches the backend.
+                // With a validator the read still goes through so a stale revision is detected.
+                return Ok(Some(Vec::new()));
+            }
             match inner
                 .get_range_validated(&key, abs_start, abs_end, validator)
                 .await

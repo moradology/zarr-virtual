@@ -1054,3 +1054,45 @@ fn get_external_ranges_enforces_the_cap_on_wrappers() {
     let err = run_async(store.get_external_ranges("/tmp/x", &[(u64::MAX, 2)])).unwrap_err();
     assert!(matches!(err, VirtualStoreError::InvalidRange { .. }), "{err:?}");
 }
+
+#[test]
+fn empty_store_byte_range_never_touches_the_backend_on_any_read_path() {
+    // `inner` has no `chunks/x` object: any backend read would error or return None.
+    let store = VirtualZarrStore::new(
+        MemoryStore::new(),
+        MapResolver {
+            map: HashMap::new(),
+        },
+        false,
+    );
+    let target = || ChunkTarget::StoreByteRange {
+        key: "chunks/x".into(),
+        offset: 4,
+        length: 8,
+    };
+    run_async(async {
+        let inner = &store.inner;
+        assert_eq!(
+            fetch_target_range(&store, inner, "k", target(), 3, 3).await.unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            fetch_target_range_validated(&store, inner, "k", target(), 3, 3, None)
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            fetch_target_ranges_for_key_validated(&store, inner, "k", target(), &[(3, 0)], None)
+                .await
+                .unwrap(),
+            vec![Some(vec![])]
+        );
+        assert_eq!(
+            fetch_target_ranges_for_key(&store, inner, "k", target(), &[(3, 0)])
+                .await
+                .unwrap(),
+            vec![Some(vec![])]
+        );
+    });
+}
