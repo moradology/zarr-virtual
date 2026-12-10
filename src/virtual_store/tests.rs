@@ -990,3 +990,67 @@ fn batch_reads_fall_back_to_inner_for_unresolved_keys_like_single_key_reads() {
         "{err:?}"
     );
 }
+
+/// A non-virtual store whose `get` ignores any cap (as a plain adapter would).
+struct BigNativeStore;
+
+impl ZarrStore for BigNativeStore {
+    fn get<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        Box::pin(async { Ok(Some(vec![0u8; 64])) })
+    }
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _start: u64,
+        _end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn max_chunk_bytes(&self) -> usize {
+        16
+    }
+}
+
+#[test]
+fn fetch_chunk_payloads_caps_native_and_store_key_paths() {
+    let keys = vec!["a/0".to_string()];
+    let err = run_async(fetch_chunk_payloads(&BigNativeStore, &keys, false, 1)).unwrap_err();
+    assert!(
+        matches!(err, VirtualStoreError::ChunkTooLarge { cap: 16, bytes: 64, .. }),
+        "{err:?}"
+    );
+
+    // StoreKey path through a wrapper whose inner returns more than the cap.
+    let mut map = HashMap::new();
+    map.insert("v/0".to_string(), ChunkLocation::StoreKey("raw".into()));
+    let store = VirtualZarrStore::new(BigNativeStore, MapResolver { map }, false);
+    let keys = vec!["v/0".to_string()];
+    let err = run_async(fetch_chunk_payloads(&store, &keys, false, 1)).unwrap_err();
+    assert!(
+        matches!(err, VirtualStoreError::ChunkTooLarge { cap: 16, .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn get_external_ranges_enforces_the_cap_on_wrappers() {
+    let store = VirtualZarrStore::new(
+        CountingRangeStore {
+            inner: MemoryStore::new(),
+            external_calls: AtomicUsize::new(0),
+            remote: false,
+        },
+        MapResolver {
+            map: HashMap::new(),
+        },
+        false,
+    );
+    let cap = store.max_chunk_bytes() as u64;
+    let err = run_async(store.get_external_ranges("/tmp/x", &[(0, cap + 1)])).unwrap_err();
+    assert!(matches!(err, VirtualStoreError::ChunkTooLarge { .. }), "{err:?}");
+    let err = run_async(store.get_external_ranges("/tmp/x", &[(u64::MAX, 2)])).unwrap_err();
+    assert!(matches!(err, VirtualStoreError::InvalidRange { .. }), "{err:?}");
+}

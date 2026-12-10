@@ -62,6 +62,26 @@ fn check_virtual_range(chunk_key: &str, offset: u64, length: u64) -> Result<(), 
     Ok(())
 }
 
+/// Validate a batch of external `(offset, len)` ranges against the per-read cap and `u64`
+/// overflow. Shared by every `get_external_ranges` override so no entry point skips the cap.
+pub(crate) fn check_external_range_batch(
+    cap: usize,
+    uri: &str,
+    ranges: &[(u64, u64)],
+) -> Result<(), VirtualStoreError> {
+    for &(offset, len) in ranges {
+        if len > cap as u64 {
+            return Err(VirtualStoreError::ChunkTooLarge {
+                chunk_key: uri.to_string(),
+                bytes: usize::try_from(len).unwrap_or(usize::MAX),
+                cap,
+            });
+        }
+        check_virtual_range(uri, offset, len)?;
+    }
+    Ok(())
+}
+
 /// Reject an inline payload larger than the per-read cap, so inline and external chunks obey the
 /// same [`ZarrStore::max_chunk_bytes`] limit.
 fn check_inline_cap(cap: usize, logical_key: &str, len: usize) -> Result<(), VirtualStoreError> {
@@ -148,7 +168,17 @@ pub fn fetch_chunk_payloads<'a>(
             let fetched: Vec<Result<SlotChunk, VirtualStoreError>> = stream::iter(0..keys.len())
                 .map(|slot| async move {
                     let key = &keys[slot];
-                    let Some(raw) = store.get(key).await? else {
+                    let fetched = match store.get_bounded(key, cap).await {
+                        Err(VirtualStoreError::CapExceeded { computed, .. }) => {
+                            return Err(VirtualStoreError::ChunkTooLarge {
+                                chunk_key: key.clone(),
+                                bytes: computed,
+                                cap,
+                            });
+                        }
+                        other => other?,
+                    };
+                    let Some(raw) = fetched else {
                         if has_fill {
                             return Ok((slot, None));
                         }
@@ -236,7 +266,10 @@ pub fn fetch_chunk_payloads<'a>(
             let res: Vec<Result<SlotChunk, VirtualStoreError>> = stream::iter(store_gets)
                 .map(|(slot, k, orig_key)| async move {
                     match store.get_resolved_store_key(&k).await {
-                        Ok(Some(raw)) => Ok((slot, Some(raw))),
+                        Ok(Some(raw)) => {
+                            check_inline_cap(cap, &orig_key, raw.len())?;
+                            Ok((slot, Some(raw)))
+                        }
                         Ok(None) => {
                             if has_fill {
                                 Ok((slot, None))
@@ -1458,6 +1491,7 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
         Box::pin(async move {
             self.check_external_uri(uri)?;
+            check_external_range_batch(self.max_chunk_bytes(), uri, ranges)?;
             self.inner.get_external_ranges(uri, ranges).await
         })
     }

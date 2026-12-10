@@ -23,7 +23,7 @@ use crate::policy::authorize_endpoint;
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
 use crate::text::normalize_path_segments as normalize_rel_segments;
 use crate::uri::{classify_uri_base, is_remote_uri, resolve_against_base};
-use crate::virtual_store::ChunkTarget;
+use crate::virtual_store::{ChunkTarget, check_external_range_batch};
 
 /// Default upper bound (128 MiB) when loading a Kerchunk v1 JSON manifest.
 pub const MAX_KERCHUNK_MANIFEST_BYTES: usize = DEFAULT_MAX_KERCHUNK_MANIFEST_BYTES;
@@ -293,8 +293,8 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
 }
 
 impl<S: ZarrStore> KerchunkStore<S> {
-    /// Clone the location for `trimmed`, refusing an inline payload over the read cap *before*
-    /// copying it, so oversized inline keys never allocate per request.
+    /// Clone the location for a full-chunk read (`resolve_chunk(s)`), refusing an inline payload
+    /// over the read cap *before* copying it, so oversized inline keys never allocate per batch.
     fn clone_location_capped(
         &self,
         trimmed: &str,
@@ -312,9 +312,12 @@ impl<S: ZarrStore> KerchunkStore<S> {
         }
     }
 
+    /// Single-key target resolution. Deliberately *not* capped here: the per-read cap applies to
+    /// the bytes a read returns (enforced by the `fetch_target_*` helpers), so `size()` and small
+    /// `get_range()` calls on a large inline chunk behave like they do in the other stores.
     fn resolve_target(&self, trimmed: &str) -> Result<Option<ChunkTarget>, VirtualStoreError> {
-        if let Some(loc) = self.clone_location_capped(trimmed, trimmed)? {
-            return Ok(Some(ChunkTarget::from(loc)));
+        if let Some(loc) = self.refs.get(trimmed) {
+            return Ok(Some(ChunkTarget::from(loc.clone())));
         }
         if trimmed == ".zmetadata" {
             return Ok(self.synthesize_v2_consolidated().map(ChunkTarget::Inline));
@@ -362,6 +365,7 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
         Box::pin(async move {
             self.check_external_uri(uri)?;
+            check_external_range_batch(self.config.max_chunk_bytes, uri, ranges)?;
             self.inner.get_external_ranges(uri, ranges).await
         })
     }

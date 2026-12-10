@@ -31,7 +31,9 @@ use crate::hierarchy::{ZarrHierarchy, ZarrNode};
 use crate::meta::{ArrayMeta, GroupMeta};
 use crate::policy::authorize_endpoint;
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
-use crate::virtual_store::{ChunkTarget, fetch_target_get, is_allowed_by_prefixes};
+use crate::virtual_store::{
+    ChunkTarget, check_external_range_batch, fetch_target_get, is_allowed_by_prefixes,
+};
 
 pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
 pub(crate) const IMPL_NAME_LEN: usize = 24;
@@ -1217,21 +1219,7 @@ impl ZarrStore for IcechunkStore {
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
         Box::pin(async move {
             self.authorize_external_uri(uri)?;
-            for &(offset, len) in ranges {
-                if len > self.config.max_chunk_bytes as u64 {
-                    return Err(VirtualStoreError::ChunkTooLarge {
-                        chunk_key: uri.to_string(),
-                        bytes: usize::try_from(len).unwrap_or(usize::MAX),
-                        cap: self.config.max_chunk_bytes,
-                    });
-                }
-                if offset.checked_add(len).is_none() {
-                    return Err(VirtualStoreError::InvalidRange {
-                        chunk_key: uri.to_string(),
-                        detail: "external chunk range overflow".into(),
-                    });
-                }
-            }
+            check_external_range_batch(self.config.max_chunk_bytes, uri, ranges)?;
             self.backing.get_external_ranges(uri, ranges).await
         })
     }

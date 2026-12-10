@@ -276,11 +276,13 @@ fn kerchunk_inline_payloads_obey_max_chunk_bytes() {
         block_on(store.get_range("a/0", 0, 16)),
         Err(VirtualStoreError::ChunkTooLarge { .. })
     ));
-    // Oversized inline payloads are refused before being cloned, even for small range reads.
-    assert!(matches!(
-        block_on(store.get_range("a/0", 0, 4)),
-        Err(VirtualStoreError::ChunkTooLarge { .. })
-    ));
+    // Only the bytes a read returns count against the cap: size() and small ranges on a large
+    // inline chunk succeed, matching the other stores.
+    assert_eq!(block_on(store.size("a/0")).unwrap(), Some(16));
+    assert_eq!(
+        block_on(store.get_range("a/0", 0, 4)).unwrap(),
+        Some(b"0123".to_vec())
+    );
     let dup = vec!["a/0".to_string(); 64];
     assert!(matches!(
         block_on(crate::store::VirtualChunkResolver::resolve_chunks(
@@ -298,6 +300,11 @@ fn kerchunk_inline_payloads_obey_max_chunk_bytes() {
         Err(VirtualStoreError::ChunkTooLarge { .. })
     ));
     assert_eq!(block_on(store.get("a/2")).unwrap(), Some(b"tiny".to_vec()));
+    // The direct external-range entry point enforces the cap too.
+    assert!(matches!(
+        block_on(store.get_external_ranges("/data/x.bin", &[(0, 9)])),
+        Err(VirtualStoreError::ChunkTooLarge { cap: 8, .. })
+    ));
 }
 
 #[test]
