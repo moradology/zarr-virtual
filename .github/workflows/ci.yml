@@ -46,7 +46,7 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      # `MaybeSend` / `MaybeSync` / `BoxFuture` relax their bounds on wasm32: check both shapes.
+      # `MaybeSend` / `MaybeSync` / `StoreFuture` relax their bounds on wasm32: check both shapes.
       - run: cargo check --target wasm32-unknown-unknown
       - run: cargo check --target wasm32-unknown-unknown --no-default-features
       - run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
