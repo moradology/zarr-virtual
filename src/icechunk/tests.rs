@@ -900,12 +900,80 @@ fn config_manifest_cap_is_enforced_when_opening_snapshots() {
 fn config_yaml_virtual_chunk_containers_are_parsed() {
     let yaml = "virtual_chunk_containers:\n  - url_prefix: \"s3://a/\"\n  - url_prefix: 'https://b.example'\nother: 1\n";
     assert_eq!(
-        parse_vcc_prefixes_from_config_yaml(yaml),
-        vec!["s3://a/".to_string(), "https://b.example".to_string()]
+        parse_vcc_policy_from_config_yaml(yaml),
+        VccPolicy::Restricted(vec!["s3://a/".to_string(), "https://b.example".to_string()])
     );
-    assert!(parse_vcc_prefixes_from_config_yaml("virtual_chunk_containers: []\n").is_empty());
+    for empty in [
+        "virtual_chunk_containers: []\n",
+        "virtual_chunk_containers: {}\n",
+        "virtual_chunk_containers:\nother: 1\n",
+    ] {
+        assert_eq!(
+            parse_vcc_policy_from_config_yaml(empty),
+            VccPolicy::Restricted(vec![]),
+            "{empty:?}"
+        );
+    }
+    assert_eq!(
+        parse_vcc_policy_from_config_yaml("other: 1\n"),
+        VccPolicy::Unconfigured
+    );
     assert_ne!(
         IcechunkStore::config_yaml_fingerprint(Some(b"a")),
         IcechunkStore::config_yaml_fingerprint(None)
     );
+}
+
+#[test]
+fn empty_virtual_chunk_containers_deny_all_virtual_targets() {
+    block_on(async {
+        let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+        let snap_id = encode_crockford(&snap);
+        for yaml in [
+            "virtual_chunk_containers: []\n",
+            "virtual_chunk_containers: {}\n",
+        ] {
+            let mut mem = MemoryStore::new();
+            mem.insert("config.yaml", yaml.as_bytes().to_vec());
+            mem.insert(
+                format!("snapshots/{snap_id}"),
+                simple_snapshot(snap, man, node),
+            );
+            mem.insert(
+                format!("manifests/{}", encode_crockford(&man)),
+                build_icechunk_manifest(
+                    man,
+                    &[(
+                        node,
+                        &[TestChunk::Virtual(
+                            vec![0, 0],
+                            "https://any.example/a.bin".into(),
+                            0,
+                            4,
+                        )],
+                    )],
+                ),
+            );
+            mem.insert("https://any.example/a.bin", vec![1, 2, 3, 4]);
+            let backing: Arc<dyn ZarrStore> = Arc::new(mem);
+            let store = IcechunkStore::open_snapshot(backing, &snap_id)
+                .await
+                .unwrap();
+            assert!(store.virtual_chunk_container_prefixes().is_empty());
+            assert!(matches!(
+                store.get("grp/a/c/0/0").await,
+                Err(VirtualStoreError::Forbidden(_))
+            ));
+            assert!(matches!(
+                store.resolve_chunk("grp/a/c/0/0").await,
+                Err(VirtualStoreError::Forbidden(_))
+            ));
+            assert!(matches!(
+                store
+                    .get_external_ranges("https://any.example/a.bin", &[(0, 4)])
+                    .await,
+                Err(VirtualStoreError::Forbidden(_))
+            ));
+        }
+    });
 }

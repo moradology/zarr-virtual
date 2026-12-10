@@ -578,9 +578,39 @@ fn parse_ref_json_snapshot(bytes: &[u8], key: &str) -> Result<String, VirtualSto
     Ok(snap.to_string())
 }
 
-/// Extract optional `url_prefix` strings from `config.yaml` under `virtual_chunk_containers`.
-fn parse_vcc_prefixes_from_config_yaml(text: &str) -> Vec<String> {
+/// Virtual-chunk-container policy declared by a repository's `config.yaml`.
+///
+/// `Unconfigured` (no `config.yaml`, or no `virtual_chunk_containers` key) leaves virtual targets
+/// to the endpoint policy alone. `Restricted` is an explicit allowlist: an empty list (`[]` / `{}`
+/// or a block without any `url_prefix`) denies every virtual target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VccPolicy {
+    Unconfigured,
+    Restricted(Vec<String>),
+}
+
+impl VccPolicy {
+    fn prefixes(&self) -> &[String] {
+        match self {
+            Self::Unconfigured => &[],
+            Self::Restricted(p) => p,
+        }
+    }
+
+    fn check(&self, uri: &str) -> Result<(), VirtualStoreError> {
+        match self {
+            Self::Restricted(p) if !is_allowed_by_prefixes(p, uri) => {
+                Err(VirtualStoreError::Forbidden(uri.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Extract `url_prefix` strings from `config.yaml` under `virtual_chunk_containers`.
+fn parse_vcc_policy_from_config_yaml(text: &str) -> VccPolicy {
     let mut out = Vec::new();
+    let mut declared = false;
     let mut in_vcc = false;
     let mut vcc_indent = 0usize;
     for line in text.lines() {
@@ -590,6 +620,7 @@ fn parse_vcc_prefixes_from_config_yaml(text: &str) -> Vec<String> {
         }
         let indent = line.len() - line.trim_start().len();
         if let Some(rest) = trimmed.strip_prefix("virtual_chunk_containers:") {
+            declared = true;
             if rest.trim() == "[]" || rest.trim() == "{}" {
                 in_vcc = false;
             } else {
@@ -618,7 +649,11 @@ fn parse_vcc_prefixes_from_config_yaml(text: &str) -> Vec<String> {
             }
         }
     }
-    out
+    if declared {
+        VccPolicy::Restricted(out)
+    } else {
+        VccPolicy::Unconfigured
+    }
 }
 
 /// Cap on a `refs/**/ref.json` object (a tiny JSON document naming one snapshot id).
@@ -802,7 +837,7 @@ pub struct IcechunkStore {
     backing: Arc<dyn ZarrStore>,
     snapshot: ParsedSnapshot,
     hierarchy: Arc<ZarrHierarchy>,
-    allowed_vcc_prefixes: Vec<String>,
+    vcc_policy: VccPolicy,
     config_fingerprint: String,
     config: VirtualStoreConfig,
     manifests: Mutex<BoundedFifoCache<Arc<NodeChunkMap>>>,
@@ -812,7 +847,7 @@ impl std::fmt::Debug for IcechunkStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IcechunkStore")
             .field("snapshot_id", &self.snapshot.snapshot_id)
-            .field("allowed_vcc_prefixes", &self.allowed_vcc_prefixes)
+            .field("vcc_policy", &self.vcc_policy)
             .field("config_fingerprint", &self.config_fingerprint)
             .finish_non_exhaustive()
     }
@@ -872,11 +907,11 @@ impl IcechunkStore {
         }
         let hierarchy = Arc::new(ZarrHierarchy::from_v3_nodes(snapshot.nodes.clone()));
         let config_fingerprint = Self::config_yaml_fingerprint(config_yaml);
-        let allowed_vcc_prefixes = match config_yaml {
+        let vcc_policy = match config_yaml {
             Some(cfg_bytes) => {
-                parse_vcc_prefixes_from_config_yaml(&String::from_utf8_lossy(cfg_bytes))
+                parse_vcc_policy_from_config_yaml(&String::from_utf8_lossy(cfg_bytes))
             }
-            None => Vec::new(),
+            None => VccPolicy::Unconfigured,
         };
         let manifests = Mutex::new(BoundedFifoCache::new(config.max_cached_manifests));
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -884,7 +919,7 @@ impl IcechunkStore {
             backing,
             snapshot,
             hierarchy,
-            allowed_vcc_prefixes,
+            vcc_policy,
             config_fingerprint,
             config,
             manifests,
@@ -924,7 +959,7 @@ impl IcechunkStore {
 
     /// Virtual chunk container URL prefixes declared by the repository's `config.yaml`.
     pub fn virtual_chunk_container_prefixes(&self) -> &[String] {
-        &self.allowed_vcc_prefixes
+        self.vcc_policy.prefixes()
     }
 
     /// Crockford-Base32 id of the pinned snapshot.
@@ -1000,11 +1035,7 @@ impl IcechunkStore {
     }
 
     fn authorize_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        if !self.allowed_vcc_prefixes.is_empty()
-            && !is_allowed_by_prefixes(&self.allowed_vcc_prefixes, uri)
-        {
-            return Err(VirtualStoreError::Forbidden(uri.to_string()));
-        }
+        self.vcc_policy.check(uri)?;
         authorize_endpoint(&self.config, self.backing.is_remote_store(), uri)?;
         self.backing.check_external_uri(uri)
     }
