@@ -1,0 +1,491 @@
+//! Differential oracle: compare `zarr-virtual` against fsspec's `ReferenceFileSystem` (Kerchunk)
+//! and the official Python `icechunk` package.
+//!
+//! Ignored by default: it needs fixtures written by `tests/oracle/run.sh` (which pins the
+//! reference versions and calls `uv run --with ...`). Run it with
+//!
+//! ```text
+//! tests/oracle/run.sh            # generates fixtures, then runs this test
+//! ```
+//!
+//! or, with fixtures already generated, `ZARR_VIRTUAL_ORACLE_DIR=<dir> cargo test --test oracle
+//! -- --ignored`. Expectations (the *reference* behaviour) come only from the Python generators;
+//! authorization expectations deliberately stay in the recording-mock tests, so the I/O policy
+//! used here (local files allowed) can never decide a security result.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+use zarr_virtual::{
+    ByteRange, EndpointPolicy, Error, ErrorKind, GetOptions, GetRange, GetResult, IcechunkRef,
+    IcechunkStore, KerchunkStore, LocalTargets, Origin, Store, StoreFuture, UndeclaredContainers,
+    ZarrNode,
+};
+
+/// A read-only filesystem [`Store`] rooted at a directory; external targets are absolute paths
+/// or `file://` URIs.
+#[derive(Debug)]
+struct FsStore {
+    root: PathBuf,
+}
+
+fn serve(path: &Path, opts: &GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+    let data = match fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if path.is_dir() => {
+            let _ = e;
+            return Ok(None);
+        }
+        Err(e) => return Err(Error::backend(path.to_string_lossy(), e)),
+    };
+    let total = data.len() as u64;
+    let (s, e) = match opts.range {
+        None => (0, total),
+        Some(GetRange::Bounded(r)) if r.end() > total => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "range past end of object",
+            ));
+        }
+        Some(GetRange::Bounded(r)) => (r.offset(), r.end()),
+        Some(GetRange::Suffix(n)) => (total - n.min(total), total),
+    };
+    Ok(Some(
+        GetResult::new(data[s as usize..e as usize].to_vec()).with_total_size(total),
+    ))
+}
+
+impl Store for FsStore {
+    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+        Box::pin(async move { serve(&self.root.join(key), &opts) })
+    }
+    fn origin(&self) -> Origin {
+        Origin::Local
+    }
+    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            let Ok(rd) = fs::read_dir(self.root.join(prefix)) else {
+                return Ok(None);
+            };
+            let mut v: Vec<String> = rd
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            Ok(Some(v))
+        })
+    }
+    fn get_external<'a>(
+        &'a self,
+        uri: &'a zarr_virtual::AuthorizedUri,
+        opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<GetResult>> {
+        Box::pin(async move {
+            let p = uri.as_str();
+            let p = p.strip_prefix("file://").unwrap_or(p);
+            serve(Path::new(p), &opts)
+        })
+    }
+}
+
+fn oracle_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("ZARR_VIRTUAL_ORACLE_DIR")
+            .expect("ZARR_VIRTUAL_ORACLE_DIR must point at fixtures from tests/oracle/run.sh"),
+    )
+}
+
+fn json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap_or_else(|e| panic!("{path:?}: {e}"))).unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn opt_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+}
+
+/// Read `key` with the reference's `[start, end)` / suffix semantics. `None` = absent.
+async fn read_range<S: Store>(
+    store: &S,
+    key: &str,
+    range: Option<GetRange>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let mut opts = GetOptions::default();
+    if let Some(r) = range {
+        opts = opts.with_range(r);
+    }
+    Ok(store.get(key, opts).await?.map(|r| r.bytes.to_vec()))
+}
+
+fn mismatch(out: &mut Vec<String>, case: &str, field: &str, expected: String, actual: String) {
+    let clip = |s: String| {
+        if s.len() > 120 {
+            format!("{}…({} chars)", &s[..120], s.len())
+        } else {
+            s
+        }
+    };
+    if expected != actual {
+        let (expected, actual) = (clip(expected), clip(actual));
+        out.push(format!(
+            "{case}: {field}: expected {expected}, zarr-virtual {actual}"
+        ));
+    }
+}
+
+fn show(v: &Result<Option<Vec<u8>>, Error>) -> String {
+    match v {
+        Ok(Some(b)) => hex(b),
+        Ok(None) => "<missing>".into(),
+        Err(e) => format!("<error {:?}>", e.kind()),
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Kerchunk vs fsspec ReferenceFileSystem
+// --------------------------------------------------------------------------------------------
+
+async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
+    let expected = json(&root.join("expected.json"));
+    let mut checked = 0;
+    for (name, exp) in expected.as_object().unwrap() {
+        let dir = root.join(name);
+        let manifest_path = dir.join("manifest.json");
+        let store = KerchunkStore::builder(FsStore { root: dir.clone() })
+            .manifest_uri(manifest_path.to_string_lossy())
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+            .parse(&fs::read(&manifest_path).unwrap())
+            .unwrap_or_else(|e| panic!("{name}: parse: {e}"));
+
+        // Full-object length per key, to classify ranges (fsspec clamps past-end ranges, the
+        // `Store` contract rejects them: that stricter behaviour is intentional).
+        let mut full = std::collections::BTreeMap::<String, Option<usize>>::new();
+        for c in exp["cases"].as_array().unwrap() {
+            if c["start"].is_null() && c["end"].is_null() {
+                full.insert(
+                    c["key"].as_str().unwrap().into(),
+                    c["bytes"].as_str().map(|h| h.len() / 2),
+                );
+            }
+        }
+        for c in exp["cases"].as_array().unwrap() {
+            let key = c["key"].as_str().unwrap();
+            let (start, end) = (c["start"].as_i64(), c["end"].as_i64());
+            let len = full[key];
+            let want = c["bytes"].as_str().map(str::to_owned);
+            let case = format!("kerchunk/{name}/{key} [{start:?}..{end:?}]");
+            let range = match (start, end) {
+                (None, None) => None,
+                (Some(s), None) if s < 0 => Some(GetRange::Suffix(s.unsigned_abs())),
+                (Some(s), Some(e)) if s >= 0 && e >= s => {
+                    // Past-end bounded ranges are an intentional divergence; skip them.
+                    if len.is_some_and(|l| e as usize > l) {
+                        let got = read_range(
+                            &store,
+                            key,
+                            Some(GetRange::Bounded(
+                                ByteRange::from_bounds(s as u64, e as u64).unwrap(),
+                            )),
+                        )
+                        .await;
+                        if !matches!(&got, Err(e) if e.kind() == ErrorKind::InvalidInput) {
+                            mismatches.push(format!(
+                                "{case}: field past-end: expected InvalidInput, zarr-virtual {}",
+                                show(&got)
+                            ));
+                        }
+                        checked += 1;
+                        continue;
+                    }
+                    Some(GetRange::Bounded(
+                        ByteRange::from_bounds(s as u64, e as u64).unwrap(),
+                    ))
+                }
+                // Open-ended `start..` has no `GetRange` form: emulate with the known length.
+                (Some(s), None) => {
+                    let Some(l) = len else { continue };
+                    let s = (s as usize).min(l);
+                    let r = ByteRange::from_bounds(s as u64, l as u64).unwrap();
+                    Some(GetRange::Bounded(r))
+                }
+                _ => continue,
+            };
+            let got = read_range(&store, key, range).await;
+            let got_s = show(&got);
+            let want_s = want.clone().unwrap_or_else(|| "<missing>".into());
+            mismatch(mismatches, &case, "bytes", want_s, got_s);
+            checked += 1;
+        }
+
+        // Batched reads (`get_many`, `get_ranges`) must agree with the single-read oracle.
+        let keys: Vec<String> = full.keys().cloned().collect();
+        let many = store
+            .get_many(&keys, std::num::NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        for (k, got) in keys.iter().zip(many) {
+            let c = exp["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["key"] == *k && c["start"].is_null() && c["end"].is_null())
+                .unwrap();
+            mismatch(
+                mismatches,
+                &format!("kerchunk/{name}/{k} get_many"),
+                "bytes",
+                c["bytes"].as_str().unwrap_or("<missing>").to_owned(),
+                got.map_or("<missing>".into(), |b| hex(&b)),
+            );
+            checked += 1;
+            if let Some(Some(l)) = full.get(k).copied().map(|l| l.filter(|l| *l >= 3)) {
+                let ranges = [
+                    ByteRange::from_bounds(0, 1).unwrap(),
+                    ByteRange::from_bounds(1, 3).unwrap(),
+                    ByteRange::from_bounds(l as u64 - 1, l as u64).unwrap(),
+                ];
+                let got = store.get_ranges(k, &ranges, GetOptions::default()).await;
+                let want: Vec<String> = ranges
+                    .iter()
+                    .map(|r| {
+                        let hexs = c["bytes"].as_str().unwrap();
+                        hexs[2 * r.offset() as usize..2 * r.end() as usize].to_owned()
+                    })
+                    .collect();
+                let got = match got {
+                    Ok(Some(v)) => v.iter().map(|b| hex(b)).collect::<Vec<_>>(),
+                    other => vec![format!("{other:?}")],
+                };
+                mismatch(
+                    mismatches,
+                    &format!("kerchunk/{name}/{k} get_ranges"),
+                    "bytes",
+                    format!("{want:?}"),
+                    format!("{got:?}"),
+                );
+                checked += 1;
+            }
+        }
+
+        // Directory listings.
+        for (prefix, names) in exp["listing"].as_object().unwrap() {
+            let got = store.list_dir(prefix).await.unwrap();
+            let case = format!("kerchunk/{name}/ls({prefix:?})");
+            let want = serde_json::to_string(names).unwrap();
+            let got = match got {
+                Some(mut g) => {
+                    g.sort();
+                    serde_json::to_string(&g).unwrap()
+                }
+                None => "<none>".into(),
+            };
+            mismatch(mismatches, &case, "listing", want, got);
+            checked += 1;
+        }
+    }
+    checked
+}
+
+// --------------------------------------------------------------------------------------------
+// Icechunk vs the official Python implementation
+// --------------------------------------------------------------------------------------------
+
+async fn check_icechunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
+    let expected = json(&root.join("expected.json"));
+    let label = root.file_name().unwrap().to_string_lossy().into_owned();
+    let mut checked = 0;
+    let backing: Arc<dyn Store> = Arc::new(FsStore {
+        root: root.join("repo"),
+    });
+    for (version, exp) in expected["versions"].as_object().unwrap() {
+        let case = format!("icechunk/{label}/{version}");
+        let r: IcechunkRef = version.parse().unwrap();
+        let store = match IcechunkStore::builder(backing.clone())
+            .version(r)
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+            .open()
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                mismatches.push(format!("{case}: open: {e}"));
+                continue;
+            }
+        };
+        mismatch(
+            mismatches,
+            &case,
+            "snapshot id",
+            exp["snapshot"].as_str().unwrap().into(),
+            store.snapshot_id().to_string(),
+        );
+
+        // Hierarchy.
+        let h = store.hierarchy();
+        let want_nodes = exp["nodes"].as_object().unwrap();
+        let got_paths: Vec<&str> = h
+            .nodes()
+            .keys()
+            .map(String::as_str)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut want_paths: Vec<&str> = want_nodes.keys().map(String::as_str).collect();
+        want_paths.sort();
+        mismatch(
+            mismatches,
+            &case,
+            "node paths",
+            format!("{want_paths:?}"),
+            format!("{got_paths:?}"),
+        );
+        for (path, n) in want_nodes {
+            let node = h.node(path);
+            let kind = match node {
+                Some(ZarrNode::Array(_)) => "array",
+                Some(ZarrNode::Group(_)) => "group",
+                _ => "<absent>",
+            };
+            mismatch(
+                mismatches,
+                &format!("{case}/{path}"),
+                "kind",
+                n["kind"].as_str().unwrap().into(),
+                kind.into(),
+            );
+            if let (Some(ZarrNode::Array(a)), "array") = (node, n["kind"].as_str().unwrap()) {
+                let c = format!("{case}/{path}");
+                mismatch(
+                    mismatches,
+                    &c,
+                    "shape",
+                    n["shape"].to_string(),
+                    serde_json::to_string(&a.shape).unwrap(),
+                );
+                mismatch(
+                    mismatches,
+                    &c,
+                    "chunk_shape",
+                    n["chunks"].to_string(),
+                    serde_json::to_string(&a.chunk_shape).unwrap(),
+                );
+                mismatch(
+                    mismatches,
+                    &c,
+                    "data_type",
+                    n["dtype"].as_str().unwrap().into(),
+                    a.data_type.clone(),
+                );
+                mismatch(
+                    mismatches,
+                    &c,
+                    "fill_value",
+                    n["fill_value"].to_string(),
+                    a.fill_value.clone().unwrap_or(Value::Null).to_string(),
+                );
+            }
+            checked += 1;
+        }
+
+        // Keys: whole reads and ranges.
+        for k in exp["keys"].as_array().unwrap() {
+            let key = k["key"].as_str().unwrap();
+            let kc = format!("{case}/{key}");
+            let got = read_range(&store, key, None).await;
+            let want = k["bytes"]
+                .as_str()
+                .map_or("<missing>".to_string(), str::to_owned);
+            // `zarr.json` is re-serialized by each implementation; compare it as JSON below.
+            if key.ends_with("zarr.json") && k["bytes"].is_string() {
+                let w: Value =
+                    serde_json::from_slice(&unhex(k["bytes"].as_str().unwrap())).unwrap();
+                let g: Option<Value> = got
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|b| serde_json::from_slice(b).ok());
+                mismatch(
+                    mismatches,
+                    &kc,
+                    "metadata json",
+                    w.to_string(),
+                    g.map_or("<unparseable>".into(), |g| g.to_string()),
+                );
+            } else {
+                mismatch(mismatches, &kc, "bytes", want, show(&got));
+            }
+            checked += 1;
+            for r in k["ranges"].as_array().unwrap() {
+                let (range, rc) = if let Some(n) = opt_u64(&r["suffix"]) {
+                    (GetRange::Suffix(n), format!("{kc} suffix {n}"))
+                } else {
+                    let (s, e) = (r["start"].as_u64().unwrap(), r["end"].as_u64().unwrap());
+                    (
+                        GetRange::Bounded(ByteRange::from_bounds(s, e).unwrap()),
+                        format!("{kc} [{s}..{e}]"),
+                    )
+                };
+                let got = read_range(&store, key, Some(range)).await;
+                mismatch(
+                    mismatches,
+                    &rc,
+                    "bytes",
+                    r["bytes"].as_str().unwrap().into(),
+                    show(&got),
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs fixtures from tests/oracle/run.sh (Python + network); see module docs"]
+fn differential_oracle() {
+    let root = oracle_dir();
+    let mut mismatches = Vec::new();
+    let mut checked = 0;
+    futures_executor::block_on(async {
+        let k = root.join("kerchunk");
+        assert!(
+            k.join("expected.json").exists(),
+            "no kerchunk fixtures in {k:?}"
+        );
+        checked += check_kerchunk(&k, &mut mismatches).await;
+        let ic = root.join("icechunk");
+        let mut repos: Vec<PathBuf> = fs::read_dir(&ic)
+            .unwrap_or_else(|_| panic!("no icechunk fixtures in {ic:?}"))
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.join("expected.json").exists())
+            .collect();
+        repos.sort();
+        assert!(!repos.is_empty(), "no icechunk repositories in {ic:?}");
+        for r in repos {
+            checked += check_icechunk(&r, &mut mismatches).await;
+        }
+    });
+    eprintln!(
+        "oracle: {checked} comparisons, {} mismatches",
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} oracle mismatches:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}

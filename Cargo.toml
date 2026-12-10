@@ -40,3 +40,8 @@ unreachable_pub = "warn"
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(fuzzing)'] }
+
+[[test]]
+name = "oracle"
+path = "tests/oracle.rs"
+required-features = ["kerchunk", "icechunk"]

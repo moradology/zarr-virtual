@@ -1,0 +1,24 @@
+name: Differential oracle
+
+# Compares zarr-virtual against fsspec's ReferenceFileSystem (Kerchunk) and the official Python
+# `icechunk` (on-disk spec v1 and v2). Reference versions are pinned in tests/oracle/run.sh.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: tests/oracle/run.sh "$RUNNER_TEMP/oracle"

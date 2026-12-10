@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Differential oracle: generate fixtures with the pinned reference implementations, then run
+# the ignored `oracle` integration test against them. Needs `uv` and network access.
+#
+#   tests/oracle/run.sh [OUT_DIR]
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+out="${1:-$(mktemp -d)}"
+rm -rf "$out/kerchunk" "$out/icechunk"
+mkdir -p "$out"
+
+# Reference pins. Bump deliberately; the oracle is only meaningful against known versions.
+FSSPEC=2026.9.0
+ZARR=3.4.2
+NUMPY_PIN="numpy<3"
+# icechunk 1.1.x writes on-disk spec v1; 2.x can write v1 and v2.
+ICECHUNK_V1=1.1.21
+ICECHUNK_V2=2.4.1
+
+uv run --no-project --with "fsspec==$FSSPEC" python -I "$here/gen_kerchunk.py" "$out"
+
+uv run --no-project --with "icechunk==$ICECHUNK_V1" --with "zarr==$ZARR" --with "$NUMPY_PIN" \
+  python "$here/gen_icechunk.py" "$out" "icechunk-$ICECHUNK_V1-spec1"
+for spec in 1 2; do
+  uv run --no-project --with "icechunk==$ICECHUNK_V2" --with "zarr==$ZARR" --with "$NUMPY_PIN" \
+    python "$here/gen_icechunk.py" "$out" "icechunk-$ICECHUNK_V2-spec$spec" "$spec"
+done
+
+cd "$repo"
+ZARR_VIRTUAL_ORACLE_DIR="$out" cargo test --test oracle -- --ignored --nocapture

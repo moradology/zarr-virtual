@@ -1,0 +1,110 @@
+"""Generate Icechunk repositories with the official Python `icechunk` and record what it reads.
+
+usage: gen_icechunk.py OUT_DIR LABEL [SPEC_VERSION]
+Writes OUT_DIR/icechunk/<LABEL>/{repo/,objects/,expected.json}. The expectations come from
+reading every key back through icechunk's own zarr store, per snapshot (branch tip, tag, id).
+"""
+import json, os, sys
+import numpy as np
+import zarr
+import icechunk as ic
+from zarr.core.buffer import default_buffer_prototype
+from zarr.abc.store import RangeByteRequest, SuffixByteRequest
+
+out_dir, label = sys.argv[1], sys.argv[2]
+spec = int(sys.argv[3]) if len(sys.argv) > 3 else None
+root = os.path.abspath(os.path.join(out_dir, "icechunk", label))
+repo_dir, obj_dir = os.path.join(root, "repo"), os.path.join(root, "objects")
+os.makedirs(obj_dir, exist_ok=True)
+BLOB = bytes((i * 13 + 5) % 256 for i in range(1024))
+with open(os.path.join(obj_dir, "blob.bin"), "wb") as f: f.write(BLOB)
+prefix = "file://" + obj_dir + "/"
+
+cfg = ic.RepositoryConfig.default()
+cfg.inline_chunk_threshold_bytes = 16
+cfg.set_virtual_chunk_container(ic.VirtualChunkContainer(prefix, ic.local_filesystem_store(obj_dir)))
+kw = {}
+if spec is not None: kw["spec_version"] = spec
+storage = ic.local_filesystem_storage(repo_dir)
+repo = ic.Repository.create(storage, config=cfg, **kw)
+
+# --- commit 1: group + array with inline (tiny), native (large) and virtual chunks
+s = repo.writable_session("main")
+g = zarr.open_group(s.store, mode="w", zarr_format=3)
+g.attrs["title"] = "oracle"
+a = g.create_array("temp", shape=(4, 8), chunks=(2, 4), dtype="u1", fill_value=7, compressors=None)
+a[0:2, 0:4] = np.arange(8, dtype="u1").reshape(2, 4) + 1      # 8 bytes   -> inline
+sub = g.create_group("sub")
+b = sub.create_array("big", shape=(64,), chunks=(32,), dtype="u1", fill_value=0, compressors=None)
+b[0:32] = np.arange(32, dtype="u1") + 100                      # 32 bytes  -> native chunk
+b[32:64] = np.arange(32, dtype="u1") + 200
+v = g.create_array("virt", shape=(4,), chunks=(2,), dtype="u1", fill_value=0, compressors=None)
+s.store.set_virtual_ref("virt/c/0", prefix + "blob.bin", offset=10, length=2)
+s.store.set_virtual_ref("virt/c/1", prefix + "blob.bin", offset=1000, length=2)
+c1 = s.commit("first")
+repo.create_tag("v1", c1)
+
+# --- commit 2: overwrite a chunk, add a chunk
+s = repo.writable_session("main")
+g = zarr.open_group(s.store, mode="r+")
+g["temp"][2:4, 4:8] = np.full((2, 4), 99, dtype="u1")
+g["sub/big"][0:32] = np.arange(32, dtype="u1") + 50
+c2 = s.commit("second")
+repo.create_branch("dev", c1)
+
+def dump(session):
+    st = session.store
+    z = zarr.open_group(st, mode="r")
+    nodes = {}
+    for path, node in z.members(max_depth=None):
+        if isinstance(node, zarr.Array):
+            nodes[path] = {"kind": "array", "shape": list(node.shape), "chunks": list(node.chunks),
+                           "dtype": str(node.dtype), "fill_value": int(node.fill_value)}
+        else:
+            nodes[path] = {"kind": "group"}
+    keys = []
+    import asyncio
+    async def go():
+        ks = [k async for k in st.list()]
+        res = []
+        proto = default_buffer_prototype()
+        for k in sorted(ks):
+            if k.endswith("zarr.json"): pass
+            full = await st.get(k, proto)
+            fb = None if full is None else full.to_bytes()
+            entry = {"key": k, "bytes": None if fb is None else fb.hex(), "ranges": []}
+            # zarr.json is re-serialized per implementation: only whole-document JSON is comparable.
+            if fb is not None and not k.endswith("zarr.json"):
+                n = len(fb)
+                for (s_, e_) in [(0, 1), (1, min(3, n)), (0, n)]:
+                    if s_ >= e_ or e_ > n: continue
+                    r = await st.get(k, proto, byte_range=RangeByteRequest(s_, e_))
+                    entry["ranges"].append({"start": s_, "end": e_, "bytes": r.to_bytes().hex()})
+                for sfx in (1, 3, n):
+                    if sfx > n: continue
+                    r = await st.get(k, proto, byte_range=SuffixByteRequest(sfx))
+                    entry["ranges"].append({"suffix": sfx, "bytes": r.to_bytes().hex()})
+            res.append(entry)
+        # keys that must be absent: hole chunks inside the grid
+        for k in ["temp/c/1/0", "temp/c/0/1", "sub/big/c/2", "virt/c/5", "nothing/zarr.json"]:
+            if k not in ks:
+                assert await st.get(k, proto) is None, k
+                res.append({"key": k, "bytes": None, "ranges": []})
+        return res
+    return {"nodes": nodes, "keys": asyncio.run(go())}
+
+# Reopen with the container authorized so the official reader can serve virtual chunks.
+try:
+    from icechunk.credentials import LocalFileSystemAccess as _la
+except ImportError:  # icechunk 1.x has no sentinel; `None` is its documented spelling
+    _la = None
+repo = ic.Repository.open(storage, authorize_virtual_chunk_access={prefix: _la})
+
+expected = {"icechunk": ic.__version__, "zarr": zarr.__version__, "versions": {}}
+expected["versions"]["branch:main"] = {"snapshot": c2, **dump(repo.readonly_session(branch="main"))}
+expected["versions"]["tag:v1"] = {"snapshot": c1, **dump(repo.readonly_session(tag="v1"))}
+expected["versions"]["branch:dev"] = {"snapshot": c1, **dump(repo.readonly_session(branch="dev"))}
+expected["versions"]["snapshot:" + c1] = {"snapshot": c1, **dump(repo.readonly_session(snapshot_id=c1))}
+expected["objects_prefix"] = prefix
+with open(os.path.join(root, "expected.json"), "w") as f: json.dump(expected, f, indent=1)
+print("icechunk", ic.__version__, "spec", spec, "keys", len(expected["versions"]["branch:main"]["keys"]))
