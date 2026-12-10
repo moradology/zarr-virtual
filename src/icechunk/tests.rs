@@ -2217,3 +2217,32 @@ fn get_many_agrees_with_get_and_coalesces_reads_per_object() {
         "{calls:?}"
     );
 }
+
+#[test]
+fn manifest_interns_duplicate_virtual_chunk_uris() {
+    let node_id = [7u8; 8];
+    let uri = "https://cdn.example/shared.nc".to_string();
+    let raw = build_test_manifest(
+        [8u8; 12],
+        node_id,
+        &[
+            TestChunk::Virtual(vec![0, 0], uri.clone(), 0, 16),
+            TestChunk::Virtual(vec![0, 1], uri.clone(), 16, 16),
+            TestChunk::Virtual(vec![1, 0], "https://cdn.example/other.nc".into(), 0, 8),
+        ],
+    );
+    let parsed = parse_manifest_bytes(&raw, 1 << 20).unwrap();
+    let chunks = &parsed[&node_id];
+    let (
+        DecodedChunkRef::Virtual { location: a, .. },
+        DecodedChunkRef::Virtual { location: b, .. },
+    ) = (&chunks[[0u32, 0].as_slice()], &chunks[[0u32, 1].as_slice()])
+    else {
+        panic!("expected virtual chunk refs");
+    };
+    let DecodedChunkRef::Virtual { location: c, .. } = &chunks[[1u32, 0].as_slice()] else {
+        panic!("expected virtual chunk ref");
+    };
+    assert!(Arc::ptr_eq(a, b), "identical URIs should share one Arc");
+    assert!(!Arc::ptr_eq(a, c));
+}

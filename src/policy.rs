@@ -67,6 +67,7 @@ impl UrlPrefix {
     }
 
     /// The prefix text.
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -157,11 +158,13 @@ pub struct AuthorizedUri(Arc<str>);
 
 impl AuthorizedUri {
     /// The authorized target.
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
     /// Borrow the underlying shared string so internal re-authorization avoids reallocating.
+    #[inline]
     pub(crate) fn as_arc(&self) -> &Arc<str> {
         &self.0
     }
@@ -214,11 +217,13 @@ impl EndpointPolicy {
     }
 
     /// The remote-target rule.
+    #[inline]
     pub fn remote(&self) -> &RemoteTargets {
         &self.remote
     }
 
     /// The local-target rule.
+    #[inline]
     pub fn local(&self) -> &LocalTargets {
         &self.local
     }
@@ -281,11 +286,12 @@ impl EndpointPolicy {
         to: &str,
     ) -> Result<AuthorizedUri, Error> {
         let authorized = self.authorize(Origin::Remote, to)?;
-        let lower_from = from.as_str().trim().to_ascii_lowercase();
-        let lower_to = to.trim().to_ascii_lowercase();
-        let from_https =
-            lower_from.starts_with("https://") || lower_from.starts_with("/vsicurl/https://");
-        let to_http = lower_to.starts_with("http://") || lower_to.starts_with("/vsicurl/http://");
+        let from_trimmed = from.as_str().trim();
+        let to_trimmed = to.trim();
+        let from_https = starts_with_ignore_ascii_case(from_trimmed, "https://")
+            || starts_with_ignore_ascii_case(from_trimmed, "/vsicurl/https://");
+        let to_http = starts_with_ignore_ascii_case(to_trimmed, "http://")
+            || starts_with_ignore_ascii_case(to_trimmed, "/vsicurl/http://");
         if from_https && to_http {
             return Err(Error::forbidden(to));
         }
@@ -338,6 +344,10 @@ fn http_host_raw(uri: &str) -> Option<&str> {
         host_port.split(':').next().unwrap_or(host_port)
     };
     Some(host.trim_end_matches('.'))
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {

@@ -98,6 +98,7 @@ impl RefName {
     }
 
     /// The name.
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -145,6 +146,7 @@ impl SnapshotId {
     }
 
     /// The id text.
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -195,6 +197,7 @@ impl IcechunkRef {
 
     /// Whether this ref always resolves to the same snapshot (only explicit snapshot ids do;
     /// branches and tags can move).
+    #[inline]
     pub fn is_immutable(&self) -> bool {
         matches!(self, Self::Snapshot(_))
     }
@@ -1173,11 +1176,13 @@ impl<S: Store> IcechunkStore<S> {
     }
 
     /// The pinned snapshot.
+    #[inline]
     pub fn snapshot_id(&self) -> &SnapshotId {
         &self.snapshot_id
     }
 
     /// The Zarr hierarchy (groups and arrays) of the pinned snapshot.
+    #[inline]
     pub fn hierarchy(&self) -> &ZarrHierarchy {
         &self.hierarchy
     }

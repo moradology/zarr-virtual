@@ -59,12 +59,14 @@ impl Default for ReadLimits {
 macro_rules! limit {
     ($(#[$doc:meta])* $field:ident, $setter:ident, $ty:ty) => {
         $(#[$doc])*
+        #[inline]
         pub fn $field(&self) -> $ty {
             self.$field
         }
 
         #[doc = concat!("Set [`Self::", stringify!($field), "`].")]
         #[must_use]
+        #[inline]
         pub fn $setter(mut self, value: $ty) -> Self {
             self.$field = value;
             self

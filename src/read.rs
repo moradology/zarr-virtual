@@ -20,6 +20,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures_util::future::try_join3;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use crate::error::{Error, ErrorKind};
@@ -492,9 +493,46 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
 
 type Group = Vec<(usize, ByteRange)>;
 
+enum SingleWork {
+    StoreWhole(Arc<str>),
+    ExternalWhole(AuthorizedUri),
+}
+
+async fn read_single_work<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
+    key: &str,
+    work: SingleWork,
+    opts: GetOptions<'_>,
+    cap: u64,
+) -> Result<Option<Bytes>, Error> {
+    match work {
+        SingleWork::StoreWhole(skey) => {
+            let Some(res) = ctx
+                .backing
+                .get(&skey, opts)
+                .await
+                .map_err(|e| e.or_key(&skey))?
+            else {
+                return Ok(None);
+            };
+            finish_whole(key, res, None, cap).map(|r| Some(r.bytes))
+        }
+        SingleWork::ExternalWhole(auth) => {
+            let res = ctx
+                .backing
+                .get_external(&auth, opts)
+                .await
+                .map_err(|e| target_error(key, auth.as_str(), e))?
+                .ok_or_else(|| missing_target(key, auth.as_str()))?;
+            finish_whole(key, res, None, cap).map(|r| Some(r.bytes))
+        }
+    }
+}
+
 /// Read whole chunks for `keys` in caller order: one batched resolution, store slices coalesced
-/// per backing key, external slices coalesced per authorized target, everything else through
-/// [`read_location`]. Every authorization and cap check happens before the first backend read.
+/// per backing key, external slices coalesced per authorized target, and whole-object reads run
+/// concurrently with range groups. Every authorization and cap check happens before the first
+/// backend read.
 pub(crate) async fn read_many<S: Store + ?Sized>(
     ctx: &ReadCtx<'_, S>,
     resolver: &(impl ChunkResolver + ?Sized),
@@ -517,7 +555,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
     }
     let cap = ctx.cap(&GetOptions::default());
     let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
-    let mut singles: Vec<(usize, ChunkLocation)> = Vec::new();
+    let mut singles: Vec<(usize, SingleWork)> = Vec::new();
     let mut store_groups: BTreeMap<Arc<str>, Group> = BTreeMap::new();
     let mut external_groups: BTreeMap<Arc<str>, (AuthorizedUri, Group)> = BTreeMap::new();
 
@@ -539,6 +577,12 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
                 } else {
                     store_groups.entry(skey).or_default().push((slot, r));
                 }
+            }
+            Some(ChunkLocation::Store {
+                key: skey,
+                range: None,
+            }) => {
+                singles.push((slot, SingleWork::StoreWhole(skey)));
             }
             Some(ChunkLocation::External {
                 uri,
@@ -562,37 +606,44 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
                     }
                 }
             },
-            Some(loc) => {
-                if let ChunkLocation::External { uri, .. } = &loc {
-                    ctx.authorize_arc(Arc::clone(uri))?;
-                }
-                singles.push((slot, loc));
+            Some(ChunkLocation::External { uri, range: None }) => {
+                let auth = ctx.authorize_arc(uri)?;
+                singles.push((slot, SingleWork::ExternalWhole(auth)));
             }
         }
     }
 
-    if singles.len() == 1 {
-        if let Some((slot, loc)) = singles.pop() {
-            let res = read_location(ctx, &keys[slot], loc, GetOptions::default()).await?;
-            out[slot] = res.map(|r| r.bytes);
-        }
-    } else if !singles.is_empty() {
-        let results: Vec<(usize, Option<Bytes>)> = stream::iter(singles)
-            .map(|(slot, loc)| async move {
-                let res = read_location(ctx, &keys[slot], loc, GetOptions::default()).await?;
-                Ok::<_, Error>((slot, res.map(|r| r.bytes)))
-            })
-            .buffer_unordered(concurrency.get())
-            .try_collect()
-            .await?;
-        for (slot, bytes) in results {
-            out[slot] = bytes;
-        }
-    }
+    let opts = GetOptions::default().with_max_bytes(cap);
+    let conc = concurrency.get();
 
-    if store_groups.len() == 1 {
-        if let Some((skey, items)) = store_groups.into_iter().next() {
-            let opts = GetOptions::default().with_max_bytes(cap);
+    let singles_fut = async move {
+        if singles.is_empty() {
+            Ok::<_, Error>(Vec::new())
+        } else if singles.len() == 1 {
+            let Some((slot, work)) = singles.pop() else {
+                return Ok(Vec::new());
+            };
+            let bytes = read_single_work(ctx, &keys[slot], work, opts, cap).await?;
+            Ok(vec![(slot, bytes)])
+        } else {
+            stream::iter(singles)
+                .map(|(slot, work)| async move {
+                    let bytes = read_single_work(ctx, &keys[slot], work, opts, cap).await?;
+                    Ok::<_, Error>((slot, bytes))
+                })
+                .buffer_unordered(conc)
+                .try_collect()
+                .await
+        }
+    };
+
+    let store_fut = async move {
+        if store_groups.is_empty() {
+            Ok::<_, Error>(Vec::new())
+        } else if store_groups.len() == 1 {
+            let Some((skey, items)) = store_groups.into_iter().next() else {
+                return Ok(Vec::new());
+            };
             let first = keys[items[0].0].as_str();
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
@@ -602,37 +653,34 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
                 .map_err(|e| target_error(first, &skey, e))?
                 .ok_or_else(|| missing_target(first, &skey))?;
             let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
-            for ((slot, _), bytes) in items.into_iter().zip(got) {
-                out[slot] = Some(bytes);
-            }
+            Ok(vec![(items, got)])
+        } else {
+            stream::iter(store_groups)
+                .map(|(skey, items)| async move {
+                    let first = keys[items[0].0].as_str();
+                    let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+                    let got = ctx
+                        .backing
+                        .get_ranges(&skey, &wanted, opts)
+                        .await
+                        .map_err(|e| target_error(first, &skey, e))?
+                        .ok_or_else(|| missing_target(first, &skey))?;
+                    let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
+                    Ok::<_, Error>((items, got))
+                })
+                .buffer_unordered(conc)
+                .try_collect()
+                .await
         }
-    } else if !store_groups.is_empty() {
-        let opts = GetOptions::default().with_max_bytes(cap);
-        let results: Vec<(Group, Vec<Bytes>)> = stream::iter(store_groups)
-            .map(|(skey, items)| async move {
-                let first = keys[items[0].0].as_str();
-                let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-                let got = ctx
-                    .backing
-                    .get_ranges(&skey, &wanted, opts)
-                    .await
-                    .map_err(|e| target_error(first, &skey, e))?
-                    .ok_or_else(|| missing_target(first, &skey))?;
-                let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
-                Ok::<_, Error>((items, got))
-            })
-            .buffer_unordered(concurrency.get())
-            .try_collect()
-            .await?;
-        for (items, got) in results {
-            for ((slot, _), bytes) in items.into_iter().zip(got) {
-                out[slot] = Some(bytes);
-            }
-        }
-    }
+    };
 
-    if external_groups.len() == 1 {
-        if let Some((uri, (auth, items))) = external_groups.into_iter().next() {
+    let external_fut = async move {
+        if external_groups.is_empty() {
+            Ok::<_, Error>(Vec::new())
+        } else if external_groups.len() == 1 {
+            let Some((uri, (auth, items))) = external_groups.into_iter().next() else {
+                return Ok(Vec::new());
+            };
             let first = keys[items[0].0].as_str();
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
@@ -642,31 +690,41 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
                 .map_err(|e| target_error(first, &uri, e))?
                 .ok_or_else(|| missing_target(first, &uri))?;
             let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
-            for ((slot, _), bytes) in items.into_iter().zip(got) {
-                out[slot] = Some(bytes);
-            }
+            Ok(vec![(items, got)])
+        } else {
+            stream::iter(external_groups)
+                .map(|(uri, (auth, items))| async move {
+                    let first = keys[items[0].0].as_str();
+                    let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+                    let got = ctx
+                        .backing
+                        .get_external_ranges(&auth, &wanted)
+                        .await
+                        .map_err(|e| target_error(first, &uri, e))?
+                        .ok_or_else(|| missing_target(first, &uri))?;
+                    let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
+                    Ok::<_, Error>((items, got))
+                })
+                .buffer_unordered(conc)
+                .try_collect()
+                .await
         }
-    } else if !external_groups.is_empty() {
-        let results: Vec<(Group, Vec<Bytes>)> = stream::iter(external_groups)
-            .map(|(uri, (auth, items))| async move {
-                let first = keys[items[0].0].as_str();
-                let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-                let got = ctx
-                    .backing
-                    .get_external_ranges(&auth, &wanted)
-                    .await
-                    .map_err(|e| target_error(first, &uri, e))?
-                    .ok_or_else(|| missing_target(first, &uri))?;
-                let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
-                Ok::<_, Error>((items, got))
-            })
-            .buffer_unordered(concurrency.get())
-            .try_collect()
-            .await?;
-        for (items, got) in results {
-            for ((slot, _), bytes) in items.into_iter().zip(got) {
-                out[slot] = Some(bytes);
-            }
+    };
+
+    let (single_results, store_results, external_results) =
+        try_join3(singles_fut, store_fut, external_fut).await?;
+
+    for (slot, bytes) in single_results {
+        out[slot] = bytes;
+    }
+    for (items, got) in store_results {
+        for ((slot, _), bytes) in items.into_iter().zip(got) {
+            out[slot] = Some(bytes);
+        }
+    }
+    for (items, got) in external_results {
+        for ((slot, _), bytes) in items.into_iter().zip(got) {
+            out[slot] = Some(bytes);
         }
     }
 
@@ -841,26 +899,31 @@ impl<S, R> VirtualStore<S, R> {
     }
 
     /// The backing store.
+    #[inline]
     pub fn inner(&self) -> &S {
         &self.inner
     }
 
     /// The resolver.
+    #[inline]
     pub fn resolver(&self) -> &R {
         &self.resolver
     }
 
     /// What happens to keys the resolver does not know.
+    #[inline]
     pub fn unresolved(&self) -> Unresolved {
         self.unresolved
     }
 
     /// The endpoint policy applied to external targets.
+    #[inline]
     pub fn policy(&self) -> &EndpointPolicy {
         &self.policy
     }
 
     /// The read limits.
+    #[inline]
     pub fn limits(&self) -> &ReadLimits {
         &self.limits
     }

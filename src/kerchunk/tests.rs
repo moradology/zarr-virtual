@@ -101,7 +101,7 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_reads_chunk_byt
         run(kstore.resolve("temp/1.0")).unwrap(),
         Some(ChunkLocation::Inline(Bytes::from(c2.clone())))
     );
-    assert!(matches!(kstore.meta, MetaMode::InlineV2(_)));
+    assert!(matches!(kstore.meta, MetaMode::InlineV2 { .. }));
 
     // Open via both direct open_hierarchy() and the generic ZarrHierarchy::open(): neither touches
     // the backend (all metadata is inline; `.zmetadata` is synthesized).
@@ -465,5 +465,28 @@ fn deep_metadata_key_cannot_blow_up_directory_index() {
             .limits(roomy)
             .parse(manifest.as_bytes())
             .is_ok()
+    );
+}
+
+#[test]
+fn synthesized_v2_consolidated_zmetadata_is_cached() {
+    let manifest =
+        br#"{"version":1,"refs":{".zgroup":"{\"zarr_format\":2}","a/.zattrs":"{\"x\":1}"}}"#;
+    let store = KerchunkStore::builder(MemoryStore::new())
+        .parse(manifest)
+        .unwrap();
+    let first = run(store.get(".zmetadata", GetOptions::default()))
+        .unwrap()
+        .unwrap()
+        .bytes;
+    let second = run(store.get(".zmetadata", GetOptions::default()))
+        .unwrap()
+        .unwrap()
+        .bytes;
+    assert_eq!(first, second);
+    assert_eq!(
+        first.as_ptr(),
+        second.as_ptr(),
+        "cached Bytes should share buffer"
     );
 }

@@ -12,7 +12,7 @@ use std::collections::HashMap as KerchunkMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -38,8 +38,11 @@ use crate::uri::{classify_uri_base, is_remote_uri, resolve_against_base};
 #[derive(Debug)]
 enum MetaMode {
     /// Only inline v2 documents (`.zgroup` / `.zarray` / `.zattrs`): the hierarchy opens with
-    /// zero reads and `.zmetadata` is synthesized.
-    InlineV2(Vec<(String, Value)>),
+    /// zero reads and `.zmetadata` is synthesized once and cached.
+    InlineV2 {
+        entries: Vec<(String, Value)>,
+        consolidated: OnceLock<Bytes>,
+    },
     /// A root v3 `zarr.json`.
     V3Root,
     /// Some metadata lives outside the manifest (or is an explicit `.zmetadata` / nested v3
@@ -260,7 +263,10 @@ impl<S: Store> KerchunkBuilder<S> {
         } else if external_meta {
             MetaMode::External
         } else {
-            MetaMode::InlineV2(v2_inline)
+            MetaMode::InlineV2 {
+                entries: v2_inline,
+                consolidated: OnceLock::new(),
+            }
         };
         let dirs = dir_sets
             .into_iter()
@@ -286,31 +292,37 @@ impl<S: Store> KerchunkBuilder<S> {
 
 impl<S: Store> KerchunkStore<S> {
     /// Number of entries parsed from `"refs"`.
+    #[inline]
     pub fn ref_count(&self) -> usize {
         self.refs.len()
     }
 
     /// Number of distinct external target URIs after interning.
+    #[inline]
     pub fn unique_external_uris(&self) -> usize {
         self.unique_external_uris
     }
 
     /// The store external targets are read through.
+    #[inline]
     pub fn inner(&self) -> &S {
         &self.inner
     }
 
     /// The endpoint policy applied to external targets.
+    #[inline]
     pub fn policy(&self) -> &EndpointPolicy {
         &self.policy
     }
 
     /// The read limits.
+    #[inline]
     pub fn limits(&self) -> &ReadLimits {
         &self.limits
     }
 
     /// Expected Zarr version: `V3` when the manifest embeds a root `zarr.json`, else `V2`.
+    #[inline]
     pub fn version(&self) -> ZarrVersion {
         match self.meta {
             MetaMode::V3Root => ZarrVersion::V3,
@@ -321,7 +333,7 @@ impl<S: Store> KerchunkStore<S> {
     /// Open the Zarr hierarchy: with zero reads when every metadata document is inline v2,
     /// otherwise by probing this store like any other.
     pub async fn open_hierarchy(&self) -> Result<ZarrHierarchy, Error> {
-        if let MetaMode::InlineV2(entries) = &self.meta
+        if let MetaMode::InlineV2 { entries, .. } = &self.meta
             && !entries.is_empty()
             && !self.refs.contains_key(".zmetadata")
         {
@@ -332,23 +344,30 @@ impl<S: Store> KerchunkStore<S> {
         ZarrHierarchy::open(self, &self.limits).await
     }
 
-    /// `.zmetadata` synthesized from inline v2 documents.
+    /// `.zmetadata` synthesized from inline v2 documents (lazily computed once and cached).
     fn synthesize_v2_consolidated(&self) -> Option<Bytes> {
-        let MetaMode::InlineV2(entries) = &self.meta else {
+        let MetaMode::InlineV2 {
+            entries,
+            consolidated,
+        } = &self.meta
+        else {
             return None;
         };
         if entries.is_empty() {
             return None;
         }
-        let meta: serde_json::Map<String, Value> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let doc = serde_json::json!({
-            "zarr_consolidated_format": 1,
-            "metadata": Value::Object(meta),
+        let bytes = consolidated.get_or_init(|| {
+            let meta: serde_json::Map<String, Value> = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let doc = serde_json::json!({
+                "zarr_consolidated_format": 1,
+                "metadata": Value::Object(meta),
+            });
+            Bytes::from(serde_json::to_vec(&doc).unwrap_or_default())
         });
-        serde_json::to_vec(&doc).ok().map(Bytes::from)
+        Some(bytes.clone())
     }
 
     fn lookup(&self, key: &str) -> Option<ChunkLocation> {

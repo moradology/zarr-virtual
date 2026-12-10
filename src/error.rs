@@ -134,16 +134,19 @@ impl Error {
     }
 
     /// The broad category of this error.
+    #[inline]
     pub fn kind(&self) -> ErrorKind {
         self.inner.kind
     }
 
     /// The store key or URI this error concerns, when known.
+    #[inline]
     pub fn key(&self) -> Option<&str> {
         self.inner.key.as_deref()
     }
 
     /// The human-readable message, without the key or source.
+    #[inline]
     pub fn message(&self) -> &str {
         &self.inner.message
     }

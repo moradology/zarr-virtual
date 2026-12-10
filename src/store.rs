@@ -104,21 +104,25 @@ impl ByteRange {
     }
 
     /// First byte of the range.
+    #[inline]
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
     /// Number of bytes in the range.
+    #[inline]
     pub fn len(&self) -> u64 {
         self.len
     }
 
     /// Whether the range covers zero bytes.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// One past the last byte of the range.
+    #[inline]
     pub fn end(&self) -> u64 {
         // Cannot overflow: checked at construction.
         self.offset + self.len
@@ -165,6 +169,7 @@ pub struct GetOptions<'a> {
 impl<'a> GetOptions<'a> {
     /// Set [`Self::range`].
     #[must_use]
+    #[inline]
     pub fn with_range(mut self, range: GetRange) -> Self {
         self.range = Some(range);
         self
@@ -172,6 +177,7 @@ impl<'a> GetOptions<'a> {
 
     /// Set [`Self::if_match`].
     #[must_use]
+    #[inline]
     pub fn with_if_match(mut self, validator: &'a str) -> Self {
         self.if_match = Some(validator);
         self
@@ -179,6 +185,7 @@ impl<'a> GetOptions<'a> {
 
     /// Set [`Self::max_bytes`].
     #[must_use]
+    #[inline]
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = Some(max_bytes);
         self
@@ -201,6 +208,7 @@ pub struct GetResult {
 
 impl GetResult {
     /// A result carrying `bytes`, with no size or validator.
+    #[inline]
     pub fn new(bytes: impl Into<Bytes>) -> Self {
         Self {
             bytes: bytes.into(),
@@ -211,6 +219,7 @@ impl GetResult {
 
     /// Set [`Self::total_size`].
     #[must_use]
+    #[inline]
     pub fn with_total_size(mut self, total_size: u64) -> Self {
         self.total_size = Some(total_size);
         self
@@ -218,6 +227,7 @@ impl GetResult {
 
     /// Set [`Self::validator`].
     #[must_use]
+    #[inline]
     pub fn with_validator(mut self, validator: impl Into<String>) -> Self {
         self.validator = Some(validator.into());
         self
