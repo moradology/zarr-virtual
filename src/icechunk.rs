@@ -1072,17 +1072,10 @@ fn parse_u32_coords(tail: &str) -> Option<Vec<u32>> {
         .collect::<Option<Vec<u32>>>()
 }
 
-fn parse_native_target(key: &str) -> Option<ChunkTarget> {
-    let rest = key.trim_matches('/').strip_prefix("__icechunk_native__/")?;
-    let mut parts = rest.splitn(3, '/');
-    let (cid, off_s, len_s) = (parts.next()?, parts.next()?, parts.next()?);
-    let (offset, length) = (off_s.parse::<u64>().ok()?, len_s.parse::<u64>().ok()?);
-    Some(ChunkTarget::StoreByteRange {
-        key: format!("chunks/{cid}"),
-        offset,
-        length,
-    })
-}
+/// Prefix of the [`ChunkLocation::StoreKey`] values [`IcechunkStore::resolve_chunk`] returns for
+/// native chunks. The remainder is the *logical* chunk key, never a raw `chunks/<id>` address, so
+/// the key can only be redeemed by re-resolving through the snapshot and its manifests.
+const NATIVE_KEY_PREFIX: &str = "__icechunk_native__/";
 
 impl IcechunkStore {
     fn prepare_read<'a>(
@@ -1097,9 +1090,6 @@ impl IcechunkStore {
     }
 
     async fn resolve_target(&self, key: &str) -> Result<Option<ChunkTarget>, VirtualStoreError> {
-        if let Some(target) = parse_native_target(key) {
-            return Ok(Some(target));
-        }
         let norm = key.trim_matches('/');
         if norm.ends_with("/zarr.json") || norm == "zarr.json" {
             let node_path = norm.strip_suffix("/zarr.json").unwrap_or("");
@@ -1152,13 +1142,9 @@ impl VirtualChunkResolver for IcechunkStore {
             };
             let loc = match cref {
                 DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
-                DecodedChunkRef::Native {
-                    chunk_id,
-                    offset,
-                    length,
-                } => ChunkLocation::StoreKey(format!(
-                    "__icechunk_native__/{chunk_id}/{offset}/{length}"
-                )),
+                DecodedChunkRef::Native { .. } => {
+                    ChunkLocation::StoreKey(format!("{NATIVE_KEY_PREFIX}{key}"))
+                }
                 DecodedChunkRef::Virtual {
                     location,
                     offset,
@@ -1183,8 +1169,24 @@ impl ZarrStore for IcechunkStore {
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
         Box::pin(async move {
-            if let Some(target) = parse_native_target(key) {
-                return fetch_target_get(self, self.backing.as_ref(), key, target).await;
+            if let Some(logical) = key.strip_prefix(NATIVE_KEY_PREFIX) {
+                // Only keys minted by `resolve_chunk` are honoured: re-resolve the logical key
+                // through the snapshot instead of trusting caller-supplied chunk ids / offsets.
+                return match self.lookup_chunk_ref(logical).await? {
+                    Some(DecodedChunkRef::Native {
+                        chunk_id,
+                        offset,
+                        length,
+                    }) => {
+                        let target = ChunkTarget::StoreByteRange {
+                            key: format!("chunks/{chunk_id}"),
+                            offset,
+                            length,
+                        };
+                        fetch_target_get(self, self.backing.as_ref(), logical, target).await
+                    }
+                    _ => Ok(None),
+                };
             }
             self.backing.get(key).await
         })

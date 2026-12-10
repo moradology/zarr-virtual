@@ -375,15 +375,25 @@ fn icechunk_rejects_oversized_native_and_virtual_chunk_lengths() {
             matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
             "{err:?}"
         );
-        let err = store
-            .get(&format!(
-                "__icechunk_native__/{native_cid_str}/0/{huge_len}"
-            ))
-            .await
-            .unwrap_err();
+        // The resolver-minted StoreKey redeems through the snapshot and obeys the same cap.
+        let Some(ChunkLocation::StoreKey(minted)) = store.resolve_chunk("temp/c/0/0").await.unwrap()
+        else {
+            panic!("native chunk should resolve to a StoreKey");
+        };
+        let err = store.get_resolved_store_key(&minted).await.unwrap_err();
         assert!(
             matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
             "{err:?}"
+        );
+        // Caller-forged sentinel keys are not a way to address raw `chunks/<id>` slices.
+        assert_eq!(
+            store
+                .get(&format!(
+                    "__icechunk_native__/{native_cid_str}/0/{huge_len}"
+                ))
+                .await
+                .unwrap(),
+            None
         );
 
         // Virtual get + get_range + get_external_ranges must reject oversized length.
@@ -975,5 +985,53 @@ fn empty_virtual_chunk_containers_deny_all_virtual_targets() {
                 Err(VirtualStoreError::Forbidden(_))
             ));
         }
+    });
+}
+
+#[test]
+fn forged_native_sentinel_keys_cannot_read_raw_chunk_objects() {
+    block_on(async {
+        let (snap, man, node, cid) = ([6u8; 12], [8u8; 12], [9u8; 8], [0x55u8; 12]);
+        let snap_id = encode_crockford(&snap);
+        let chunk_key = format!("chunks/{}", encode_crockford(&cid));
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            format!("snapshots/{snap_id}"),
+            simple_snapshot(snap, man, node),
+        );
+        mem.insert(
+            format!("manifests/{}", encode_crockford(&man)),
+            build_icechunk_manifest(
+                man,
+                &[(node, &[TestChunk::Native(vec![0, 0], cid, 2, 3)])],
+            ),
+        );
+        // A raw object (e.g. another array's chunk) that no manifest entry points at in full.
+        mem.insert(chunk_key, b"abSECRETcd".to_vec());
+        let backing: Arc<dyn ZarrStore> = Arc::new(mem);
+        let store = IcechunkStore::open_snapshot(backing, &snap_id)
+            .await
+            .unwrap();
+        let cid_s = encode_crockford(&cid);
+
+        // Legitimate native read.
+        assert_eq!(store.get("grp/a/c/0/0").await.unwrap().unwrap(), b"SEC");
+        // Forged sentinels (old `{id}/{off}/{len}` shape or any other) resolve to nothing.
+        for forged in [
+            format!("__icechunk_native__/{cid_s}/0/10"),
+            format!("__icechunk_native__/{cid_s}"),
+            "__icechunk_native__/grp/a/c/1/1".to_string(),
+        ] {
+            assert_eq!(store.get(&forged).await.unwrap(), None, "{forged}");
+            assert_eq!(store.get_range(&forged, 0, 2).await.unwrap(), None);
+            assert_eq!(store.size(&forged).await.unwrap(), None);
+            assert_eq!(store.get_resolved_store_key(&forged).await.unwrap(), None);
+        }
+        // The key minted by the resolver still works through the batch path.
+        let keys = vec!["grp/a/c/0/0".to_string()];
+        let got = crate::virtual_store::fetch_chunk_payloads(&*store, &keys, false, 1)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![Some(b"SEC".to_vec())]);
     });
 }
