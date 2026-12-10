@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
-use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 
@@ -177,8 +176,8 @@ impl Store for MemoryStore {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        _concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        _concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         let opts = GetOptions::default();
         let mut out = Vec::with_capacity(keys.len());

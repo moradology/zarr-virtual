@@ -22,7 +22,7 @@
 //! and either disable redirect following or authorize every hop with
 //! [`EndpointPolicy::authorize_redirect`].
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -108,6 +108,34 @@ impl std::str::FromStr for UrlPrefix {
     }
 }
 
+impl AsRef<str> for UrlPrefix {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for UrlPrefix {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for UrlPrefix {
+    type Error = Error;
+    fn try_from(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for UrlPrefix {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
 /// Boundary-aware allowlist prefix match (see [`UrlPrefix::matches`]).
 pub(crate) fn uri_prefix_matches(prefix: &str, uri: &str) -> bool {
     if prefix.is_empty() || has_control(uri) {
@@ -156,6 +184,21 @@ pub enum RemoteTargets {
     Prefixes(Vec<UrlPrefix>),
 }
 
+impl RemoteTargets {
+    /// Build [`Self::Prefixes`] by validating every prefix string with [`UrlPrefix::new`].
+    pub fn prefixes<I, S>(prefixes: I) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        prefixes
+            .into_iter()
+            .map(UrlPrefix::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self::Prefixes)
+    }
+}
+
 /// Which local targets (paths, `file://`, unknown schemes) a manifest read from a
 /// [`Origin::Local`] store may name. Remote-origin stores never reach local targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,8 +214,20 @@ pub enum LocalTargets {
     Under(Vec<String>),
 }
 
+impl LocalTargets {
+    /// Build [`Self::Under`] from any iterable of path roots.
+    pub fn under<I, S>(roots: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Under(roots.into_iter().map(Into::into).collect())
+    }
+}
+
 /// Proof that a target passed an [`EndpointPolicy`]. Only [`EndpointPolicy::authorize`] and
-/// [`EndpointPolicy::authorize_redirect`] create one.
+/// [`EndpointPolicy::authorize_redirect`] create one (so it deliberately does not implement
+/// `FromStr` or `TryFrom`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthorizedUri(Arc<str>);
 
@@ -186,6 +241,20 @@ impl AuthorizedUri {
     /// Borrow the underlying shared string so internal re-authorization avoids reallocating.
     #[inline]
     pub(crate) fn as_arc(&self) -> &Arc<str> {
+        &self.0
+    }
+}
+
+impl AsRef<str> for AuthorizedUri {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for AuthorizedUri {
+    #[inline]
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -222,6 +291,42 @@ pub struct EndpointPolicy {
 }
 
 impl EndpointPolicy {
+    /// Convenience constructor starting from [`Self::default`] (`LocalTargets::Forbidden`) with
+    /// [`RemoteTargets::Prefixes`] validated from `prefixes`.
+    ///
+    /// ```
+    /// use zarr_virtual::{EndpointPolicy, Origin};
+    ///
+    /// let policy = EndpointPolicy::allow_prefixes(["s3://my-bucket/"]).unwrap();
+    /// assert!(policy.authorize(Origin::Remote, "s3://my-bucket/a.nc").is_ok());
+    /// assert!(policy.authorize(Origin::Remote, "s3://other/a.nc").is_err());
+    /// ```
+    pub fn allow_prefixes<I, S>(prefixes: I) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Ok(Self::default().remote_targets(RemoteTargets::prefixes(prefixes)?))
+    }
+
+    /// Convenience constructor starting from [`Self::default`] (`RemoteTargets::PublicOnly`) with
+    /// [`LocalTargets::Under`] populated from `roots`.
+    ///
+    /// ```
+    /// use zarr_virtual::{EndpointPolicy, Origin};
+    ///
+    /// let policy = EndpointPolicy::allow_local_under(["/data"]);
+    /// assert!(policy.authorize(Origin::Local, "/data/a.nc").is_ok());
+    /// assert!(policy.authorize(Origin::Local, "/etc/passwd").is_err());
+    /// ```
+    pub fn allow_local_under<I, S>(roots: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::default().local_targets(LocalTargets::under(roots))
+    }
+
     /// Replace the remote-target rule.
     #[must_use]
     pub fn remote_targets(mut self, targets: RemoteTargets) -> Self {
@@ -809,5 +914,39 @@ mod tests {
         assert_eq!(parse_whatwg_ipv4("4294967296"), None);
         assert_eq!(parse_whatwg_ipv4("example"), None);
         assert_eq!(parse_whatwg_ipv4("1.2.3.4.5"), None);
+    }
+
+    #[test]
+    fn policy_convenience_constructors_and_string_traits() {
+        use std::borrow::Borrow;
+        use std::collections::HashSet;
+
+        let p = UrlPrefix::try_from("s3://bucket/").unwrap();
+        assert_eq!(p.as_ref(), "s3://bucket/");
+        let borrowed: &str = p.borrow();
+        assert_eq!(borrowed, "s3://bucket/");
+        assert_eq!(
+            UrlPrefix::try_from(String::from("s3://bucket/")).unwrap(),
+            p
+        );
+        let mut set = HashSet::new();
+        set.insert(p);
+        assert!(set.contains("s3://bucket/"));
+
+        let policy = EndpointPolicy::allow_prefixes(["s3://bucket/"]).unwrap();
+        let auth = policy
+            .authorize(Origin::Remote, "s3://bucket/a.nc")
+            .unwrap();
+        assert_eq!(auth.as_ref(), "s3://bucket/a.nc");
+        let auth_borrowed: &str = auth.borrow();
+        assert_eq!(auth_borrowed, "s3://bucket/a.nc");
+
+        let local_policy = EndpointPolicy::allow_local_under(["/data"]);
+        assert!(local_policy.authorize(Origin::Local, "/data/a.nc").is_ok());
+        assert!(
+            local_policy
+                .authorize(Origin::Local, "/etc/passwd")
+                .is_err()
+        );
     }
 }

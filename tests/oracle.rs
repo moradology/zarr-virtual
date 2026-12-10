@@ -231,12 +231,9 @@ async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
         }
 
         // Batched reads (`get_many`, `get_ranges`) must agree with the single-read oracle.
-        let keys: Vec<String> = full.keys().cloned().collect();
-        let many = store
-            .get_many(&keys, std::num::NonZeroUsize::new(4).unwrap())
-            .await
-            .unwrap();
-        for (k, got) in keys.iter().zip(many) {
+        let keys: Vec<&str> = full.keys().map(String::as_str).collect();
+        let many = store.get_many(&keys, 4).await.unwrap();
+        for (&k, got) in keys.iter().zip(many) {
             let c = exp["cases"]
                 .as_array()
                 .unwrap()

@@ -11,7 +11,6 @@
 use std::collections::HashMap as KerchunkMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
-use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
@@ -393,7 +392,7 @@ impl<S: Store> ChunkResolver for KerchunkStore<S> {
 
     fn resolve_many<'a>(
         &'a self,
-        keys: &'a [String],
+        keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
         let locs = keys.iter().map(|k| self.lookup(k)).collect();
         future::ready(Ok(locs))
@@ -442,8 +441,8 @@ impl<S: Store> Store for KerchunkStore<S> {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }
@@ -714,9 +713,26 @@ fn intern_uri(interner: &mut KerchunkMap<String, Arc<str>>, uri: String) -> Arc<
     arc
 }
 
-/// Resolve a relative target path against `manifest_uri` without letting remote manifests resolve
-/// absolute local paths (`/...`, `file://...`) into remote URLs.
-fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Error> {
+/// Resolve a Kerchunk reference `target` relative to `manifest_uri` per RFC 3986 without letting
+/// remote manifests rewrite absolute local paths (`/...`, `file://...`) into remote URLs.
+///
+/// Targets that already carry an explicit URI scheme (`<scheme>://...`) or start with `/` pass
+/// through unchanged (after trimming) so [`EndpointPolicy::authorize`] can enforce origin and SSRF
+/// rules on them.
+///
+/// ```
+/// use zarr_virtual::resolve_target_uri;
+///
+/// assert_eq!(
+///     resolve_target_uri("https://cdn.example/refs/manifest.json", "../data/a.nc").unwrap(),
+///     "https://cdn.example/data/a.nc"
+/// );
+/// assert_eq!(
+///     resolve_target_uri("https://cdn.example/refs/manifest.json", "/etc/passwd").unwrap(),
+///     "/etc/passwd"
+/// );
+/// ```
+pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Error> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(Error::invalid_metadata(

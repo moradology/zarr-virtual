@@ -1,7 +1,6 @@
 //! Shared test helpers: a recording backend and terse read wrappers.
 
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
 use bytes::Bytes;
@@ -181,10 +180,7 @@ pub(crate) fn get_many(
     store: &(impl Store + ?Sized),
     keys: &[&str],
 ) -> Result<Vec<Option<Vec<u8>>>, Error> {
-    let keys: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
-    let concurrency = NonZeroUsize::new(4).unwrap();
-    run(store.get_many(&keys, concurrency))
-        .map(|v| v.into_iter().map(|b| b.map(|b| b.to_vec())).collect())
+    run(store.get_many(keys, 4)).map(|v| v.into_iter().map(|b| b.map(|b| b.to_vec())).collect())
 }
 
 /// `ByteRange::new(offset, len)`, unwrapped.

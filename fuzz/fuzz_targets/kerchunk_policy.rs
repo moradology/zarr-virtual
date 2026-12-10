@@ -20,7 +20,6 @@
 
 use std::cell::Cell;
 use std::future::{self, Future};
-use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
 use arbitrary::Arbitrary;
@@ -454,11 +453,10 @@ impl Harness {
 
     fn get_many(
         &self,
-        keys: &[String],
+        keys: &[&str],
         concurrency: usize,
     ) -> (Result<Vec<Option<Bytes>>, Error>, usize) {
-        let conc = NonZeroUsize::new(concurrency).unwrap();
-        let (res, reads) = self.call(self.store.get_many(keys, conc));
+        let (res, reads) = self.call(self.store.get_many(keys, concurrency));
         if let Ok(out) = &res {
             assert_eq!(out.len(), keys.len());
             out.iter().flatten().for_each(|b| check_cap(b, self.cap));
@@ -494,7 +492,7 @@ impl Harness {
                 let key = self.key_at(*i);
                 let res = self.read(&key, None);
                 // A single-key batch agrees with `get`, failure kind included.
-                let (batch, _) = self.get_many(std::slice::from_ref(&key), 2);
+                let (batch, _) = self.get_many(&[key.as_str()], 2);
                 match (&res, &batch) {
                     (Ok(single), Ok(out)) => assert_eq!(
                         single.as_ref(),
@@ -552,7 +550,8 @@ impl Harness {
             }
             Op::Batch(idx, wide) => {
                 let ks: Vec<String> = idx.iter().take(16).map(|&i| self.key_at(i)).collect();
-                let (res, batch_reads) = self.get_many(&ks, if *wide { 4 } else { 1 });
+                let krefs: Vec<&str> = ks.iter().map(String::as_str).collect();
+                let (res, batch_reads) = self.get_many(&krefs, if *wide { 4 } else { 1 });
                 let singles: Vec<Read> = ks.iter().map(|k| self.read(k, None)).collect();
                 if singles
                     .iter()

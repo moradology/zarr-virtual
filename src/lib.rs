@@ -149,7 +149,7 @@ pub use icechunk::{
 };
 #[cfg(feature = "kerchunk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "kerchunk")))]
-pub use kerchunk::{KerchunkBuilder, KerchunkStore, is_kerchunk_json_path};
+pub use kerchunk::{KerchunkBuilder, KerchunkStore, is_kerchunk_json_path, resolve_target_uri};
 pub use limits::ReadLimits;
 pub use memory::MemoryStore;
 pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};

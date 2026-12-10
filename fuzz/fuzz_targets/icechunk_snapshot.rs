@@ -25,7 +25,6 @@
 #![no_main]
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use arbitrary::Arbitrary;
@@ -585,9 +584,7 @@ fn run(input: Input) {
     let limits = ReadLimits::default()
         .with_max_manifest_bytes(pick(MANIFEST_CAPS, input.max_manifest))
         .with_max_chunk_bytes(pick(CHUNK_CAPS, input.max_chunk))
-        .with_max_cached_manifests(
-            NonZeroUsize::new(usize::from(input.max_cached % 4) + 1).unwrap(),
-        );
+        .with_max_cached_manifests(usize::from(input.max_cached % 5));
     let remote = match input.allowlist {
         Some(a) => RemoteTargets::Prefixes(vec![UrlPrefix::new(pick(ALLOWLISTS, a)).unwrap()]),
         None if flags & 0x80 != 0 => RemoteTargets::Unrestricted,
@@ -670,12 +667,8 @@ fn run(input: Input) {
             call(&rules, &objects, store.get(&key, GetOptions::default()))
                 .0
                 .map(|r| r.map(|r| r.bytes));
-        let keys = [key.clone()];
-        let (batch, _) = call(
-            &rules,
-            &objects,
-            store.get_many(&keys, NonZeroUsize::new(2).unwrap()),
-        );
+        let keys = [key.as_str()];
+        let (batch, _) = call(&rules, &objects, store.get_many(&keys, 2));
         if let Ok(Some(bytes)) = &single {
             check_cap(bytes);
             if !corrupted {
@@ -719,8 +712,9 @@ fn run(input: Input) {
 
     // One batch over every key read: coalesced per backing object / external target, it must
     // agree with the single reads, and authorize everything before reading.
-    let concurrency = NonZeroUsize::new(usize::from(input.max_cached % 3) + 1).unwrap();
-    let (batch, external) = call(&rules, &objects, store.get_many(&all_keys, concurrency));
+    let concurrency = usize::from(input.max_cached % 3) + 1;
+    let key_refs: Vec<&str> = all_keys.iter().map(String::as_str).collect();
+    let (batch, external) = call(&rules, &objects, store.get_many(&key_refs, concurrency));
     if all_singles
         .iter()
         .any(|s| kind(s) == Some(ErrorKind::Forbidden))

@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -536,8 +535,8 @@ async fn read_single_work<S: Store + ?Sized>(
 pub(crate) async fn read_many<S: Store + ?Sized>(
     ctx: &ReadCtx<'_, S>,
     resolver: &(impl ChunkResolver + ?Sized),
-    keys: &[String],
-    concurrency: NonZeroUsize,
+    keys: &[&str],
+    concurrency: usize,
 ) -> Result<Vec<Option<Bytes>>, Error> {
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -560,7 +559,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
     let mut external_groups: BTreeMap<Arc<str>, (AuthorizedUri, Group)> = BTreeMap::new();
 
     for (slot, loc) in locs.into_iter().enumerate() {
-        let key = keys[slot].as_str();
+        let key = keys[slot];
         match loc {
             None => {}
             Some(ChunkLocation::Inline(bytes)) => {
@@ -614,7 +613,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
     }
 
     let opts = GetOptions::default().with_max_bytes(cap);
-    let conc = concurrency.get();
+    let conc = concurrency.max(1);
 
     let singles_fut = async move {
         if singles.is_empty() {
@@ -623,12 +622,12 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
             let Some((slot, work)) = singles.pop() else {
                 return Ok(Vec::new());
             };
-            let bytes = read_single_work(ctx, &keys[slot], work, opts, cap).await?;
+            let bytes = read_single_work(ctx, keys[slot], work, opts, cap).await?;
             Ok(vec![(slot, bytes)])
         } else {
             stream::iter(singles)
                 .map(|(slot, work)| async move {
-                    let bytes = read_single_work(ctx, &keys[slot], work, opts, cap).await?;
+                    let bytes = read_single_work(ctx, keys[slot], work, opts, cap).await?;
                     Ok::<_, Error>((slot, bytes))
                 })
                 .buffer_unordered(conc)
@@ -644,7 +643,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
             let Some((skey, items)) = store_groups.into_iter().next() else {
                 return Ok(Vec::new());
             };
-            let first = keys[items[0].0].as_str();
+            let first = keys[items[0].0];
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
                 .backing
@@ -657,7 +656,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
         } else {
             stream::iter(store_groups)
                 .map(|(skey, items)| async move {
-                    let first = keys[items[0].0].as_str();
+                    let first = keys[items[0].0];
                     let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
                     let got = ctx
                         .backing
@@ -681,7 +680,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
             let Some((uri, (auth, items))) = external_groups.into_iter().next() else {
                 return Ok(Vec::new());
             };
-            let first = keys[items[0].0].as_str();
+            let first = keys[items[0].0];
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
                 .backing
@@ -694,7 +693,7 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
         } else {
             stream::iter(external_groups)
                 .map(|(uri, (auth, items))| async move {
-                    let first = keys[items[0].0].as_str();
+                    let first = keys[items[0].0];
                     let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
                     let got = ctx
                         .backing
@@ -765,8 +764,8 @@ pub(crate) async fn get_ranges_via<T: VirtualParts + ?Sized>(
 
 pub(crate) async fn get_many_via<T: VirtualParts + ?Sized>(
     this: &T,
-    keys: &[String],
-    concurrency: NonZeroUsize,
+    keys: &[&str],
+    concurrency: usize,
 ) -> Result<Vec<Option<Bytes>>, Error> {
     read_many(&this.ctx(), this, keys, concurrency).await
 }
@@ -950,7 +949,7 @@ impl<S: Store, R: ChunkResolver> ChunkResolver for VirtualStore<S, R> {
         Ok(self.fallback(key, loc))
     }
 
-    async fn resolve_many(&self, keys: &[String]) -> Result<Vec<Option<ChunkLocation>>, Error> {
+    async fn resolve_many(&self, keys: &[&str]) -> Result<Vec<Option<ChunkLocation>>, Error> {
         let locs = self.resolver.resolve_many(keys).await?;
         if locs.len() != keys.len() {
             return Err(Error::new(
@@ -1021,8 +1020,8 @@ impl<S: Store, R: ChunkResolver> Store for VirtualStore<S, R> {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }

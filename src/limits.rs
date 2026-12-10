@@ -1,14 +1,9 @@
 //! Size and count limits applied to untrusted manifests and reads.
 
-use std::num::NonZeroUsize;
-
 const DEFAULT_MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_KERCHUNK_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_CACHED_MANIFESTS: NonZeroUsize = match NonZeroUsize::new(256) {
-    Some(n) => n,
-    None => unreachable!(),
-};
+const DEFAULT_MAX_CACHED_MANIFESTS: usize = 256;
 const DEFAULT_MAX_KERCHUNK_TARGET_URI_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_KERCHUNK_EXPANDED_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_MAX_HIERARCHY_NODES: usize = 4_096;
@@ -20,21 +15,20 @@ const DEFAULT_MAX_HIERARCHY_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// getters of the same name.
 ///
 /// ```
-/// use std::num::NonZeroUsize;
 /// use zarr_virtual::ReadLimits;
 ///
 /// let limits = ReadLimits::default()
 ///     .with_max_chunk_bytes(8 * 1024 * 1024)
-///     .with_max_cached_manifests(NonZeroUsize::new(16).unwrap());
+///     .with_max_cached_manifests(16);
 /// assert_eq!(limits.max_chunk_bytes(), 8 * 1024 * 1024);
-/// assert_eq!(limits.max_cached_manifests().get(), 16);
+/// assert_eq!(limits.max_cached_manifests(), 16);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadLimits {
     max_manifest_bytes: usize,
     max_kerchunk_manifest_bytes: usize,
     max_chunk_bytes: usize,
-    max_cached_manifests: NonZeroUsize,
+    max_cached_manifests: usize,
     max_kerchunk_target_uri_bytes: usize,
     max_kerchunk_expanded_bytes: usize,
     max_hierarchy_nodes: usize,
@@ -91,8 +85,9 @@ impl ReadLimits {
         max_chunk_bytes, with_max_chunk_bytes, usize
     }
     limit! {
-        /// Maximum number of parsed Icechunk manifests kept in memory, FIFO-evicted (default 256).
-        max_cached_manifests, with_max_cached_manifests, NonZeroUsize
+        /// Maximum number of parsed Icechunk manifests kept in memory, FIFO-evicted (default 256;
+        /// `0` disables caching).
+        max_cached_manifests, with_max_cached_manifests, usize
     }
     limit! {
         /// Maximum length of one Kerchunk target URI after `{{template}}` expansion (default

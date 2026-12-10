@@ -2245,3 +2245,55 @@ fn manifest_interns_duplicate_virtual_chunk_uris() {
     assert!(Arc::ptr_eq(a, b), "identical URIs should share one Arc");
     assert!(!Arc::ptr_eq(a, c));
 }
+
+#[test]
+fn icechunk_id_traits_ref_constructors_and_zero_manifest_cache() {
+    use std::borrow::Borrow;
+    use std::collections::HashSet;
+
+    let name = RefName::try_from("dev").unwrap();
+    assert_eq!(name.as_ref(), "dev");
+    let nb: &str = name.borrow();
+    assert_eq!(nb, "dev");
+    assert_eq!(RefName::try_from(String::from("dev")).unwrap(), name);
+    let mut names = HashSet::new();
+    names.insert(name);
+    assert!(names.contains("dev"));
+
+    let id = SnapshotId::from_bytes([0u8; 12]);
+    assert_eq!(id.as_str(), "00000000000000000000");
+    assert_eq!(SnapshotId::from([0u8; 12]), id);
+    assert_eq!(SnapshotId::try_from(id.as_str()).unwrap(), id);
+    assert_eq!(SnapshotId::try_from(id.to_string()).unwrap(), id);
+    assert_eq!(id.as_ref(), "00000000000000000000");
+    let idb: &str = id.borrow();
+    assert_eq!(idb, "00000000000000000000");
+
+    assert_eq!(
+        IcechunkRef::branch("dev").unwrap().to_string(),
+        "branch:dev"
+    );
+    assert_eq!(IcechunkRef::tag("v1").unwrap().to_string(), "tag:v1");
+    assert_eq!(
+        IcechunkRef::snapshot(id.as_str()).unwrap(),
+        IcechunkRef::from(id.clone())
+    );
+    assert_eq!(
+        IcechunkRef::try_from("tag:v1").unwrap(),
+        IcechunkRef::tag("v1").unwrap()
+    );
+    assert_eq!(
+        IcechunkRef::try_from(String::from("branch:main")).unwrap(),
+        IcechunkRef::main()
+    );
+
+    let (snap, man, node) = ([11u8; 12], [12u8; 12], [13u8; 8]);
+    let mem = simple_repo(snap, man, node, &[TestChunk::Inline(vec![0, 0], vec![42])]);
+    let store = open(
+        IcechunkStore::builder(mem)
+            .version(IcechunkRef::from(SnapshotId::from_bytes(snap)))
+            .limits(ReadLimits::default().with_max_cached_manifests(0)),
+    )
+    .unwrap();
+    assert_eq!(get(&store, "grp/a/c/0/0").unwrap(), Some(vec![42]));
+}

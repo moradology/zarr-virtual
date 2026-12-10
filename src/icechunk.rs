@@ -14,11 +14,11 @@
 //!   through the shared read pipeline, enforcing the repository's `virtual_chunk_containers` and
 //!   the [`EndpointPolicy`].
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::{self, Future};
 use std::io::Read as _;
-use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -117,6 +117,34 @@ impl FromStr for RefName {
     }
 }
 
+impl AsRef<str> for RefName {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for RefName {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for RefName {
+    type Error = Error;
+    fn try_from(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for RefName {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
 /// A validated Icechunk snapshot id: 20 uppercase Crockford-Base32 characters (12 bytes).
 ///
 /// ```
@@ -141,14 +169,30 @@ impl SnapshotId {
         Ok(Self(id))
     }
 
-    fn from_bytes(bytes: &[u8; 12]) -> Self {
-        Self(encode_crockford(bytes))
+    /// Encode a raw 12-byte Icechunk object id as a [`SnapshotId`] (20 uppercase Crockford-Base32
+    /// characters).
+    ///
+    /// ```
+    /// use zarr_virtual::SnapshotId;
+    ///
+    /// let id = SnapshotId::from_bytes([0u8; 12]);
+    /// assert_eq!(id.as_str(), "00000000000000000000");
+    /// ```
+    pub fn from_bytes(bytes: [u8; 12]) -> Self {
+        Self(encode_crockford(&bytes))
     }
 
     /// The id text.
     #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl From<[u8; 12]> for SnapshotId {
+    #[inline]
+    fn from(bytes: [u8; 12]) -> Self {
+        Self::from_bytes(bytes)
     }
 }
 
@@ -161,6 +205,34 @@ impl fmt::Display for SnapshotId {
 impl FromStr for SnapshotId {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+impl AsRef<str> for SnapshotId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SnapshotId {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for SnapshotId {
+    type Error = Error;
+    fn try_from(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for SnapshotId {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
         Self::new(s)
     }
 }
@@ -195,11 +267,68 @@ impl IcechunkRef {
         Self::Branch(RefName("main".to_string()))
     }
 
+    /// Validate `name` and construct a [`Self::Branch`] ref.
+    ///
+    /// ```
+    /// use zarr_virtual::IcechunkRef;
+    ///
+    /// let r = IcechunkRef::branch("dev").unwrap();
+    /// assert_eq!(r.to_string(), "branch:dev");
+    /// ```
+    pub fn branch(name: impl Into<String>) -> Result<Self, Error> {
+        Ok(Self::Branch(RefName::new(name)?))
+    }
+
+    /// Validate `name` and construct a [`Self::Tag`] ref.
+    ///
+    /// ```
+    /// use zarr_virtual::IcechunkRef;
+    ///
+    /// let r = IcechunkRef::tag("v1").unwrap();
+    /// assert_eq!(r.to_string(), "tag:v1");
+    /// ```
+    pub fn tag(name: impl Into<String>) -> Result<Self, Error> {
+        Ok(Self::Tag(RefName::new(name)?))
+    }
+
+    /// Validate `id` and construct an explicit [`Self::Snapshot`] ref.
+    ///
+    /// ```
+    /// use zarr_virtual::IcechunkRef;
+    ///
+    /// let r = IcechunkRef::snapshot("1CECHNKREP0F1RSTCMT0").unwrap();
+    /// assert!(r.is_immutable());
+    /// ```
+    pub fn snapshot(id: impl Into<String>) -> Result<Self, Error> {
+        Ok(Self::Snapshot(SnapshotId::new(id)?))
+    }
+
     /// Whether this ref always resolves to the same snapshot (only explicit snapshot ids do;
     /// branches and tags can move).
     #[inline]
     pub fn is_immutable(&self) -> bool {
         matches!(self, Self::Snapshot(_))
+    }
+}
+
+impl From<SnapshotId> for IcechunkRef {
+    #[inline]
+    fn from(id: SnapshotId) -> Self {
+        Self::Snapshot(id)
+    }
+}
+
+impl TryFrom<&str> for IcechunkRef {
+    type Error = Error;
+    fn try_from(s: &str) -> Result<Self, Error> {
+        s.parse()
+    }
+}
+
+impl TryFrom<String> for IcechunkRef {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        s.parse()
     }
 }
 
@@ -528,7 +657,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
     let id_bytes = root
         .get_bytes_inline::<12>(0)?
         .ok_or_else(|| fb_err("Snapshot missing id"))?;
-    let snapshot_id = SnapshotId::from_bytes(&id_bytes);
+    let snapshot_id = SnapshotId::from_bytes(id_bytes);
 
     let mut nodes = BTreeMap::new();
     for node_tab in root.get_table_vec(2)? {
@@ -690,7 +819,7 @@ fn parse_repo_info_ref(
                     return Err(fb_err("Repo Ref snapshot_index out of bounds"));
                 };
                 if let Some(id_bytes) = s.get_bytes_inline::<12>(0)? {
-                    return Ok(Some(SnapshotId::from_bytes(&id_bytes)));
+                    return Ok(Some(SnapshotId::from_bytes(id_bytes)));
                 }
             }
         }
@@ -1026,11 +1155,11 @@ impl<S: Store> IcechunkBuilder<S> {
 struct BoundedFifoCache<V> {
     map: HashMap<String, V>,
     order: VecDeque<String>,
-    cap: NonZeroUsize,
+    cap: usize,
 }
 
 impl<V> BoundedFifoCache<V> {
-    fn new(cap: NonZeroUsize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -1043,10 +1172,10 @@ impl<V> BoundedFifoCache<V> {
     }
 
     fn insert_if_absent(&mut self, key: String, value: V) {
-        if self.map.contains_key(&key) {
+        if self.cap == 0 || self.map.contains_key(&key) {
             return;
         }
-        while self.map.len() >= self.cap.get()
+        while self.map.len() >= self.cap
             && let Some(oldest) = self.order.pop_front()
         {
             self.map.remove(&oldest);
@@ -1367,7 +1496,7 @@ impl<S: Store> ChunkResolver for IcechunkStore<S> {
     }
 
     /// Sequential so each manifest is fetched once per batch, then served from the cache.
-    async fn resolve_many(&self, keys: &[String]) -> Result<Vec<Option<ChunkLocation>>, Error> {
+    async fn resolve_many(&self, keys: &[&str]) -> Result<Vec<Option<ChunkLocation>>, Error> {
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             out.push(self.locate(key).await?);
@@ -1412,8 +1541,8 @@ impl<S: Store> Store for IcechunkStore<S> {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }

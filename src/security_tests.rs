@@ -473,8 +473,7 @@ fn kerchunk_inline_payloads_obey_max_chunk_bytes_on_the_bytes_materialised() {
     let dup = vec!["a/0"; 64];
     assert_eq!(get_many(&store, &dup).unwrap_err().kind(), limit);
     // Resolution itself never rejects: the cap applies to reads.
-    let dup_keys: Vec<String> = dup.iter().map(|k| (*k).to_string()).collect();
-    let locs = run(store.resolve_many(&dup_keys)).unwrap();
+    let locs = run(store.resolve_many(&dup)).unwrap();
     assert!(
         locs.iter()
             .all(|l| matches!(l, Some(ChunkLocation::Inline(b)) if b.len() == 16))

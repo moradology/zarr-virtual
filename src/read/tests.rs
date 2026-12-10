@@ -1005,9 +1005,11 @@ fn sixty_four_chunk_window_fetches_in_coalesced_batches() {
     }
     let store = vstore(rec, resolver(entries), Unresolved::Missing);
     let rec = store.inner();
-    let concurrency = NonZeroUsize::new(64).unwrap();
-    let v_keys: Vec<String> = (0..64).map(|i| format!("v/{}.{}", i / 8, i % 8)).collect();
-    let s_keys: Vec<String> = (0..64).map(|i| format!("s/{}.{}", i / 8, i % 8)).collect();
+    let concurrency = 64;
+    let v_keys_owned: Vec<String> = (0..64).map(|i| format!("v/{}.{}", i / 8, i % 8)).collect();
+    let s_keys_owned: Vec<String> = (0..64).map(|i| format!("s/{}.{}", i / 8, i % 8)).collect();
+    let v_keys: Vec<&str> = v_keys_owned.iter().map(String::as_str).collect();
+    let s_keys: Vec<&str> = s_keys_owned.iter().map(String::as_str).collect();
     let expected: Vec<Option<Bytes>> = (0u8..64).map(|i| Some(Bytes::from(vec![i]))).collect();
 
     // Four windows of 16 keys: each coalesces into one external range request.
@@ -1041,7 +1043,7 @@ fn sixty_four_chunk_window_fetches_in_coalesced_batches() {
     );
 
     // A mixed batch: one call per distinct target; an empty batch makes none.
-    let mixed: Vec<String> = v_keys.iter().chain(&s_keys).cloned().collect();
+    let mixed: Vec<&str> = v_keys.iter().chain(&s_keys).copied().collect();
     let got = run(store.get_many(&mixed, concurrency)).unwrap();
     assert_eq!(got, [expected.clone(), expected].concat());
     assert_eq!(rec.take_calls().len(), 3);
@@ -1534,7 +1536,7 @@ impl ChunkResolver for MiscountingResolver {
 
     fn resolve_many<'a>(
         &'a self,
-        _keys: &'a [String],
+        _keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
         future::ready(Ok(vec![Some(inline(b"x")); self.0]))
     }

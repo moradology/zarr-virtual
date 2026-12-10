@@ -6,7 +6,6 @@
 //! ```
 
 use std::hint::black_box;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -206,8 +205,8 @@ fn main() {
         black_box(r);
     });
 
-    let batch_keys: Vec<String> = (0..16).map(|_| "a/s3".to_string()).collect();
-    let conc = NonZeroUsize::new(8).unwrap();
+    let batch_keys = ["a/s3"; 16];
+    let conc = 8;
     measure_allocs("KerchunkStore::get_many (16x s3)", || {
         let r = block_on(kc_s3.get_many(&batch_keys, conc)).unwrap();
         black_box(r);

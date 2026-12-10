@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::future::{self, Future};
-use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -65,12 +65,18 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a
 /// A non-empty or empty byte span `[offset, offset + len)` whose end is guaranteed to fit in a
 /// `u64`.
 ///
+/// Prefer [`ByteRange::from_offset_len`] (`(offset, len)`), [`ByteRange::from_bounds`]
+/// (`[start, end)`), or [`TryFrom<Range<u64>>`] (`(start..end).try_into()`) so the parameter
+/// convention is unambiguous at call sites.
+///
 /// ```
 /// use zarr_virtual::{ByteRange, ErrorKind};
 ///
-/// let r = ByteRange::new(10, 5).unwrap();
+/// let r = ByteRange::from_offset_len(10, 5).unwrap();
 /// assert_eq!((r.offset(), r.len(), r.end()), (10, 5, 15));
-/// assert_eq!(ByteRange::new(u64::MAX, 1).unwrap_err().kind(), ErrorKind::InvalidInput);
+/// assert_eq!(ByteRange::try_from(10..15).unwrap(), r);
+/// assert_eq!(r.to_string(), "10..15");
+/// assert_eq!(ByteRange::from_offset_len(u64::MAX, 1).unwrap_err().kind(), ErrorKind::InvalidInput);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ByteRange {
@@ -81,7 +87,12 @@ pub struct ByteRange {
 impl ByteRange {
     /// A range of `len` bytes starting at `offset`; [`ErrorKind::InvalidInput`] if
     /// `offset + len` overflows `u64`.
-    pub fn new(offset: u64, len: u64) -> Result<Self, Error> {
+    ///
+    /// Prefer this over [`Self::new`] when you want the `(offset, len)` convention explicit at the
+    /// call site, or [`Self::from_bounds`] / `ByteRange::try_from(start..end)` for half-open
+    /// `[start, end)` bounds.
+    #[inline]
+    pub fn from_offset_len(offset: u64, len: u64) -> Result<Self, Error> {
         if offset.checked_add(len).is_none() {
             return Err(Error::invalid_input(format!(
                 "byte range {offset}+{len} overflows u64"
@@ -90,7 +101,14 @@ impl ByteRange {
         Ok(Self { offset, len })
     }
 
+    /// Alias for [`Self::from_offset_len`]: a range of `len` bytes starting at `offset`.
+    #[inline]
+    pub fn new(offset: u64, len: u64) -> Result<Self, Error> {
+        Self::from_offset_len(offset, len)
+    }
+
     /// The half-open range `[start, end)`; [`ErrorKind::InvalidInput`] if `start > end`.
+    #[inline]
     pub fn from_bounds(start: u64, end: u64) -> Result<Self, Error> {
         if start > end {
             return Err(Error::invalid_input(format!(
@@ -129,6 +147,21 @@ impl ByteRange {
     }
 }
 
+impl fmt::Display for ByteRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.offset, self.end())
+    }
+}
+
+impl TryFrom<Range<u64>> for ByteRange {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(range: Range<u64>) -> Result<Self, Error> {
+        Self::from_bounds(range.start, range.end)
+    }
+}
+
 /// Which bytes of an object a [`Store::get`] should return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GetRange {
@@ -138,6 +171,13 @@ pub enum GetRange {
     /// The last `n` bytes, or the whole object when it is shorter. The response must report
     /// [`GetResult::total_size`]. `Suffix(0)` is a size probe.
     Suffix(u64),
+}
+
+impl From<ByteRange> for GetRange {
+    #[inline]
+    fn from(range: ByteRange) -> Self {
+        Self::Bounded(range)
+    }
 }
 
 /// Options for one [`Store::get`] request.
@@ -173,6 +213,15 @@ impl<'a> GetOptions<'a> {
     pub fn with_range(mut self, range: GetRange) -> Self {
         self.range = Some(range);
         self
+    }
+
+    /// Set [`Self::range`] to a bounded range of `len` bytes starting at `offset`.
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`] if `offset + len` overflows `u64`.
+    #[inline]
+    pub fn with_bounded_range(mut self, offset: u64, len: u64) -> Result<Self, Error> {
+        self.range = Some(GetRange::Bounded(ByteRange::from_offset_len(offset, len)?));
+        Ok(self)
     }
 
     /// Set [`Self::if_match`].
@@ -295,24 +344,24 @@ pub trait Store: MaybeSend + MaybeSync {
         }
     }
 
-    /// Read whole objects for `keys`, in caller order, at most `concurrency` at a time. Missing
-    /// keys are `None`.
+    /// Read whole objects for `keys`, in caller order, at most `concurrency` at a time (values of
+    /// `0` are treated as `1`). Missing keys are `None`.
     ///
     /// Virtual stores override this to resolve every key in one batch, coalesce external ranges
     /// per target, and enforce the same limits and policies as [`get`](Self::get).
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         async move {
             // Index rather than iterate `keys` so the future stays `Send` (rust-lang/rust#102211).
             stream::iter(0..keys.len())
                 .map(|i| async move {
-                    let res = self.get(&keys[i], GetOptions::default()).await?;
+                    let res = self.get(keys[i], GetOptions::default()).await?;
                     Ok::<_, Error>(res.map(|r| r.bytes))
                 })
-                .buffered(concurrency.get())
+                .buffered(concurrency.max(1))
                 .try_collect()
                 .await
         }
@@ -409,8 +458,8 @@ macro_rules! forward_store {
             }
             fn get_many<'a>(
                 &'a self,
-                keys: &'a [String],
-                concurrency: NonZeroUsize,
+                keys: &'a [&'a str],
+                concurrency: usize,
             ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
                 (**self).get_many(keys, concurrency)
             }
@@ -451,8 +500,8 @@ trait ErasedStore: MaybeSend + MaybeSync {
     ) -> StoreFuture<'a, Option<Vec<Bytes>>>;
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> StoreFuture<'a, Vec<Option<Bytes>>>;
     fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>>;
     fn get_external<'a>(
@@ -487,8 +536,8 @@ impl<S: Store> ErasedStore for S {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
         Box::pin(Store::get_many(self, keys, concurrency))
     }
@@ -561,8 +610,8 @@ impl Store for DynStore {
 
     fn get_many<'a>(
         &'a self,
-        keys: &'a [String],
-        concurrency: NonZeroUsize,
+        keys: &'a [&'a str],
+        concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         self.0.get_many(keys, concurrency)
     }
@@ -633,11 +682,11 @@ pub trait ChunkResolver: MaybeSend + MaybeSync {
     /// example one manifest fetch for many chunks).
     fn resolve_many<'a>(
         &'a self,
-        keys: &'a [String],
+        keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
         async move {
             stream::iter(0..keys.len())
-                .map(|i| self.resolve(&keys[i]))
+                .map(|i| self.resolve(keys[i]))
                 .buffered(16)
                 .try_collect()
                 .await
@@ -656,7 +705,7 @@ macro_rules! forward_resolver {
             }
             fn resolve_many<'a>(
                 &'a self,
-                keys: &'a [String],
+                keys: &'a [&'a str],
             ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
                 (**self).resolve_many(keys)
             }
@@ -670,7 +719,7 @@ trait ErasedChunkResolver: MaybeSend + MaybeSync {
     fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>>;
     fn resolve_many<'a>(
         &'a self,
-        keys: &'a [String],
+        keys: &'a [&'a str],
     ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>>;
 }
 
@@ -681,7 +730,7 @@ impl<R: ChunkResolver> ErasedChunkResolver for R {
 
     fn resolve_many<'a>(
         &'a self,
-        keys: &'a [String],
+        keys: &'a [&'a str],
     ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
         Box::pin(ChunkResolver::resolve_many(self, keys))
     }
@@ -714,7 +763,7 @@ impl ChunkResolver for DynChunkResolver {
 
     fn resolve_many<'a>(
         &'a self,
-        keys: &'a [String],
+        keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
         self.0.resolve_many(keys)
     }
@@ -739,6 +788,24 @@ mod tests {
         assert_eq!(
             (r.offset(), r.len(), r.end(), r.is_empty()),
             (4, 5, 9, false)
+        );
+        assert_eq!(ByteRange::from_offset_len(4, 5).unwrap(), r);
+        assert_eq!(ByteRange::try_from(4..9).unwrap(), r);
+        assert_eq!(r.to_string(), "4..9");
+        assert_eq!(GetRange::from(r), GetRange::Bounded(r));
+        assert_eq!(
+            GetOptions::default()
+                .with_bounded_range(4, 5)
+                .unwrap()
+                .range,
+            Some(GetRange::Bounded(r))
+        );
+        assert_eq!(
+            GetOptions::default()
+                .with_bounded_range(u64::MAX, 1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
         );
     }
 
