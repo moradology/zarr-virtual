@@ -444,3 +444,26 @@ fn duplicate_normalized_ref_keys_are_rejected() {
     let err = parse(MemoryStore::new(), "https://x.example/r.json", manifest).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
 }
+
+#[test]
+fn deep_metadata_key_cannot_blow_up_directory_index() {
+    // One metadata key of 400 single-letter components: the manifest is ~800 bytes but a
+    // naive index would retain ~160 KB of parent paths.
+    let key = format!("{}.zattrs", "a/".repeat(400));
+    let manifest = format!(r#"{{"version":1,"refs":{{"{key}":"{{}}"}}}}"#);
+    let limits = ReadLimits::default().with_max_kerchunk_manifest_bytes(manifest.len());
+    let err = KerchunkStore::builder(MemoryStore::new())
+        .limits(limits)
+        .parse(manifest.as_bytes())
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+    // The same key is fine under a limit that covers the index.
+    let roomy = ReadLimits::default().with_max_kerchunk_manifest_bytes(1 << 20);
+    assert!(
+        KerchunkStore::builder(MemoryStore::new())
+            .limits(roomy)
+            .parse(manifest.as_bytes())
+            .is_ok()
+    );
+}

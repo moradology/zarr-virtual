@@ -208,6 +208,11 @@ impl<S: Store> KerchunkBuilder<S> {
             cap: limits.max_kerchunk_expanded_bytes(),
         };
 
+        let mut dir_budget = DirBudget {
+            used: 0,
+            cap: limits.max_kerchunk_manifest_bytes(),
+        };
+
         for (raw_key, raw_val) in refs_obj {
             let key = raw_key.trim_start_matches('/').to_string();
             if key.is_empty() {
@@ -230,7 +235,7 @@ impl<S: Store> KerchunkBuilder<S> {
             )?;
 
             if is_metadata_key(&key) {
-                record_dir_ancestors(&key, &mut dir_sets);
+                record_dir_ancestors(&key, &mut dir_sets, &mut dir_budget)?;
                 let name = key.rsplit('/').next().unwrap_or(&key);
                 match (&loc, name) {
                     (ChunkLocation::Inline(bytes), ".zgroup" | ".zarray" | ".zattrs") => {
@@ -463,14 +468,53 @@ fn is_metadata_key(key: &str) -> bool {
         || key.ends_with("/zarr.json")
 }
 
-fn record_dir_ancestors(key: &str, dirs: &mut BTreeMap<String, BTreeSet<String>>) {
-    let parts: Vec<&str> = key.split('/').filter(|p| !p.is_empty()).collect();
-    for depth in 0..parts.len() {
-        let parent = parts[..depth].join("/");
-        dirs.entry(parent)
-            .or_default()
-            .insert(parts[depth].to_string());
+/// Bytes retained by the directory index for one parent path or child name.
+struct DirBudget {
+    used: usize,
+    cap: usize,
+}
+
+impl DirBudget {
+    /// Charge `bytes` before they are allocated.
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.cap {
+            return Err(Error::limit(
+                "Kerchunk directory index bytes",
+                self.used as u64,
+                self.cap as u64,
+            ));
+        }
+        Ok(())
     }
+}
+
+fn record_dir_ancestors(
+    key: &str,
+    dirs: &mut BTreeMap<String, BTreeSet<String>>,
+    budget: &mut DirBudget,
+) -> Result<(), Error> {
+    let mut parent = String::new();
+    for part in key.split('/').filter(|p| !p.is_empty()) {
+        match dirs.get_mut(&parent) {
+            Some(children) => {
+                if !children.contains(part) {
+                    budget.charge(part.len())?;
+                    children.insert(part.to_string());
+                }
+            }
+            None => {
+                // The retained parent key and first child are charged before they are cloned.
+                budget.charge(parent.len() + part.len())?;
+                dirs.insert(parent.clone(), BTreeSet::from([part.to_string()]));
+            }
+        }
+        if !parent.is_empty() {
+            parent.push('/');
+        }
+        parent.push_str(part);
+    }
+    Ok(())
 }
 
 fn parse_ref_entry(
