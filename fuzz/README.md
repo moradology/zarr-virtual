@@ -4,8 +4,8 @@
 
 | Target | Input | Invariants |
 |---|---|---|
-| `kerchunk_policy` | manifest (structured or raw JSON), origin, config, operations | every backend read is authorized by the store's endpoint policy; `Forbidden` operations perform zero backend reads; inline and external reads respect `max_chunk_bytes`; single `get`, batched `fetch_chunk_payloads`, `get_range` and `get_ranges_for_key` agree |
-| `icechunk_snapshot` | arrays / manifests / chunk refs, envelopes (v1/v2, zstd or raw), ref kind, budgets (incl. `usize::MAX`), object corruption | no panics or overflow; reads respect `max_chunk_bytes`; for uncorrupted repos every chunk equals a declared ref's bytes (inline payload or slice of the backing object); single and batched reads agree; external reads are authorized |
+| `kerchunk_policy` | manifest (structured or raw JSON), origin, `EndpointPolicy` (`RemoteTargets::{PublicOnly, Unrestricted, Prefixes}`, `LocalTargets::{Forbidden, AnyPath, Under}`), `ReadLimits`, operations | every backend read is a `get_external` of a URI the store's `EndpointPolicy` authorizes for its `origin()`; `Forbidden` operations perform zero backend reads (a `get_many` batch containing any forbidden key fails before its first read); inline and external reads respect `max_chunk_bytes` and `GetOptions::max_bytes`; single `get`, batched `get_many`, `GetRange::Bounded` / `Suffix` reads and `get_ranges` agree |
+| `icechunk_snapshot` | arrays / manifests / chunk refs, envelopes (v1/v2, zstd or raw), `IcechunkRef` (snapshot, branch/tag `ref.json`, `main` via the v2 `repo` object, unknown snapshot id), `config.yaml` source and `UndeclaredContainers`, `EndpointPolicy`, `ReadLimits` (incl. `usize::MAX`), object corruption | no panics or overflow; reads respect `max_chunk_bytes`; for uncorrupted repos every chunk equals a servable declared ref's bytes (inline payload or slice of the backing object); single and batched (`get_many`) reads agree; external reads pass the endpoint policy and the declared virtual chunk containers, and `Forbidden` reads perform zero external reads |
 
 ```sh
 cargo install cargo-fuzz
@@ -17,6 +17,9 @@ cargo +nightly fuzz run icechunk_snapshot corpus/icechunk_snapshot seeds/icechun
 
 The crate is `#![forbid(unsafe_code)]`, so `-s none` (no sanitizer) is a reasonable speed-up.
 On hosts whose default Cargo target is not `*-gnu` (e.g. musl), pass `--target x86_64-unknown-linux-gnu`.
+
+The seeds predate the 0.1 API port; they still decode (the input layouts were kept byte-compatible where
+cheap) but map onto the new operations and policy knobs only approximately.
 
 The harness enables the private `__fixtures` feature of `zarr-virtual` to reuse its Icechunk
 FlatBuffer builders; that feature is not part of the public API.
