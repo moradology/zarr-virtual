@@ -1067,3 +1067,38 @@ fn directly_constructed_refs_are_revalidated_on_resolution() {
         );
     });
 }
+
+#[test]
+fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
+    block_on(async {
+        // v2 `repo` file with only a "dev" branch: `main` cannot be resolved anywhere.
+        let snaps = [[1u8; 12]];
+        let mut mem = MemoryStore::new();
+        mem.insert("repo", build_icechunk_repo_v2(&snaps, &[("dev", 0)]));
+        let before = mem.get_count();
+        let err = resolve_snapshot_id(&mem, &IcechunkRef::Default)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VirtualStoreError::NotFound { .. }), "{err:?}");
+        // One probe of refs/branch.main/ref.json plus exactly one `repo` read.
+        assert_eq!(mem.get_count() - before, 2);
+    });
+}
+
+#[test]
+fn snapshots_with_duplicate_node_paths_are_rejected() {
+    let spec = |node: u8| TestArraySpec {
+        node_id: [node; 8],
+        path: "/grp/a".into(),
+        zarr_json: simple_array_json(),
+        shape: vec![(2, 2), (2, 2)],
+        dim_names: vec!["y".into(), "x".into()],
+        manifests: vec![],
+    };
+    let raw = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1), spec(2)]);
+    let err = parse_snapshot_bytes(&raw, DEFAULT_MAX_CHUNK_BYTES).unwrap_err();
+    assert!(err.to_string().contains("duplicate node path"), "{err}");
+    // A single node still parses.
+    let ok = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1)]);
+    assert!(parse_snapshot_bytes(&ok, DEFAULT_MAX_CHUNK_BYTES).is_ok());
+}

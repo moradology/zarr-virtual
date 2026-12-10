@@ -416,6 +416,9 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
             .get_str(1)?
             .ok_or_else(|| fb_err("NodeSnapshot missing path"))?;
         let path = normalize_icechunk_node_path(raw_path);
+        if nodes.contains_key(&path) {
+            return Err(fb_err(format!("duplicate node path {path:?} in snapshot")));
+        }
         let user_data = node_tab.get_bytes_vec(2)?.unwrap_or(&[]);
         let node_data_type = node_tab.get_u8(3, 0)?;
 
@@ -752,6 +755,7 @@ pub async fn resolve_snapshot_id_with_config(
                 return parse_ref_json_snapshot(&bytes, &ref_json_key);
             }
             let prefix = format!("refs/branch.{branch}/");
+            let mut repo_checked = false;
             match store.list_prefix_objects(&prefix, 64).await {
                 Ok(Some(mut keys)) => {
                     keys.sort();
@@ -768,6 +772,7 @@ pub async fn resolve_snapshot_id_with_config(
                     }
                 }
                 Ok(None) | Err(VirtualStoreError::UnsupportedOperation { .. }) => {
+                    repo_checked = true;
                     if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
                         && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
                     {
@@ -783,7 +788,8 @@ pub async fn resolve_snapshot_id_with_config(
                 }
                 Err(e) => return Err(e),
             }
-            if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
+            if !repo_checked
+                && let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
                 && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
             {
                 return Ok(snap);
