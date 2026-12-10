@@ -71,12 +71,11 @@
 //! ```no_run
 //! # #[cfg(feature = "icechunk")]
 //! # mod demo {
-//! use std::sync::Arc;
 //! use zarr_virtual::{
 //!     EndpointPolicy, GetOptions, IcechunkRef, IcechunkStore, RemoteTargets, Store, UrlPrefix,
 //! };
 //!
-//! # async fn demo(backing: Arc<dyn Store>) -> Result<(), zarr_virtual::Error> {
+//! # async fn demo(backing: impl Store) -> Result<(), zarr_virtual::Error> {
 //! // `backing` addresses the repository root (`refs/`, `snapshots/`, `manifests/`, `chunks/`).
 //! let policy = EndpointPolicy::default()
 //!     .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/")?]));
@@ -157,6 +156,6 @@ pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};
 pub use policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
 pub use read::{Unresolved, VirtualStore};
 pub use store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, MaybeSend, MaybeSync,
-    Origin, Store, StoreFuture,
+    ByteRange, ChunkLocation, ChunkResolver, DynChunkResolver, DynStore, GetOptions, GetRange,
+    GetResult, MaybeSend, MaybeSync, Origin, Store, StoreFuture,
 };

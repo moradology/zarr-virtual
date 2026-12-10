@@ -1,15 +1,19 @@
 //! [`MemoryStore`]: an in-memory [`Store`] for tests, examples and pre-fetched data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{self, Future};
+use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 
 use crate::error::Error;
 use crate::policy::AuthorizedUri;
-use crate::store::{GetOptions, GetRange, GetResult, Origin, Store, StoreFuture};
+use crate::store::{
+    ByteRange, GetOptions, GetRange, GetResult, MaybeSend, Origin, Store, check_len,
+};
 
-pub(crate) fn normalize_path(path: &str) -> String {
-    path.trim_matches('/').to_string()
+pub(crate) fn normalize_path(path: &str) -> &str {
+    path.trim_matches('/')
 }
 
 /// An in-memory [`Store`].
@@ -62,13 +66,19 @@ impl MemoryStore {
 
     /// Insert (or replace) `key`.
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Bytes>) {
-        self.entries
-            .insert(normalize_path(&key.into()), value.into());
+        let key = key.into();
+        let norm = normalize_path(&key);
+        let key = if norm.len() == key.len() {
+            key
+        } else {
+            norm.to_string()
+        };
+        self.entries.insert(key, value.into());
     }
 
     /// Remove `key`, returning its bytes.
     pub fn remove(&mut self, key: &str) -> Option<Bytes> {
-        self.entries.remove(&normalize_path(key))
+        self.entries.remove(normalize_path(key))
     }
 
     /// Number of stored objects.
@@ -82,7 +92,7 @@ impl MemoryStore {
     }
 
     fn serve(&self, key: &str, opts: &GetOptions<'_>) -> Result<Option<GetResult>, Error> {
-        let Some(all) = self.entries.get(&normalize_path(key)) else {
+        let Some(all) = self.entries.get(normalize_path(key)) else {
             return Ok(None);
         };
         let total = all.len() as u64;
@@ -108,25 +118,87 @@ impl MemoryStore {
         let bytes = all.slice(start as usize..end as usize);
         Ok(Some(GetResult::new(bytes).with_total_size(total)))
     }
+
+    fn serve_ranges(
+        &self,
+        key: &str,
+        ranges: &[ByteRange],
+        opts: &GetOptions<'_>,
+    ) -> Result<Option<Vec<Bytes>>, Error> {
+        let Some(all) = self.entries.get(normalize_path(key)) else {
+            return Ok(None);
+        };
+        let total = all.len() as u64;
+        let mut out = Vec::with_capacity(ranges.len());
+        for &r in ranges {
+            if r.end() > total {
+                return Err(Error::invalid_input(format!(
+                    "range {}..{} is out of bounds for a {total}-byte object",
+                    r.offset(),
+                    r.end()
+                ))
+                .with_key(key));
+            }
+            if let Some(max) = opts.max_bytes
+                && r.len() > max
+            {
+                return Err(Error::limit("response size in bytes", r.len(), max).with_key(key));
+            }
+            let slice = all.slice(r.offset() as usize..r.end() as usize);
+            out.push(check_len(key, slice, r.len())?);
+        }
+        Ok(Some(out))
+    }
 }
 
 impl Store for MemoryStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        let res = self.serve(key, &opts);
-        Box::pin(async move { res })
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        future::ready(self.serve(key, &opts))
     }
 
     fn origin(&self) -> Origin {
         self.origin
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn get_ranges<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
+        future::ready(self.serve_ranges(key, ranges, &opts))
+    }
+
+    fn get_many<'a>(
+        &'a self,
+        keys: &'a [String],
+        _concurrency: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
+        let opts = GetOptions::default();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            match self.serve(key, &opts) {
+                Ok(res) => out.push(res.map(|r| r.bytes)),
+                Err(e) => return future::ready(Err(e)),
+            }
+        }
+        future::ready(Ok(out))
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         let norm = normalize_path(prefix);
         let mut children = BTreeSet::new();
         for key in self.entries.keys() {
             let rest = if norm.is_empty() {
                 key.as_str()
-            } else if let Some(r) = key.strip_prefix(&norm).and_then(|s| s.strip_prefix('/')) {
+            } else if let Some(r) = key.strip_prefix(norm).and_then(|s| s.strip_prefix('/')) {
                 r
             } else {
                 continue;
@@ -137,16 +209,23 @@ impl Store for MemoryStore {
             }
         }
         let list: Vec<String> = children.into_iter().collect();
-        Box::pin(async move { Ok(Some(list)) })
+        future::ready(Ok(Some(list)))
     }
 
     fn get_external<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        let res = self.serve(uri.as_str(), &opts);
-        Box::pin(async move { res })
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        future::ready(self.serve(uri.as_str(), &opts))
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a AuthorizedUri,
+        ranges: &'a [ByteRange],
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
+        future::ready(self.serve_ranges(uri.as_str(), ranges, &GetOptions::default()))
     }
 }
 

@@ -1,5 +1,6 @@
 //! Regression tests for the security / DoS findings in issue #1.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind};
@@ -16,8 +17,8 @@ use crate::limits::ReadLimits;
 use crate::memory::MemoryStore;
 use crate::policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, Origin, Store,
-    StoreFuture,
+    ByteRange, ChunkLocation, ChunkResolver, DynStore, GetOptions, GetRange, GetResult, MaybeSend,
+    Origin, Store,
 };
 use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
 
@@ -48,7 +49,7 @@ fn kerchunk<S: Store>(
 }
 
 fn get_ranges(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     ranges: &[ByteRange],
     opts: GetOptions<'_>,
@@ -58,7 +59,7 @@ fn get_ranges(
 }
 
 fn get_with(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     opts: GetOptions<'_>,
 ) -> Result<Option<GetResult>, Error> {
@@ -70,7 +71,11 @@ fn get_with(
 struct IgnoresMaxBytes(MemoryStore);
 
 impl Store for IgnoresMaxBytes {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.0.get(
             key,
             GetOptions {
@@ -88,7 +93,7 @@ impl Store for IgnoresMaxBytes {
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.0.get_external(
             uri,
             GetOptions {
@@ -289,7 +294,7 @@ fn icechunk_virtual_chunks_obey_the_endpoint_policy() {
         backing.take_calls();
         (store, backing)
     };
-    let refused = |store: &IcechunkStore, backing: &RecordingStore| {
+    let refused = |store: &IcechunkStore<Arc<RecordingStore>>, backing: &RecordingStore| {
         assert_eq!(
             get(store, "v/c/0").unwrap_err().kind(),
             ErrorKind::Forbidden
@@ -550,7 +555,8 @@ fn whole_object_reads_are_bounded() {
         limits,
     )
     .unwrap();
-    for store in [&honours as &dyn Store, &ignores] {
+    for store in [DynStore::new(honours), DynStore::new(ignores)] {
+        let store = &store;
         let limit = ErrorKind::LimitExceeded;
         assert_eq!(get(store, "a/0").unwrap_err().kind(), limit);
         assert_eq!(get_many(store, &["a/0"]).unwrap_err().kind(), limit);
@@ -572,7 +578,7 @@ fn icechunk_snapshot_objects_are_bounded_before_decoding() {
     let key = format!("snapshots/{snap_id}");
     let raw_cap = max_raw_object_bytes(4096);
     let limits = ReadLimits::default().with_max_manifest_bytes(4096);
-    let open = |backing: Arc<dyn Store>| {
+    let open = |backing: DynStore| {
         run(IcechunkStore::builder(backing)
             .version(IcechunkRef::Snapshot(snap_id.clone()))
             .config_yaml(ConfigYaml::Absent)
@@ -584,16 +590,16 @@ fn icechunk_snapshot_objects_are_bounded_before_decoding() {
     // check came first.
     let mut mem = MemoryStore::new();
     mem.insert(key.clone(), vec![0u8; raw_cap + 1]);
-    let err = open(Arc::new(mem.clone()));
+    let err = open(DynStore::new(mem.clone()));
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
     assert_eq!(err.key(), Some(key.as_str()));
     // Even when the transport ignores max_bytes.
-    let err = open(Arc::new(IgnoresMaxBytes(mem.clone())));
+    let err = open(DynStore::new(IgnoresMaxBytes(mem.clone())));
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
     assert_eq!(err.key(), Some(key.as_str()));
     // At the raw cap, the object reaches the decoder (and is rejected as malformed).
     mem.insert(key, vec![0u8; raw_cap]);
-    let err = open(Arc::new(mem));
+    let err = open(DynStore::new(mem));
     assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err:?}");
 }
 
@@ -714,7 +720,11 @@ fn icechunk_zstd_window_is_bounded_by_the_cap() {
 struct BoundedOnlyStore(MemoryStore);
 
 impl Store for BoundedOnlyStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         assert!(opts.max_bytes.is_some(), "unbounded get({key})");
         self.0.get(key, opts)
     }
@@ -723,7 +733,10 @@ impl Store for BoundedOnlyStore {
         Origin::Local
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         self.0.list_dir(prefix)
     }
 }
@@ -740,7 +753,7 @@ fn icechunk_probe_and_tag_resolution_use_bounded_reads() {
     mem.insert("refs/tag.t/ref.json", ref_json.clone());
     mem.insert("refs/tag.t/ref.json.deleted", b"{}".to_vec());
     mem.insert("refs/branch.main/00000001.json", ref_json);
-    let store: Arc<dyn Store> = Arc::new(BoundedOnlyStore(mem));
+    let store = Arc::new(BoundedOnlyStore(mem));
     let limits = ReadLimits::default();
     let resolve = |r: &str| {
         run(IcechunkStore::resolve(

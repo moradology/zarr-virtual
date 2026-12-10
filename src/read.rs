@@ -14,6 +14,8 @@
 //!   without a backend call.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -24,27 +26,34 @@ use crate::error::{Error, ErrorKind};
 use crate::limits::ReadLimits;
 use crate::policy::{AuthorizedUri, EndpointPolicy};
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, Origin, Store,
-    StoreFuture, check_len,
+    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, MaybeSend, Origin,
+    Store, check_len,
 };
 
 /// Everything the pipeline needs besides the resolver.
-#[derive(Clone, Copy)]
-pub(crate) struct ReadCtx<'a> {
-    pub(crate) backing: &'a dyn Store,
+pub(crate) struct ReadCtx<'a, S: Store + ?Sized> {
+    pub(crate) backing: &'a S,
     pub(crate) origin: Origin,
     pub(crate) policy: &'a EndpointPolicy,
     pub(crate) limits: &'a ReadLimits,
 }
 
-impl ReadCtx<'_> {
+impl<S: Store + ?Sized> Clone for ReadCtx<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Store + ?Sized> Copy for ReadCtx<'_, S> {}
+
+impl<S: Store + ?Sized> ReadCtx<'_, S> {
     fn cap(&self, opts: &GetOptions<'_>) -> u64 {
         let cap = u64::try_from(self.limits.max_chunk_bytes()).unwrap_or(u64::MAX);
         opts.max_bytes.map_or(cap, |m| m.min(cap))
     }
 
-    fn authorize(&self, uri: &str) -> Result<AuthorizedUri, Error> {
-        self.policy.authorize(self.origin, uri)
+    fn authorize_arc(&self, uri: Arc<str>) -> Result<AuthorizedUri, Error> {
+        self.policy.authorize_arc(self.origin, uri)
     }
 }
 
@@ -164,9 +173,9 @@ impl Target<'_> {
         }
     }
 
-    async fn get(
+    async fn get<S: Store + ?Sized>(
         &self,
-        ctx: &ReadCtx<'_>,
+        ctx: &ReadCtx<'_, S>,
         opts: GetOptions<'_>,
     ) -> Result<Option<GetResult>, Error> {
         match self {
@@ -175,9 +184,9 @@ impl Target<'_> {
         }
     }
 
-    async fn get_ranges(
+    async fn get_ranges<S: Store + ?Sized>(
         &self,
-        ctx: &ReadCtx<'_>,
+        ctx: &ReadCtx<'_, S>,
         ranges: &[ByteRange],
         opts: GetOptions<'_>,
     ) -> Result<Option<Vec<Bytes>>, Error> {
@@ -200,9 +209,31 @@ impl Target<'_> {
     }
 }
 
+/// Read a whole backing-store object (missing object = hole).
+async fn read_store_whole<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
+    key: &str,
+    skey: &str,
+    opts: GetOptions<'_>,
+    cap: u64,
+) -> Result<Option<GetResult>, Error> {
+    if let Some(GetRange::Bounded(r)) = opts.range {
+        check_cap(key, r.len(), cap)?;
+    }
+    let Some(res) = ctx
+        .backing
+        .get(skey, opts.with_max_bytes(cap))
+        .await
+        .map_err(|e| e.or_key(skey))?
+    else {
+        return Ok(None);
+    };
+    finish_whole(key, res, opts.range, cap).map(Some)
+}
+
 /// Read a slice of known extent from a store key or an external target.
-async fn read_slice(
-    ctx: &ReadCtx<'_>,
+async fn read_slice<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
     key: &str,
     target: Target<'_>,
     slice: ByteRange,
@@ -237,8 +268,8 @@ async fn read_slice(
 }
 
 /// Read `loc` (the resolution of logical `key`) honouring `opts`.
-pub(crate) async fn read_location(
-    ctx: &ReadCtx<'_>,
+pub(crate) async fn read_location<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
     key: &str,
     loc: ChunkLocation,
     opts: GetOptions<'_>,
@@ -256,26 +287,13 @@ pub(crate) async fn read_location(
         ChunkLocation::Store {
             key: skey,
             range: None,
-        } => {
-            if let Some(GetRange::Bounded(r)) = opts.range {
-                check_cap(key, r.len(), cap)?;
-            }
-            let Some(res) = ctx
-                .backing
-                .get(&skey, opts.with_max_bytes(cap))
-                .await
-                .map_err(|e| e.or_key(&skey))?
-            else {
-                return Ok(None);
-            };
-            finish_whole(key, res, opts.range, cap).map(Some)
-        }
+        } => read_store_whole(ctx, key, &skey, opts, cap).await,
         ChunkLocation::Store {
             key: skey,
             range: Some(slice),
         } => read_slice(ctx, key, Target::Store(&skey), slice, opts, cap).await,
         ChunkLocation::External { uri, range } => {
-            let auth = ctx.authorize(&uri)?;
+            let auth = ctx.authorize_arc(uri)?;
             match range {
                 Some(slice) => {
                     read_slice(ctx, key, Target::External(&auth), slice, opts, cap).await
@@ -288,8 +306,8 @@ pub(crate) async fn read_location(
                         .backing
                         .get_external(&auth, opts.with_max_bytes(cap))
                         .await
-                        .map_err(|e| target_error(key, &uri, e))?
-                        .ok_or_else(|| missing_target(key, &uri))?;
+                        .map_err(|e| target_error(key, auth.as_str(), e))?
+                        .ok_or_else(|| missing_target(key, auth.as_str()))?;
                     finish_whole(key, res, opts.range, cap).map(Some)
                 }
             }
@@ -298,8 +316,8 @@ pub(crate) async fn read_location(
 }
 
 /// Read `ranges` of a slice of known extent, skipping the backend for empty ranges.
-async fn read_slice_ranges(
-    ctx: &ReadCtx<'_>,
+async fn read_slice_ranges<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
     key: &str,
     target: Target<'_>,
     slice: ByteRange,
@@ -307,9 +325,24 @@ async fn read_slice_ranges(
     opts: GetOptions<'_>,
 ) -> Result<Vec<Bytes>, Error> {
     let mut absolute_ranges = Vec::with_capacity(ranges.len());
+    let mut has_empty = false;
     for &r in ranges {
         let sub = sub_range(key, slice.len(), Some(GetRange::Bounded(r)))?;
-        absolute_ranges.push(absolute(slice, sub));
+        let abs = absolute(slice, sub);
+        has_empty |= abs.is_empty();
+        absolute_ranges.push(abs);
+    }
+    let name = target.name();
+    if !has_empty {
+        if absolute_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let got = target
+            .get_ranges(ctx, &absolute_ranges, opts)
+            .await
+            .map_err(|e| target_error(key, name, e))?
+            .ok_or_else(|| missing_target(key, name))?;
+        return check_batch(name, got, &absolute_ranges).map_err(|e| e.with_key(key));
     }
     let wanted: Vec<ByteRange> = absolute_ranges
         .iter()
@@ -319,7 +352,6 @@ async fn read_slice_ranges(
     let mut fetched = if wanted.is_empty() {
         Vec::new()
     } else {
-        let name = target.name();
         let got = target
             .get_ranges(ctx, &wanted, opts)
             .await
@@ -340,26 +372,54 @@ async fn read_slice_ranges(
         .collect())
 }
 
+/// Read several `ranges` of a whole backing-store object (missing object = hole).
+async fn read_store_whole_ranges<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
+    key: &str,
+    skey: &str,
+    ranges: &[ByteRange],
+    opts: GetOptions<'_>,
+) -> Result<Option<Vec<Bytes>>, Error> {
+    let cap = ctx.cap(&opts);
+    for r in ranges {
+        check_cap(key, r.len(), cap)?;
+    }
+    let opts = GetOptions {
+        range: None,
+        if_match: opts.if_match,
+        max_bytes: Some(cap),
+    };
+    match ctx
+        .backing
+        .get_ranges(skey, ranges, opts)
+        .await
+        .map_err(|e| e.or_key(skey))?
+    {
+        None => Ok(None),
+        Some(got) => check_batch(skey, got, ranges).map(Some),
+    }
+}
+
 /// Read several `ranges` of `loc` (the resolution of logical `key`), in caller order.
-pub(crate) async fn read_location_ranges(
-    ctx: &ReadCtx<'_>,
+pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
     key: &str,
     loc: ChunkLocation,
     ranges: &[ByteRange],
     opts: GetOptions<'_>,
 ) -> Result<Option<Vec<Bytes>>, Error> {
     // Same refusal order as `read_location`: authorization, then bounds of a known extent,
-    // then the byte cap. (Authorization is a pure policy check, so repeating it below is cheap.)
-    let extent = match &loc {
-        ChunkLocation::Inline(bytes) => Some(bytes.len() as u64),
+    // then the byte cap. Authorize external targets once and reuse the capability below.
+    let (auth, extent) = match &loc {
+        ChunkLocation::Inline(bytes) => (None, Some(bytes.len() as u64)),
         ChunkLocation::Store {
             range: Some(slice), ..
-        } => Some(slice.len()),
+        } => (None, Some(slice.len())),
         ChunkLocation::External { uri, range } => {
-            ctx.authorize(uri)?;
-            range.map(|slice| slice.len())
+            let auth = ctx.authorize_arc(Arc::clone(uri))?;
+            (Some(auth), range.map(|slice| slice.len()))
         }
-        _ => None,
+        _ => (None, None),
     };
     if let Some(total) = extent {
         for &r in ranges {
@@ -404,7 +464,10 @@ pub(crate) async fn read_location_ranges(
             .await
             .map(Some),
         ChunkLocation::External { uri, range } => {
-            let auth = ctx.authorize(&uri)?;
+            let auth = match auth {
+                Some(a) => a,
+                None => ctx.authorize_arc(uri)?,
+            };
             match range {
                 Some(slice) => {
                     read_slice_ranges(ctx, key, Target::External(&auth), slice, ranges, opts)
@@ -416,9 +479,9 @@ pub(crate) async fn read_location_ranges(
                         .backing
                         .get_external_ranges(&auth, ranges)
                         .await
-                        .map_err(|e| target_error(key, &uri, e))?
-                        .ok_or_else(|| missing_target(key, &uri))?;
-                    check_batch(&uri, got, ranges)
+                        .map_err(|e| target_error(key, auth.as_str(), e))?
+                        .ok_or_else(|| missing_target(key, auth.as_str()))?;
+                    check_batch(auth.as_str(), got, ranges)
                         .map(Some)
                         .map_err(|e| e.with_key(key))
                 }
@@ -432,8 +495,8 @@ type Group = Vec<(usize, ByteRange)>;
 /// Read whole chunks for `keys` in caller order: one batched resolution, store slices coalesced
 /// per backing key, external slices coalesced per authorized target, everything else through
 /// [`read_location`]. Every authorization and cap check happens before the first backend read.
-pub(crate) async fn read_many(
-    ctx: &ReadCtx<'_>,
+pub(crate) async fn read_many<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
     resolver: &(impl ChunkResolver + ?Sized),
     keys: &[String],
     concurrency: NonZeroUsize,
@@ -455,7 +518,7 @@ pub(crate) async fn read_many(
     let cap = ctx.cap(&GetOptions::default());
     let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
     let mut singles: Vec<(usize, ChunkLocation)> = Vec::new();
-    let mut store_groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut store_groups: BTreeMap<Arc<str>, Group> = BTreeMap::new();
     let mut external_groups: BTreeMap<Arc<str>, (AuthorizedUri, Group)> = BTreeMap::new();
 
     for (slot, loc) in locs.into_iter().enumerate() {
@@ -480,50 +543,56 @@ pub(crate) async fn read_many(
             Some(ChunkLocation::External {
                 uri,
                 range: Some(r),
-            }) => {
-                let auth = match external_groups.get(&uri) {
-                    Some((auth, _)) => auth.clone(),
-                    None => ctx.authorize(&uri)?,
-                };
-                check_cap(key, r.len(), cap)?;
-                if r.is_empty() {
-                    out[slot] = Some(Bytes::new());
-                } else {
-                    external_groups
-                        .entry(uri)
-                        .or_insert_with(|| (auth, Vec::new()))
-                        .1
-                        .push((slot, r));
+            }) => match external_groups.entry(uri) {
+                Entry::Occupied(mut e) => {
+                    check_cap(key, r.len(), cap)?;
+                    if r.is_empty() {
+                        out[slot] = Some(Bytes::new());
+                    } else {
+                        e.get_mut().1.push((slot, r));
+                    }
                 }
-            }
+                Entry::Vacant(e) => {
+                    let auth = ctx.authorize_arc(Arc::clone(e.key()))?;
+                    check_cap(key, r.len(), cap)?;
+                    if r.is_empty() {
+                        out[slot] = Some(Bytes::new());
+                    } else {
+                        e.insert((auth, vec![(slot, r)]));
+                    }
+                }
+            },
             Some(loc) => {
                 if let ChunkLocation::External { uri, .. } = &loc {
-                    ctx.authorize(uri)?;
+                    ctx.authorize_arc(Arc::clone(uri))?;
                 }
                 singles.push((slot, loc));
             }
         }
     }
 
-    let fill = |out: &mut Vec<Option<Bytes>>, items: Vec<(usize, Option<Bytes>)>| {
-        for (slot, bytes) in items {
+    if singles.len() == 1 {
+        if let Some((slot, loc)) = singles.pop() {
+            let res = read_location(ctx, &keys[slot], loc, GetOptions::default()).await?;
+            out[slot] = res.map(|r| r.bytes);
+        }
+    } else if !singles.is_empty() {
+        let results: Vec<(usize, Option<Bytes>)> = stream::iter(singles)
+            .map(|(slot, loc)| async move {
+                let res = read_location(ctx, &keys[slot], loc, GetOptions::default()).await?;
+                Ok::<_, Error>((slot, res.map(|r| r.bytes)))
+            })
+            .buffer_unordered(concurrency.get())
+            .try_collect()
+            .await?;
+        for (slot, bytes) in results {
             out[slot] = bytes;
         }
-    };
+    }
 
-    let results: Vec<Vec<(usize, Option<Bytes>)>> = stream::iter(singles)
-        .map(|(slot, loc)| async move {
-            let res = read_location(ctx, &keys[slot], loc, GetOptions::default()).await?;
-            Ok::<_, Error>(vec![(slot, res.map(|r| r.bytes))])
-        })
-        .buffer_unordered(concurrency.get())
-        .try_collect()
-        .await?;
-    results.into_iter().for_each(|items| fill(&mut out, items));
-
-    let opts = GetOptions::default().with_max_bytes(cap);
-    let results: Vec<Vec<(usize, Option<Bytes>)>> = stream::iter(store_groups)
-        .map(|(skey, items)| async move {
+    if store_groups.len() == 1 {
+        if let Some((skey, items)) = store_groups.into_iter().next() {
+            let opts = GetOptions::default().with_max_bytes(cap);
             let first = keys[items[0].0].as_str();
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
@@ -533,21 +602,37 @@ pub(crate) async fn read_many(
                 .map_err(|e| target_error(first, &skey, e))?
                 .ok_or_else(|| missing_target(first, &skey))?;
             let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
-            Ok::<_, Error>(
-                items
-                    .iter()
-                    .map(|&(s, _)| s)
-                    .zip(got.into_iter().map(Some))
-                    .collect(),
-            )
-        })
-        .buffer_unordered(concurrency.get())
-        .try_collect()
-        .await?;
-    results.into_iter().for_each(|items| fill(&mut out, items));
+            for ((slot, _), bytes) in items.into_iter().zip(got) {
+                out[slot] = Some(bytes);
+            }
+        }
+    } else if !store_groups.is_empty() {
+        let opts = GetOptions::default().with_max_bytes(cap);
+        let results: Vec<(Group, Vec<Bytes>)> = stream::iter(store_groups)
+            .map(|(skey, items)| async move {
+                let first = keys[items[0].0].as_str();
+                let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+                let got = ctx
+                    .backing
+                    .get_ranges(&skey, &wanted, opts)
+                    .await
+                    .map_err(|e| target_error(first, &skey, e))?
+                    .ok_or_else(|| missing_target(first, &skey))?;
+                let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
+                Ok::<_, Error>((items, got))
+            })
+            .buffer_unordered(concurrency.get())
+            .try_collect()
+            .await?;
+        for (items, got) in results {
+            for ((slot, _), bytes) in items.into_iter().zip(got) {
+                out[slot] = Some(bytes);
+            }
+        }
+    }
 
-    let results: Vec<Vec<(usize, Option<Bytes>)>> = stream::iter(external_groups)
-        .map(|(uri, (auth, items))| async move {
+    if external_groups.len() == 1 {
+        if let Some((uri, (auth, items))) = external_groups.into_iter().next() {
             let first = keys[items[0].0].as_str();
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
@@ -557,18 +642,33 @@ pub(crate) async fn read_many(
                 .map_err(|e| target_error(first, &uri, e))?
                 .ok_or_else(|| missing_target(first, &uri))?;
             let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
-            Ok::<_, Error>(
-                items
-                    .iter()
-                    .map(|&(s, _)| s)
-                    .zip(got.into_iter().map(Some))
-                    .collect(),
-            )
-        })
-        .buffer_unordered(concurrency.get())
-        .try_collect()
-        .await?;
-    results.into_iter().for_each(|items| fill(&mut out, items));
+            for ((slot, _), bytes) in items.into_iter().zip(got) {
+                out[slot] = Some(bytes);
+            }
+        }
+    } else if !external_groups.is_empty() {
+        let results: Vec<(Group, Vec<Bytes>)> = stream::iter(external_groups)
+            .map(|(uri, (auth, items))| async move {
+                let first = keys[items[0].0].as_str();
+                let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+                let got = ctx
+                    .backing
+                    .get_external_ranges(&auth, &wanted)
+                    .await
+                    .map_err(|e| target_error(first, &uri, e))?
+                    .ok_or_else(|| missing_target(first, &uri))?;
+                let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
+                Ok::<_, Error>((items, got))
+            })
+            .buffer_unordered(concurrency.get())
+            .try_collect()
+            .await?;
+        for (items, got) in results {
+            for ((slot, _), bytes) in items.into_iter().zip(got) {
+                out[slot] = Some(bytes);
+            }
+        }
+    }
 
     Ok(out)
 }
@@ -576,86 +676,81 @@ pub(crate) async fn read_many(
 /// The pieces a virtual store hands the pipeline. Implemented by every virtual store so their
 /// [`Store`] impls are thin calls into the functions below.
 pub(crate) trait VirtualParts: ChunkResolver {
-    fn ctx(&self) -> ReadCtx<'_>;
+    type Backing: Store + ?Sized;
+    fn ctx(&self) -> ReadCtx<'_, Self::Backing>;
 }
 
-pub(crate) fn get_via<'a, T: VirtualParts + ?Sized>(
-    this: &'a T,
-    key: &'a str,
-    opts: GetOptions<'a>,
-) -> StoreFuture<'a, Option<GetResult>> {
-    Box::pin(async move {
-        let Some(loc) = this.resolve(key).await? else {
-            return Ok(None);
-        };
-        read_location(&this.ctx(), key, loc, opts).await
-    })
+#[cfg(any(feature = "kerchunk", feature = "icechunk"))]
+pub(crate) async fn get_via<T: VirtualParts + ?Sized>(
+    this: &T,
+    key: &str,
+    opts: GetOptions<'_>,
+) -> Result<Option<GetResult>, Error> {
+    let Some(loc) = this.resolve(key).await? else {
+        return Ok(None);
+    };
+    read_location(&this.ctx(), key, loc, opts).await
 }
 
-pub(crate) fn get_ranges_via<'a, T: VirtualParts + ?Sized>(
-    this: &'a T,
-    key: &'a str,
-    ranges: &'a [ByteRange],
-    opts: GetOptions<'a>,
-) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-    Box::pin(async move {
-        let Some(loc) = this.resolve(key).await? else {
-            return Ok(None);
-        };
-        read_location_ranges(&this.ctx(), key, loc, ranges, opts).await
-    })
+#[cfg(any(feature = "kerchunk", feature = "icechunk"))]
+pub(crate) async fn get_ranges_via<T: VirtualParts + ?Sized>(
+    this: &T,
+    key: &str,
+    ranges: &[ByteRange],
+    opts: GetOptions<'_>,
+) -> Result<Option<Vec<Bytes>>, Error> {
+    let Some(loc) = this.resolve(key).await? else {
+        return Ok(None);
+    };
+    read_location_ranges(&this.ctx(), key, loc, ranges, opts).await
 }
 
-pub(crate) fn get_many_via<'a, T: VirtualParts + ?Sized>(
-    this: &'a T,
-    keys: &'a [String],
+pub(crate) async fn get_many_via<T: VirtualParts + ?Sized>(
+    this: &T,
+    keys: &[String],
     concurrency: NonZeroUsize,
-) -> StoreFuture<'a, Vec<Option<Bytes>>> {
-    Box::pin(async move { read_many(&this.ctx(), this, keys, concurrency).await })
+) -> Result<Vec<Option<Bytes>>, Error> {
+    read_many(&this.ctx(), this, keys, concurrency).await
 }
 
 /// A virtual store's own `get_external`: re-authorize under this store's policy (the capability
 /// may have been minted by a more permissive one), cap, and forward to the backing store.
-pub(crate) fn get_external_via<'a, T: VirtualParts + ?Sized>(
-    this: &'a T,
-    uri: &'a AuthorizedUri,
-    opts: GetOptions<'a>,
-) -> StoreFuture<'a, Option<GetResult>> {
-    Box::pin(async move {
-        let ctx = this.ctx();
-        let auth = ctx.authorize(uri.as_str())?;
-        let cap = ctx.cap(&opts);
-        if let Some(GetRange::Bounded(r)) = opts.range {
-            check_cap(uri.as_str(), r.len(), cap)?;
-        }
-        match ctx
-            .backing
-            .get_external(&auth, opts.with_max_bytes(cap))
-            .await?
-        {
-            None => Ok(None),
-            Some(res) => finish_whole(uri.as_str(), res, opts.range, cap).map(Some),
-        }
-    })
+pub(crate) async fn get_external_via<T: VirtualParts + ?Sized>(
+    this: &T,
+    uri: &AuthorizedUri,
+    opts: GetOptions<'_>,
+) -> Result<Option<GetResult>, Error> {
+    let ctx = this.ctx();
+    let auth = ctx.authorize_arc(Arc::clone(uri.as_arc()))?;
+    let cap = ctx.cap(&opts);
+    if let Some(GetRange::Bounded(r)) = opts.range {
+        check_cap(uri.as_str(), r.len(), cap)?;
+    }
+    match ctx
+        .backing
+        .get_external(&auth, opts.with_max_bytes(cap))
+        .await?
+    {
+        None => Ok(None),
+        Some(res) => finish_whole(uri.as_str(), res, opts.range, cap).map(Some),
+    }
 }
 
-pub(crate) fn get_external_ranges_via<'a, T: VirtualParts + ?Sized>(
-    this: &'a T,
-    uri: &'a AuthorizedUri,
-    ranges: &'a [ByteRange],
-) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-    Box::pin(async move {
-        let ctx = this.ctx();
-        let auth = ctx.authorize(uri.as_str())?;
-        let cap = ctx.cap(&GetOptions::default());
-        for r in ranges {
-            check_cap(uri.as_str(), r.len(), cap)?;
-        }
-        match ctx.backing.get_external_ranges(&auth, ranges).await? {
-            None => Ok(None),
-            Some(got) => check_batch(uri.as_str(), got, ranges).map(Some),
-        }
-    })
+pub(crate) async fn get_external_ranges_via<T: VirtualParts + ?Sized>(
+    this: &T,
+    uri: &AuthorizedUri,
+    ranges: &[ByteRange],
+) -> Result<Option<Vec<Bytes>>, Error> {
+    let ctx = this.ctx();
+    let auth = ctx.authorize_arc(Arc::clone(uri.as_arc()))?;
+    let cap = ctx.cap(&GetOptions::default());
+    for r in ranges {
+        check_cap(uri.as_str(), r.len(), cap)?;
+    }
+    match ctx.backing.get_external_ranges(&auth, ranges).await? {
+        None => Ok(None),
+        Some(got) => check_batch(uri.as_str(), got, ranges).map(Some),
+    }
 }
 
 /// What [`VirtualStore`] does with a key its resolver does not know.
@@ -674,16 +769,20 @@ pub enum Unresolved {
 /// holes, limits and endpoint authorization.
 ///
 /// ```
+/// use std::future::{self, Future};
 /// use zarr_virtual::{
-///     ChunkLocation, ChunkResolver, EndpointPolicy, GetOptions, MemoryStore, ReadLimits, Store,
-///     StoreFuture, Unresolved, VirtualStore,
+///     ChunkLocation, ChunkResolver, EndpointPolicy, Error, GetOptions, MaybeSend, MemoryStore,
+///     ReadLimits, Store, Unresolved, VirtualStore,
 /// };
 ///
 /// struct Renamer;
 /// impl ChunkResolver for Renamer {
-///     fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
+///     fn resolve<'a>(
+///         &'a self,
+///         key: &'a str,
+///     ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
 ///         let loc = (key == "a/0").then(|| ChunkLocation::Store { key: "blob".into(), range: None });
-///         Box::pin(async move { Ok(loc) })
+///         future::ready(Ok(loc))
 ///     }
 /// }
 ///
@@ -773,7 +872,7 @@ impl<S, R> VirtualStore<S, R> {
             (Some(loc), _) => Some(loc),
             (None, Unresolved::Missing) => None,
             (None, Unresolved::PassThrough) => Some(ChunkLocation::Store {
-                key: key.to_string(),
+                key: Arc::from(key),
                 range: None,
             }),
         }
@@ -783,40 +882,34 @@ impl<S, R> VirtualStore<S, R> {
 /// Resolution as the wrapper sees it: the inner resolver, with [`Unresolved`] applied. Single-key
 /// reads and batches both go through this, so they agree on unknown keys.
 impl<S: Store, R: ChunkResolver> ChunkResolver for VirtualStore<S, R> {
-    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
-        Box::pin(async move {
-            let loc = self.resolver.resolve(key).await?;
-            Ok(self.fallback(key, loc))
-        })
+    async fn resolve(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
+        let loc = self.resolver.resolve(key).await?;
+        Ok(self.fallback(key, loc))
     }
 
-    fn resolve_many<'a>(
-        &'a self,
-        keys: &'a [String],
-    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
-        Box::pin(async move {
-            let locs = self.resolver.resolve_many(keys).await?;
-            if locs.len() != keys.len() {
-                return Err(Error::new(
-                    ErrorKind::Backend,
-                    format!(
-                        "resolver returned {} locations for {} keys",
-                        locs.len(),
-                        keys.len()
-                    ),
-                ));
-            }
-            Ok(locs
-                .into_iter()
-                .zip(keys)
-                .map(|(loc, key)| self.fallback(key, loc))
-                .collect())
-        })
+    async fn resolve_many(&self, keys: &[String]) -> Result<Vec<Option<ChunkLocation>>, Error> {
+        let locs = self.resolver.resolve_many(keys).await?;
+        if locs.len() != keys.len() {
+            return Err(Error::new(
+                ErrorKind::Backend,
+                format!(
+                    "resolver returned {} locations for {} keys",
+                    locs.len(),
+                    keys.len()
+                ),
+            ));
+        }
+        Ok(locs
+            .into_iter()
+            .zip(keys)
+            .map(|(loc, key)| self.fallback(key, loc))
+            .collect())
     }
 }
 
 impl<S: Store, R: ChunkResolver> VirtualParts for VirtualStore<S, R> {
-    fn ctx(&self) -> ReadCtx<'_> {
+    type Backing = S;
+    fn ctx(&self) -> ReadCtx<'_, S> {
         ReadCtx {
             backing: &self.inner,
             origin: self.inner.origin(),
@@ -827,32 +920,54 @@ impl<S: Store, R: ChunkResolver> VirtualParts for VirtualStore<S, R> {
 }
 
 impl<S: Store, R: ChunkResolver> Store for VirtualStore<S, R> {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        get_via(self, key, opts)
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+        let ctx = self.ctx();
+        match self.resolver.resolve(key).await? {
+            Some(loc) => read_location(&ctx, key, loc, opts).await,
+            None => match self.unresolved {
+                Unresolved::Missing => Ok(None),
+                Unresolved::PassThrough => {
+                    let cap = ctx.cap(&opts);
+                    read_store_whole(&ctx, key, key, opts, cap).await
+                }
+            },
+        }
     }
 
     fn origin(&self) -> Origin {
         self.inner.origin()
     }
 
-    fn get_ranges<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [ByteRange],
-        opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        get_ranges_via(self, key, ranges, opts)
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[ByteRange],
+        opts: GetOptions<'_>,
+    ) -> Result<Option<Vec<Bytes>>, Error> {
+        let ctx = self.ctx();
+        match self.resolver.resolve(key).await? {
+            Some(loc) => read_location_ranges(&ctx, key, loc, ranges, opts).await,
+            None => match self.unresolved {
+                Unresolved::Missing => Ok(None),
+                Unresolved::PassThrough => {
+                    read_store_whole_ranges(&ctx, key, key, ranges, opts).await
+                }
+            },
+        }
     }
 
     fn get_many<'a>(
         &'a self,
         keys: &'a [String],
         concurrency: NonZeroUsize,
-    ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         self.inner.list_dir(prefix)
     }
 
@@ -860,7 +975,7 @@ impl<S: Store, R: ChunkResolver> Store for VirtualStore<S, R> {
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         get_external_via(self, uri, opts)
     }
 
@@ -868,7 +983,7 @@ impl<S: Store, R: ChunkResolver> Store for VirtualStore<S, R> {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         get_external_ranges_via(self, uri, ranges)
     }
 }

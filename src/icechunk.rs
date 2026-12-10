@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::future::{self, Future};
 use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
@@ -35,7 +36,7 @@ use crate::read::{
     get_via,
 };
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, Origin, Store, StoreFuture,
+    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, MaybeSend, Origin, Store,
 };
 
 pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
@@ -379,7 +380,8 @@ impl ManifestRefEntry {
 enum DecodedChunkRef {
     Inline(Bytes),
     Native {
-        chunk_id: String,
+        /// Pre-formatted backing store key (`"chunks/<crockford-id>"`).
+        key: Arc<str>,
         offset: u64,
         length: u64,
     },
@@ -388,6 +390,21 @@ enum DecodedChunkRef {
         offset: u64,
         length: u64,
     },
+}
+
+/// Stack-inline chunk coordinate buffer for zero-allocation key parsing up to 8 dimensions.
+enum CoordsBuf {
+    Inline { buf: [u32; 8], len: usize },
+    Heap(Vec<u32>),
+}
+
+impl CoordsBuf {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
 }
 
 /// One node of a snapshot: its synthesized `zarr.json` and what it is.
@@ -413,7 +430,7 @@ struct ParsedSnapshot {
     nodes: BTreeMap<String, SnapshotNode>,
 }
 
-type NodeChunkMap = HashMap<[u8; 8], HashMap<Vec<u32>, DecodedChunkRef>>;
+type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
 
 fn synthesize_array_meta(
     user_data: &[u8],
@@ -600,6 +617,8 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Er
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
     let root = FbTable::root(&decoded)?;
     let mut out: NodeChunkMap = HashMap::new();
+    let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
+    let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
 
     for arr_tab in root.get_table_vec(1)? {
         let node_id = arr_tab
@@ -611,14 +630,30 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Er
             let payload = if let Some(inline) = cref.get_bytes_vec(1)? {
                 DecodedChunkRef::Inline(Bytes::copy_from_slice(inline))
             } else if let Some(cid) = cref.get_bytes_inline::<12>(4)? {
+                let key = match native_intern.get(&cid) {
+                    Some(k) => Arc::clone(k),
+                    None => {
+                        let k: Arc<str> = Arc::from(format!("chunks/{}", encode_crockford(&cid)));
+                        native_intern.insert(cid, Arc::clone(&k));
+                        k
+                    }
+                };
                 DecodedChunkRef::Native {
-                    chunk_id: encode_crockford(&cid),
+                    key,
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
                 }
             } else if let Some(loc) = cref.get_str(5)? {
+                let location = match virtual_intern.get(loc) {
+                    Some(u) => Arc::clone(u),
+                    None => {
+                        let u: Arc<str> = Arc::from(loc);
+                        virtual_intern.insert(loc, Arc::clone(&u));
+                        u
+                    }
+                };
                 DecodedChunkRef::Virtual {
-                    location: Arc::from(loc),
+                    location,
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
                 }
@@ -629,7 +664,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Er
             } else {
                 continue;
             };
-            chunks.insert(coords, payload);
+            chunks.insert(coords.into_boxed_slice(), payload);
         }
         out.insert(node_id, chunks);
     }
@@ -813,7 +848,11 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
 // ============================================================================
 
 /// Read `key` refusing anything over `cap` bytes, whether or not the store honours `max_bytes`.
-async fn get_bounded(store: &dyn Store, key: &str, cap: usize) -> Result<Option<Bytes>, Error> {
+async fn get_bounded<S: Store + ?Sized>(
+    store: &S,
+    key: &str,
+    cap: usize,
+) -> Result<Option<Bytes>, Error> {
     let opts = GetOptions::default().with_max_bytes(u64::try_from(cap).unwrap_or(u64::MAX));
     match store.get(key, opts).await.map_err(|e| e.or_key(key))? {
         Some(res) if res.bytes.len() > cap => {
@@ -842,8 +881,8 @@ enum ConfigSource {
 }
 
 /// Configures and opens an [`IcechunkStore`]; see [`IcechunkStore::builder`].
-pub struct IcechunkBuilder {
-    backing: Arc<dyn Store>,
+pub struct IcechunkBuilder<S> {
+    backing: S,
     version: IcechunkRef,
     config_yaml: ConfigSource,
     undeclared: UndeclaredContainers,
@@ -851,7 +890,7 @@ pub struct IcechunkBuilder {
     limits: ReadLimits,
 }
 
-impl fmt::Debug for IcechunkBuilder {
+impl<S> fmt::Debug for IcechunkBuilder<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcechunkBuilder")
             .field("version", &self.version)
@@ -863,7 +902,7 @@ impl fmt::Debug for IcechunkBuilder {
     }
 }
 
-impl IcechunkBuilder {
+impl<S: Store> IcechunkBuilder<S> {
     /// Which version to open (default: [`IcechunkRef::main`]).
     #[must_use]
     pub fn version(mut self, version: IcechunkRef) -> Self {
@@ -906,7 +945,7 @@ impl IcechunkBuilder {
     }
 
     /// Resolve the version, read `config.yaml` and the snapshot, and open the store.
-    pub async fn open(self) -> Result<IcechunkStore, Error> {
+    pub async fn open(self) -> Result<IcechunkStore<S>, Error> {
         let Self {
             backing,
             version,
@@ -915,9 +954,9 @@ impl IcechunkBuilder {
             policy,
             limits,
         } = self;
-        let snapshot_id = IcechunkStore::resolve(&*backing, &version, &limits).await?;
+        let snapshot_id = IcechunkStore::resolve(&backing, &version, &limits).await?;
         let config_bytes = match config_yaml {
-            ConfigSource::Fetch => get_bounded(&*backing, "config.yaml", MAX_CONFIG_YAML_BYTES)
+            ConfigSource::Fetch => get_bounded(&backing, "config.yaml", MAX_CONFIG_YAML_BYTES)
                 .await?
                 .map(|b| b.to_vec()),
             ConfigSource::Bytes(b) => Some(b),
@@ -935,7 +974,7 @@ impl IcechunkBuilder {
 
         let snap_key = format!("snapshots/{snapshot_id}");
         let max = limits.max_manifest_bytes();
-        let snap_raw = get_bounded(&*backing, &snap_key, max_raw_object_bytes(max))
+        let snap_raw = get_bounded(&backing, &snap_key, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&snap_key))?;
         let snapshot = parse_snapshot_bytes(&snap_raw, max).map_err(|e| e.or_key(&snap_key))?;
@@ -1019,8 +1058,8 @@ impl<V> BoundedFifoCache<V> {
 /// `"<array>/c/<i>/<j>/…"` resolves the chunk through the snapshot's manifests (inline bytes,
 /// native `chunks/<id>` slices, or virtual chunks, which must lie in a container the repository
 /// declares and pass the [`EndpointPolicy`]).
-pub struct IcechunkStore {
-    backing: Arc<dyn Store>,
+pub struct IcechunkStore<S> {
+    backing: S,
     snapshot_id: SnapshotId,
     nodes: BTreeMap<String, SnapshotNode>,
     hierarchy: ZarrHierarchy,
@@ -1031,7 +1070,7 @@ pub struct IcechunkStore {
     manifests: Mutex<BoundedFifoCache<Arc<NodeChunkMap>>>,
 }
 
-impl fmt::Debug for IcechunkStore {
+impl<S> fmt::Debug for IcechunkStore<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcechunkStore")
             .field("snapshot_id", &self.snapshot_id)
@@ -1042,11 +1081,11 @@ impl fmt::Debug for IcechunkStore {
     }
 }
 
-impl IcechunkStore {
+impl<S: Store> IcechunkStore<S> {
     /// Start configuring a store over the repository root `backing` (the store holding
     /// `refs/`, `snapshots/`, `manifests/` and `chunks/`). Virtual chunk targets are read
     /// through `backing`'s [`Store::get_external`].
-    pub fn builder(backing: Arc<dyn Store>) -> IcechunkBuilder {
+    pub fn builder(backing: S) -> IcechunkBuilder<S> {
         IcechunkBuilder {
             backing,
             version: IcechunkRef::main(),
@@ -1063,7 +1102,7 @@ impl IcechunkStore {
     /// [`Store::list_dir`], then a v2 `repo` object. Tags read `refs/tag.<name>/ref.json` (a
     /// deletion marker makes them [`ErrorKind::NotFound`]), then the `repo` object.
     pub async fn resolve(
-        backing: &dyn Store,
+        backing: &S,
         version: &IcechunkRef,
         limits: &ReadLimits,
     ) -> Result<SnapshotId, Error> {
@@ -1128,6 +1167,11 @@ impl IcechunkStore {
         }
     }
 
+    /// The backing store holding the repository.
+    pub fn inner(&self) -> &S {
+        &self.backing
+    }
+
     /// The pinned snapshot.
     pub fn snapshot_id(&self) -> &SnapshotId {
         &self.snapshot_id
@@ -1139,7 +1183,7 @@ impl IcechunkStore {
     }
 
     /// `(array path, chunk coordinates)` for a chunk key of an array in this snapshot.
-    fn parse_chunk_key(&self, key: &str) -> Option<(&str, &SnapshotNode, Vec<u32>)> {
+    fn parse_chunk_key(&self, key: &str) -> Option<(&str, &SnapshotNode, CoordsBuf)> {
         let norm = key.trim_matches('/');
         let (array_path, tail) = if norm == "c" {
             ("", None)
@@ -1152,11 +1196,33 @@ impl IcechunkStore {
             (array_path, Some(tail))
         };
         let coords = match tail {
-            None => Vec::new(),
-            Some(t) => t
-                .split('/')
-                .map(|s| s.parse::<u32>().ok())
-                .collect::<Option<Vec<u32>>>()?,
+            None => CoordsBuf::Inline {
+                buf: [0; 8],
+                len: 0,
+            },
+            Some(t) => {
+                let mut buf = [0u32; 8];
+                let mut len = 0usize;
+                let mut heap: Option<Vec<u32>> = None;
+                for s in t.split('/') {
+                    let v = s.parse::<u32>().ok()?;
+                    if let Some(vec) = &mut heap {
+                        vec.push(v);
+                    } else if len < buf.len() {
+                        buf[len] = v;
+                        len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(16);
+                        vec.extend_from_slice(&buf);
+                        vec.push(v);
+                        heap = Some(vec);
+                    }
+                }
+                match heap {
+                    Some(vec) => CoordsBuf::Heap(vec),
+                    None => CoordsBuf::Inline { buf, len },
+                }
+            }
         };
         let (path, node) = self.nodes.get_key_value(array_path)?;
         matches!(node.data, NodeData::Array { .. }).then_some((path.as_str(), node, coords))
@@ -1174,7 +1240,7 @@ impl IcechunkStore {
         }
         let mkey = format!("manifests/{manifest_id}");
         let max = self.limits.max_manifest_bytes();
-        let raw = get_bounded(&*self.backing, &mkey, max_raw_object_bytes(max))
+        let raw = get_bounded(&self.backing, &mkey, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&mkey))?;
         let parsed = Arc::new(parse_manifest_bytes(&raw, max).map_err(|e| e.or_key(&mkey))?);
@@ -1195,12 +1261,13 @@ impl IcechunkStore {
         else {
             return Ok(None);
         };
+        let coords_slice = coords.as_slice();
         for mref in manifests {
-            if !mref.contains(&coords) {
+            if !mref.contains(coords_slice) {
                 continue;
             }
             let manifest = self.load_manifest(&mref.manifest_id).await?;
-            if let Some(cref) = manifest.get(node_id).and_then(|m| m.get(&coords)) {
+            if let Some(cref) = manifest.get(node_id).and_then(|m| m.get(coords_slice)) {
                 return Ok(Some(cref.clone()));
             }
         }
@@ -1251,11 +1318,11 @@ impl IcechunkStore {
         Ok(Some(match cref {
             DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
             DecodedChunkRef::Native {
-                chunk_id,
+                key,
                 offset,
                 length,
             } => ChunkLocation::Store {
-                key: format!("chunks/{chunk_id}"),
+                key,
                 range: Some(range(offset, length)?),
             },
             DecodedChunkRef::Virtual {
@@ -1273,30 +1340,29 @@ impl IcechunkStore {
     }
 }
 
-impl ChunkResolver for IcechunkStore {
-    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
-        Box::pin(self.locate(key))
+impl<S: Store> ChunkResolver for IcechunkStore<S> {
+    fn resolve<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
+        self.locate(key)
     }
 
     /// Sequential so each manifest is fetched once per batch, then served from the cache.
-    fn resolve_many<'a>(
-        &'a self,
-        keys: &'a [String],
-    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
-        Box::pin(async move {
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                out.push(self.locate(key).await?);
-            }
-            Ok(out)
-        })
+    async fn resolve_many(&self, keys: &[String]) -> Result<Vec<Option<ChunkLocation>>, Error> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            out.push(self.locate(key).await?);
+        }
+        Ok(out)
     }
 }
 
-impl VirtualParts for IcechunkStore {
-    fn ctx(&self) -> ReadCtx<'_> {
+impl<S: Store> VirtualParts for IcechunkStore<S> {
+    type Backing = S;
+    fn ctx(&self) -> ReadCtx<'_, S> {
         ReadCtx {
-            backing: &*self.backing,
+            backing: &self.backing,
             origin: self.backing.origin(),
             policy: &self.policy,
             limits: &self.limits,
@@ -1304,8 +1370,12 @@ impl VirtualParts for IcechunkStore {
     }
 }
 
-impl Store for IcechunkStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+impl<S: Store> Store for IcechunkStore<S> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         get_via(self, key, opts)
     }
 
@@ -1318,7 +1388,7 @@ impl Store for IcechunkStore {
         key: &'a str,
         ranges: &'a [ByteRange],
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         get_ranges_via(self, key, ranges, opts)
     }
 
@@ -1326,12 +1396,15 @@ impl Store for IcechunkStore {
         &'a self,
         keys: &'a [String],
         concurrency: NonZeroUsize,
-    ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }
 
     /// Children of a node in the snapshot: child node names, plus `zarr.json` for the node itself.
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         let norm = prefix.trim_matches('/');
         let mut names = std::collections::BTreeSet::new();
         if self.nodes.contains_key(norm) {
@@ -1350,29 +1423,25 @@ impl Store for IcechunkStore {
             }
         }
         let out: Vec<String> = names.into_iter().collect();
-        Box::pin(async move { Ok(Some(out)) })
+        future::ready(Ok(Some(out)))
     }
 
-    fn get_external<'a>(
-        &'a self,
-        uri: &'a AuthorizedUri,
-        opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        match self.check_container(uri.as_str()) {
-            Ok(()) => get_external_via(self, uri, opts),
-            Err(e) => Box::pin(async move { Err(e) }),
-        }
+    async fn get_external(
+        &self,
+        uri: &AuthorizedUri,
+        opts: GetOptions<'_>,
+    ) -> Result<Option<GetResult>, Error> {
+        self.check_container(uri.as_str())?;
+        get_external_via(self, uri, opts).await
     }
 
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a AuthorizedUri,
-        ranges: &'a [ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        match self.check_container(uri.as_str()) {
-            Ok(()) => get_external_ranges_via(self, uri, ranges),
-            Err(e) => Box::pin(async move { Err(e) }),
-        }
+    async fn get_external_ranges(
+        &self,
+        uri: &AuthorizedUri,
+        ranges: &[ByteRange],
+    ) -> Result<Option<Vec<Bytes>>, Error> {
+        self.check_container(uri.as_str())?;
+        get_external_ranges_via(self, uri, ranges).await
     }
 }
 

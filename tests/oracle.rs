@@ -15,13 +15,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::future::{self, Future};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
 use zarr_virtual::{
     ByteRange, EndpointPolicy, Error, ErrorKind, GetOptions, GetRange, GetResult, IcechunkRef,
-    IcechunkStore, KerchunkStore, LocalTargets, Origin, Store, StoreFuture, UndeclaredContainers,
+    IcechunkStore, KerchunkStore, LocalTargets, MaybeSend, Origin, Store, UndeclaredContainers,
     ZarrNode,
 };
 
@@ -60,14 +61,21 @@ fn serve(path: &Path, opts: &GetOptions<'_>) -> Result<Option<GetResult>, Error>
 }
 
 impl Store for FsStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async move { serve(&self.root.join(key), &opts) })
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        future::ready(serve(&self.root.join(key), &opts))
     }
     fn origin(&self) -> Origin {
         Origin::Local
     }
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
-        Box::pin(async move {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
+        let res = (|| {
             let Ok(rd) = fs::read_dir(self.root.join(prefix)) else {
                 return Ok(None);
             };
@@ -76,18 +84,17 @@ impl Store for FsStore {
                 .collect();
             v.sort();
             Ok(Some(v))
-        })
+        })();
+        future::ready(res)
     }
     fn get_external<'a>(
         &'a self,
         uri: &'a zarr_virtual::AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async move {
-            let p = uri.as_str();
-            let p = p.strip_prefix("file://").unwrap_or(p);
-            serve(Path::new(p), &opts)
-        })
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        let p = uri.as_str();
+        let p = p.strip_prefix("file://").unwrap_or(p);
+        future::ready(serve(Path::new(p), &opts))
     }
 }
 
@@ -300,7 +307,7 @@ async fn check_icechunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
     let expected = json(&root.join("expected.json"));
     let label = root.file_name().unwrap().to_string_lossy().into_owned();
     let mut checked = 0;
-    let backing: Arc<dyn Store> = Arc::new(FsStore {
+    let backing = Arc::new(FsStore {
         root: root.join("repo"),
     });
     for (version, exp) in expected["versions"].as_object().unwrap() {

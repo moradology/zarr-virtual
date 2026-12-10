@@ -1,5 +1,6 @@
 //! Shared test helpers: a recording backend and terse read wrappers.
 
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use crate::error::Error;
 use crate::memory::MemoryStore;
 use crate::policy::AuthorizedUri;
-use crate::store::{ByteRange, GetOptions, GetRange, GetResult, Origin, Store, StoreFuture};
+use crate::store::{ByteRange, GetOptions, GetRange, GetResult, MaybeSend, Origin, Store};
 
 /// Drive a future to completion.
 pub(crate) fn run<F: std::future::Future>(fut: F) -> F::Output {
@@ -79,7 +80,11 @@ impl RecordingStore {
 }
 
 impl Store for RecordingStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.record(Call::Get(key.to_string(), opts.range));
         self.mem.get(key, opts)
     }
@@ -93,9 +98,9 @@ impl Store for RecordingStore {
         key: &'a str,
         ranges: &'a [ByteRange],
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         self.record(Call::Ranges(key.to_string(), ranges.to_vec()));
-        Box::pin(async move {
+        async move {
             let mut out = Vec::with_capacity(ranges.len());
             for r in ranges {
                 let o = opts.with_range(GetRange::Bounded(*r));
@@ -105,10 +110,13 @@ impl Store for RecordingStore {
                 }
             }
             Ok(Some(out))
-        })
+        }
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         self.record(Call::List(prefix.to_string()));
         self.mem.list_dir(prefix)
     }
@@ -117,7 +125,7 @@ impl Store for RecordingStore {
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.record(Call::External(uri.as_str().to_string(), opts.range));
         self.mem.get_external(uri, opts)
     }
@@ -126,12 +134,12 @@ impl Store for RecordingStore {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         self.record(Call::ExternalRanges(
             uri.as_str().to_string(),
             ranges.to_vec(),
         ));
-        Box::pin(async move {
+        async move {
             let mut out = Vec::with_capacity(ranges.len());
             for r in ranges {
                 let o = GetOptions::default().with_range(GetRange::Bounded(*r));
@@ -141,18 +149,18 @@ impl Store for RecordingStore {
                 }
             }
             Ok(Some(out))
-        })
+        }
     }
 }
 
 /// `store.get(key)` as owned bytes.
-pub(crate) fn get(store: &dyn Store, key: &str) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn get(store: &(impl Store + ?Sized), key: &str) -> Result<Option<Vec<u8>>, Error> {
     run(store.get(key, GetOptions::default())).map(|r| r.map(|r| r.bytes.to_vec()))
 }
 
 /// `store.get(key, Bounded(start..end))` as owned bytes.
 pub(crate) fn get_range(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     start: u64,
     end: u64,
@@ -163,13 +171,16 @@ pub(crate) fn get_range(
 }
 
 /// Object size via a zero-length suffix probe.
-pub(crate) fn size(store: &dyn Store, key: &str) -> Result<Option<u64>, Error> {
+pub(crate) fn size(store: &(impl Store + ?Sized), key: &str) -> Result<Option<u64>, Error> {
     let opts = GetOptions::default().with_range(GetRange::Suffix(0));
     run(store.get(key, opts)).map(|r| r.and_then(|r| r.total_size))
 }
 
 /// `store.get_many(keys)` as owned bytes.
-pub(crate) fn get_many(store: &dyn Store, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+pub(crate) fn get_many(
+    store: &(impl Store + ?Sized),
+    keys: &[&str],
+) -> Result<Vec<Option<Vec<u8>>>, Error> {
     let keys: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
     let concurrency = NonZeroUsize::new(4).unwrap();
     run(store.get_many(&keys, concurrency))

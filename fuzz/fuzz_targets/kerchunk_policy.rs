@@ -19,6 +19,7 @@
 #![no_main]
 
 use std::cell::Cell;
+use std::future::{self, Future};
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
@@ -27,7 +28,7 @@ use futures_executor::block_on;
 use libfuzzer_sys::fuzz_target;
 use zarr_virtual::{
     AuthorizedUri, ByteRange, Bytes, EndpointPolicy, Error, ErrorKind, GetOptions, GetRange,
-    GetResult, KerchunkStore, LocalTargets, Origin, ReadLimits, RemoteTargets, Store, StoreFuture,
+    GetResult, KerchunkStore, LocalTargets, MaybeSend, Origin, ReadLimits, RemoteTargets, Store,
     UrlPrefix,
 };
 
@@ -317,9 +318,13 @@ impl RecordingStore {
 }
 
 impl Store for RecordingStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.reads.lock().unwrap().push(Call::Get(key.to_string()));
-        Box::pin(async move { serve(key, content(key), &opts) })
+        future::ready(serve(key, content(key), &opts))
     }
 
     fn origin(&self) -> Origin {
@@ -330,13 +335,13 @@ impl Store for RecordingStore {
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         let uri = uri.as_str();
         self.reads
             .lock()
             .unwrap()
             .push(Call::External(uri.to_string()));
-        Box::pin(async move { serve(uri, content(uri), &opts) })
+        future::ready(serve(uri, content(uri), &opts))
     }
 }
 
@@ -405,7 +410,7 @@ impl Harness {
     /// Run one store call, then check every backend read it made: only authorized external
     /// reads, and none at all when the call was refused as `Forbidden`. Returns the result and
     /// the number of backend reads.
-    fn call<T>(&self, fut: StoreFuture<'_, T>) -> (Result<T, Error>, usize) {
+    fn call<T, F: Future<Output = Result<T, Error>>>(&self, fut: F) -> (Result<T, Error>, usize) {
         let res = block_on(fut);
         let reads = self.store.inner().take_reads();
         let policy = self.store.policy();

@@ -10,6 +10,7 @@
 
 use std::collections::HashMap as KerchunkMap;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{self, Future};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use crate::read::{
     get_via,
 };
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, Origin, Store, StoreFuture,
+    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, MaybeSend, Origin, Store,
 };
 use crate::text::normalize_path_segments as normalize_rel_segments;
 use crate::uri::{classify_uri_base, is_remote_uri, resolve_against_base};
@@ -364,22 +365,25 @@ impl<S: Store> KerchunkStore<S> {
 
 /// Resolution never rejects: limits apply to what a read materialises.
 impl<S: Store> ChunkResolver for KerchunkStore<S> {
-    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
-        let loc = self.lookup(key);
-        Box::pin(async move { Ok(loc) })
+    fn resolve<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
+        future::ready(Ok(self.lookup(key)))
     }
 
     fn resolve_many<'a>(
         &'a self,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
+    ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
         let locs = keys.iter().map(|k| self.lookup(k)).collect();
-        Box::pin(async move { Ok(locs) })
+        future::ready(Ok(locs))
     }
 }
 
 impl<S: Store> VirtualParts for KerchunkStore<S> {
-    fn ctx(&self) -> ReadCtx<'_> {
+    type Backing = S;
+    fn ctx(&self) -> ReadCtx<'_, S> {
         ReadCtx {
             backing: &self.inner,
             origin: self.origin(),
@@ -390,7 +394,11 @@ impl<S: Store> VirtualParts for KerchunkStore<S> {
 }
 
 impl<S: Store> Store for KerchunkStore<S> {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         get_via(self, key, opts)
     }
 
@@ -409,7 +417,7 @@ impl<S: Store> Store for KerchunkStore<S> {
         key: &'a str,
         ranges: &'a [ByteRange],
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         get_ranges_via(self, key, ranges, opts)
     }
 
@@ -417,26 +425,29 @@ impl<S: Store> Store for KerchunkStore<S> {
         &'a self,
         keys: &'a [String],
         concurrency: NonZeroUsize,
-    ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>, Error>> + MaybeSend {
         get_many_via(self, keys, concurrency)
     }
 
     /// Children of `prefix` among the manifest's metadata keys. A manifest is a complete listing,
     /// so an unknown prefix is empty rather than unlistable.
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         let entries = self
             .dirs
             .get(prefix.trim_matches('/'))
             .cloned()
             .unwrap_or_default();
-        Box::pin(async move { Ok(Some(entries)) })
+        future::ready(Ok(Some(entries)))
     }
 
     fn get_external<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         get_external_via(self, uri, opts)
     }
 
@@ -444,7 +455,7 @@ impl<S: Store> Store for KerchunkStore<S> {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         get_external_ranges_via(self, uri, ranges)
     }
 }

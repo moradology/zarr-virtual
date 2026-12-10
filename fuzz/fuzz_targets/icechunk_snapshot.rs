@@ -36,10 +36,11 @@ use zarr_virtual::fixture::{
     build_icechunk_manifest, build_icechunk_repo_v2, build_icechunk_snapshot, encode_crockford,
     unwrap_icechunk_file, wrap_icechunk_binary,
 };
+use std::future::{self, Future};
 use zarr_virtual::{
     AuthorizedUri, ByteRange, Bytes, ConfigYaml, EndpointPolicy, Error, ErrorKind, GetOptions,
-    GetRange, GetResult, IcechunkRef, IcechunkStore, LocalTargets, Origin, ReadLimits, RefName,
-    RemoteTargets, SnapshotId, Store, StoreFuture, UndeclaredContainers, UrlPrefix,
+    GetRange, GetResult, IcechunkRef, IcechunkStore, LocalTargets, MaybeSend, Origin, ReadLimits,
+    RefName, RemoteTargets, SnapshotId, Store, UndeclaredContainers, UrlPrefix,
 };
 
 /// Offset of the spec-version byte in the envelope: 12-byte magic + 24-byte implementation name.
@@ -214,17 +215,23 @@ fn serve(key: &str, all: Option<&[u8]>, opts: &GetOptions<'_>) -> Result<Option<
 }
 
 impl Store for Objects {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.reads.lock().unwrap().push(Call::Get(key.to_string()));
-        let res = serve(key, self.map.get(key).map(Vec::as_slice), &opts);
-        Box::pin(async move { res })
+        future::ready(serve(key, self.map.get(key).map(Vec::as_slice), &opts))
     }
 
     fn origin(&self) -> Origin {
         self.origin
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         let listing = self.listable.then(|| {
             let dir = format!("{}/", prefix.trim_matches('/'));
             let mut names: Vec<String> = self
@@ -237,21 +244,20 @@ impl Store for Objects {
             names.dedup();
             names
         });
-        Box::pin(async move { Ok(listing) })
+        future::ready(Ok(listing))
     }
 
     fn get_external<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         let uri = uri.as_str();
         self.reads
             .lock()
             .unwrap()
             .push(Call::External(uri.to_string()));
-        let res = serve(uri, self.external.get(uri).map(Vec::as_slice), &opts);
-        Box::pin(async move { res })
+        future::ready(serve(uri, self.external.get(uri).map(Vec::as_slice), &opts))
     }
 }
 
@@ -353,7 +359,11 @@ fn kind<T>(r: &Result<T, Error>) -> Option<ErrorKind> {
 
 /// Run one store call and check its backend reads; returns the result and the number of external
 /// reads.
-fn call<T>(rules: &Rules, objects: &Objects, fut: StoreFuture<'_, T>) -> (Result<T, Error>, usize) {
+fn call<T, F: Future<Output = Result<T, Error>>>(
+    rules: &Rules,
+    objects: &Objects,
+    fut: F,
+) -> (Result<T, Error>, usize) {
     let res = block_on(fut);
     let external = rules.check_reads(&objects.take_reads());
     if kind(&res) == Some(ErrorKind::Forbidden) {
@@ -601,9 +611,8 @@ fn run(input: Input) {
     };
 
     let objects = Arc::new(objects);
-    let backing: Arc<dyn Store> = objects.clone();
     let opened = block_on(
-        IcechunkStore::builder(backing)
+        IcechunkStore::builder(objects.clone())
             .version(reference)
             .config_yaml(config_yaml)
             .undeclared_containers(undeclared)

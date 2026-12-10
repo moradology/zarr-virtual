@@ -3,6 +3,7 @@ use crate::memory::MemoryStore;
 use crate::policy::LocalTargets;
 use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
 use std::collections::HashMap;
+use std::future::{self, Future};
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -12,9 +13,11 @@ use std::collections::HashMap;
 struct MapResolver(HashMap<String, ChunkLocation>);
 
 impl ChunkResolver for MapResolver {
-    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
-        let loc = self.0.get(key).cloned();
-        Box::pin(async move { Ok(loc) })
+    fn resolve<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
+        future::ready(Ok(self.0.get(key).cloned()))
     }
 }
 
@@ -87,12 +90,16 @@ fn bounded(start: u64, end: u64) -> GetOptions<'static> {
     ))
 }
 
-fn read(store: &dyn Store, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+fn read(
+    store: &(impl Store + ?Sized),
+    key: &str,
+    opts: GetOptions<'_>,
+) -> Result<Option<GetResult>, Error> {
     run(store.get(key, opts))
 }
 
 fn read_ranges(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     ranges: &[ByteRange],
     opts: GetOptions<'_>,
@@ -130,12 +137,16 @@ impl ValidatedStore {
 }
 
 impl Store for ValidatedStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         let fut = self.rec.get(key, opts);
-        Box::pin(async move {
+        async move {
             self.check(key, opts.if_match)?;
             Ok(fut.await?.map(|r| r.with_validator(self.validator)))
-        })
+        }
     }
 
     fn origin(&self) -> Origin {
@@ -147,31 +158,31 @@ impl Store for ValidatedStore {
         key: &'a str,
         ranges: &'a [ByteRange],
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         let fut = self.rec.get_ranges(key, ranges, opts);
-        Box::pin(async move {
+        async move {
             self.check(key, opts.if_match)?;
             fut.await
-        })
+        }
     }
 
     fn get_external<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         let fut = self.rec.get_external(uri, opts);
-        Box::pin(async move {
+        async move {
             self.check(uri.as_str(), opts.if_match)?;
             Ok(fut.await?.map(|r| r.with_validator(self.validator)))
-        })
+        }
     }
 
     fn get_external_ranges<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         self.rec.get_external_ranges(uri, ranges)
     }
 }
@@ -185,8 +196,8 @@ impl Store for BigNativeStore {
         &'a self,
         _key: &'a str,
         _opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async { Ok(Some(GetResult::new(vec![0u8; 64]).with_total_size(64))) })
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        future::ready(Ok(Some(GetResult::new(vec![0u8; 64]).with_total_size(64))))
     }
 
     fn origin(&self) -> Origin {
@@ -872,7 +883,11 @@ fn kerchunk_overflowing_reference_is_rejected_at_parse() {
 
 /// Each read of a whole-object external location is exactly one backend call carrying the
 /// caller's range, so a transport can serve (or cache) it as it sees fit.
-fn check_whole_object_external_reads(store: &dyn Store, rec: &RecordingStore, uri: &str) {
+fn check_whole_object_external_reads(
+    store: &(impl Store + ?Sized),
+    rec: &RecordingStore,
+    uri: &str,
+) {
     let key = "arr/c/0/0";
     let shard = build_shard([11.0, 12.0], [21.0, 22.0], 0);
     rec.take_calls();
@@ -1510,16 +1525,18 @@ fn out_of_bounds_ranges_on_known_extents_are_invalid_input() {
 struct MiscountingResolver(usize);
 
 impl ChunkResolver for MiscountingResolver {
-    fn resolve<'a>(&'a self, _key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
-        Box::pin(async { Ok(Some(inline(b"x"))) })
+    fn resolve<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
+        future::ready(Ok(Some(inline(b"x"))))
     }
 
     fn resolve_many<'a>(
         &'a self,
         _keys: &'a [String],
-    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
-        let n = self.0;
-        Box::pin(async move { Ok(vec![Some(inline(b"x")); n]) })
+    ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
+        future::ready(Ok(vec![Some(inline(b"x")); self.0]))
     }
 }
 
@@ -1627,8 +1644,8 @@ impl Store for ShortTailStore {
         &'a self,
         _key: &'a str,
         _opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async { Ok(Some(GetResult::new(vec![0u8; 2]).with_total_size(10))) })
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+        future::ready(Ok(Some(GetResult::new(vec![0u8; 2]).with_total_size(10))))
     }
 
     fn origin(&self) -> Origin {

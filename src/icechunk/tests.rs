@@ -28,11 +28,11 @@ fn recording(mem: MemoryStore) -> Arc<RecordingStore> {
     Arc::new(RecordingStore::new(mem, Origin::Local))
 }
 
-fn builder(backing: &Arc<RecordingStore>) -> IcechunkBuilder {
-    IcechunkStore::builder(Arc::clone(backing) as Arc<dyn Store>)
+fn builder(backing: &Arc<RecordingStore>) -> IcechunkBuilder<Arc<RecordingStore>> {
+    IcechunkStore::builder(Arc::clone(backing))
 }
 
-fn open(b: IcechunkBuilder) -> Result<IcechunkStore, Error> {
+fn open<S: Store>(b: IcechunkBuilder<S>) -> Result<IcechunkStore<S>, Error> {
     run(b.open())
 }
 
@@ -42,12 +42,15 @@ fn prefixes(list: &[&str]) -> EndpointPolicy {
     ))
 }
 
-fn resolve_key(store: &IcechunkStore, key: &str) -> Result<Option<ChunkLocation>, Error> {
+fn resolve_key<S: Store>(
+    store: &IcechunkStore<S>,
+    key: &str,
+) -> Result<Option<ChunkLocation>, Error> {
     run(ChunkResolver::resolve(store, key))
 }
 
 fn get_ranges(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     ranges: &[ByteRange],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
@@ -56,7 +59,7 @@ fn get_ranges(
 }
 
 fn get_with(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
     key: &str,
     opts: GetOptions<'_>,
 ) -> Result<Option<GetResult>, Error> {
@@ -635,7 +638,7 @@ fn oversized_chunk_lengths_are_capped_on_materialised_bytes() {
     assert_eq!(
         resolve_key(&store, "temp/c/0/0").unwrap(),
         Some(ChunkLocation::Store {
-            key: huge_key.clone(),
+            key: Arc::from(huge_key.as_str()),
             range: Some(br(0, huge_len)),
         })
     );
@@ -773,46 +776,47 @@ struct CachingCountingBacking {
 const ETAG: &str = "\"etag-1\"";
 
 impl Store for CachingCountingBacking {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async move {
-            if let Some(v) = opts.if_match {
-                self.if_match_requests.fetch_add(1, Ordering::Relaxed);
-                if v != ETAG {
-                    return Err(Error::new(ErrorKind::SourceChanged, "etag mismatch").with_key(key));
-                }
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+        if let Some(v) = opts.if_match {
+            self.if_match_requests.fetch_add(1, Ordering::Relaxed);
+            if v != ETAG {
+                return Err(Error::new(ErrorKind::SourceChanged, "etag mismatch").with_key(key));
             }
-            let Some(GetRange::Bounded(r)) = opts.range else {
-                return Ok(self
-                    .inner
-                    .get(key, opts)
-                    .await?
-                    .map(|res| res.with_validator(ETAG)));
-            };
-            let cache_key = (key.to_string(), r);
-            let hit = self.range_cache.lock().unwrap().get(&cache_key).cloned();
-            if let Some(bytes) = hit {
-                return Ok(Some(GetResult::new(bytes).with_validator(ETAG)));
-            }
-            self.range_misses.fetch_add(1, Ordering::Relaxed);
-            if r == self.index_range {
-                self.index_range_misses.fetch_add(1, Ordering::Relaxed);
-            }
-            let fetched = self.inner.get(key, opts).await?;
-            if let Some(res) = &fetched {
-                self.range_cache
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, res.bytes.clone());
-            }
-            Ok(fetched.map(|res| res.with_validator(ETAG)))
-        })
+        }
+        let Some(GetRange::Bounded(r)) = opts.range else {
+            return Ok(self
+                .inner
+                .get(key, opts)
+                .await?
+                .map(|res| res.with_validator(ETAG)));
+        };
+        let cache_key = (key.to_string(), r);
+        let hit = self.range_cache.lock().unwrap().get(&cache_key).cloned();
+        if let Some(bytes) = hit {
+            return Ok(Some(GetResult::new(bytes).with_validator(ETAG)));
+        }
+        self.range_misses.fetch_add(1, Ordering::Relaxed);
+        if r == self.index_range {
+            self.index_range_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        let fetched = self.inner.get(key, opts).await?;
+        if let Some(res) = &fetched {
+            self.range_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, res.bytes.clone());
+        }
+        Ok(fetched.map(|res| res.with_validator(ETAG)))
     }
 
     fn origin(&self) -> Origin {
         Origin::Local
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         self.inner.list_dir(prefix)
     }
 }
@@ -902,10 +906,7 @@ fn sharded_array_shard_index_reads_are_ranged_and_cacheable() {
         range_misses: AtomicUsize::new(0),
         if_match_requests: AtomicUsize::new(0),
     });
-    let store = open(IcechunkStore::builder(
-        Arc::clone(&backing) as Arc<dyn Store>
-    ))
-    .unwrap();
+    let store = open(IcechunkStore::builder(Arc::clone(&backing))).unwrap();
 
     // Shard index tail (last 2 * 16 bytes) of the native chunk, then the first inner chunk.
     let suffix = GetOptions::default().with_range(GetRange::Suffix(32));
@@ -983,7 +984,7 @@ fn v2_repo_file_resolves_branches_without_ref_objects() {
             &[(node, &[TestChunk::Inline(vec![0, 0], vec![1, 2, 3, 4])])],
         ),
     );
-    let backing: Arc<dyn Store> = Arc::new(mem);
+    let backing = Arc::new(mem);
     let limits = ReadLimits::default();
     let resolve =
         |r: &IcechunkRef| run(IcechunkStore::resolve(&*backing, r, &limits)).map(|s| s.to_string());
@@ -1527,7 +1528,7 @@ fn config_manifest_cap_is_enforced_for_snapshots_and_manifests() {
         node,
         &[TestChunk::Inline(vec![0, 0], vec![0x5A; 8192])],
     );
-    let backing: Arc<dyn Store> = Arc::new(mem);
+    let backing = Arc::new(mem);
     let open_with = |max: usize| {
         open(
             IcechunkStore::builder(Arc::clone(&backing))
@@ -1751,7 +1752,7 @@ fn caller_keys_naming_backing_objects_are_unknown_keys() {
     assert_eq!(
         resolve_key(&store, "grp/a/c/0/0").unwrap(),
         Some(ChunkLocation::Store {
-            key: chunk_key.clone(),
+            key: Arc::from(chunk_key.as_str()),
             range: Some(br(2, 3)),
         })
     );
@@ -1913,7 +1914,11 @@ impl NoListStore {
 }
 
 impl Store for NoListStore {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        opts: GetOptions<'a>,
+    ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
         self.gets.lock().unwrap().push(key.to_string());
         self.mem.get(key, opts)
     }
@@ -1922,12 +1927,15 @@ impl Store for NoListStore {
         Origin::Remote
     }
 
-    fn list_dir<'a>(&'a self, _prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+    fn list_dir<'a>(
+        &'a self,
+        _prefix: &'a str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
         let res = match self.list_error {
             None => Ok(None),
             Some(kind) => Err(Error::new(kind, "listing failed")),
         };
-        Box::pin(async move { res })
+        future::ready(res)
     }
 }
 

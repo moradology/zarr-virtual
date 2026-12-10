@@ -22,6 +22,7 @@
 //! and either disable redirect following or authorize every hop with
 //! [`EndpointPolicy::authorize_redirect`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -159,6 +160,11 @@ impl AuthorizedUri {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Borrow the underlying shared string so internal re-authorization avoids reallocating.
+    pub(crate) fn as_arc(&self) -> &Arc<str> {
+        &self.0
+    }
 }
 
 impl fmt::Display for AuthorizedUri {
@@ -217,14 +223,11 @@ impl EndpointPolicy {
         &self.local
     }
 
-    /// Authorize `uri`, resolved from a manifest read through a store of the given `origin`.
-    /// Returns [`ErrorKind::Forbidden`](crate::ErrorKind::Forbidden) on refusal; never performs
-    /// I/O.
-    pub fn authorize(&self, origin: Origin, uri: &str) -> Result<AuthorizedUri, Error> {
+    fn is_allowed(&self, origin: Origin, uri: &str) -> bool {
         if uri.trim().is_empty() || has_control(uri) {
-            return Err(Error::forbidden(uri));
+            return false;
         }
-        let allowed = if is_remote_uri(uri) {
+        if is_remote_uri(uri) {
             match &self.remote {
                 RemoteTargets::Prefixes(prefixes) => matches_any(prefixes, uri),
                 RemoteTargets::PublicOnly => !targets_private_network(uri),
@@ -241,11 +244,30 @@ impl EndpointPolicy {
                         roots.iter().any(|root| local_root_contains(root, path))
                     }
                 }
-        };
-        if allowed {
+        }
+    }
+
+    /// Authorize `uri`, resolved from a manifest read through a store of the given `origin`.
+    /// Returns [`ErrorKind::Forbidden`](crate::ErrorKind::Forbidden) on refusal; never performs
+    /// I/O.
+    pub fn authorize(&self, origin: Origin, uri: &str) -> Result<AuthorizedUri, Error> {
+        if self.is_allowed(origin, uri) {
             Ok(AuthorizedUri(Arc::from(uri)))
         } else {
             Err(Error::forbidden(uri))
+        }
+    }
+
+    /// Zero-allocation authorization for an already-interned `Arc<str>`.
+    pub(crate) fn authorize_arc(
+        &self,
+        origin: Origin,
+        uri: Arc<str>,
+    ) -> Result<AuthorizedUri, Error> {
+        if self.is_allowed(origin, &uri) {
+            Ok(AuthorizedUri(uri))
+        } else {
+            Err(Error::forbidden(uri.as_ref()))
         }
     }
 
@@ -299,9 +321,9 @@ fn strip_file_scheme(uri: &str) -> &str {
     t
 }
 
-/// Extract the host of an `http(s)://` (or `/vsicurl/http(s)://`) URI, lowercased, with userinfo,
-/// port and IPv6 brackets removed. Returns `None` for other schemes.
-fn http_host(uri: &str) -> Option<String> {
+/// Extract the raw host slice of an `http(s)://` (or `/vsicurl/http(s)://`) URI, with userinfo,
+/// port, IPv6 brackets and trailing dots removed. Returns `None` for other schemes.
+fn http_host_raw(uri: &str) -> Option<&str> {
     let t = uri.trim();
     let t = t.strip_prefix("/vsicurl/").unwrap_or(t);
     if classify_uri_scheme(t) != Some(UriSchemeClass::Http) {
@@ -315,24 +337,29 @@ fn http_host(uri: &str) -> Option<String> {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    Some(host.trim_end_matches('.').to_ascii_lowercase())
+    Some(host.trim_end_matches('.'))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Whether `uri` is an HTTP(S) URI whose host names a non-public endpoint: a private-network IP
 /// literal (see [`is_private_network_addr`]), `localhost` / `*.localhost`, or a well-known cloud
 /// metadata hostname. Object-store URIs (`s3://bucket`) name buckets, not hosts, and return `false`.
 fn targets_private_network(uri: &str) -> bool {
-    let Some(host) = http_host(uri) else {
+    let Some(raw_host) = http_host_raw(uri) else {
         return false;
     };
-    let host = percent_decode_host(&host);
-    let host = host.trim_end_matches('.');
+    let decoded = percent_decode_host(raw_host);
+    let host = decoded.trim_end_matches('.');
     if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "metadata"
-        || host == "metadata.google.internal"
-        || host == "instance-data"
+        || host.eq_ignore_ascii_case("localhost")
+        || ends_with_ignore_ascii_case(host, ".localhost")
+        || host.eq_ignore_ascii_case("metadata")
+        || host.eq_ignore_ascii_case("metadata.google.internal")
+        || host.eq_ignore_ascii_case("instance-data")
     {
         return true;
     }
@@ -345,9 +372,9 @@ fn targets_private_network(uri: &str) -> bool {
     }
 }
 
-fn percent_decode_host(host: &str) -> String {
-    if !host.contains('%') {
-        return host.to_string();
+fn percent_decode_host(host: &str) -> Cow<'_, str> {
+    if !host.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(host);
     }
     let b = host.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -364,30 +391,35 @@ fn percent_decode_host(host: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_ascii_lowercase()
+    Cow::Owned(String::from_utf8_lossy(&out).to_ascii_lowercase())
 }
 
 /// Parse an IPv4 host the way WHATWG URL parsers (browsers, `reqwest`/`url`) do: one to four
 /// dot-separated parts, each decimal, `0x` hex, or `0`-prefixed octal, with the last part filling
 /// the remaining bytes (`127.1`, `2130706433`, `0x7f.1`).
 fn parse_whatwg_ipv4(host: &str) -> Option<Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
+    let mut nums = [0u64; 4];
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count >= 4 {
+            return None;
+        }
+        nums[count] = parse_ipv4_number(part)?;
+        count += 1;
+    }
+    if count == 0 {
         return None;
     }
-    let mut nums = Vec::with_capacity(parts.len());
-    for p in &parts {
-        nums.push(parse_ipv4_number(p)?);
-    }
-    let (last, init) = nums.split_last()?;
+    let init = &nums[..count - 1];
+    let last = nums[count - 1];
     if init.iter().any(|&n| n > 255) {
         return None;
     }
     let remaining_bits = 8 * (4 - init.len() as u32);
-    if remaining_bits < 64 && *last >= (1u64 << remaining_bits) {
+    if remaining_bits < 64 && last >= (1u64 << remaining_bits) {
         return None;
     }
-    let mut addr: u64 = *last;
+    let mut addr: u64 = last;
     for (i, &n) in init.iter().enumerate() {
         addr |= n << (8 * (3 - i as u32));
     }

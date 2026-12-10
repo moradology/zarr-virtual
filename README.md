@@ -47,7 +47,7 @@ assert!(read("temp/9.9").await?.is_none()); // hole
 ## Example (Icechunk)
 
 ```rust,ignore
-let repo = IcechunkStore::builder(backing)            // Arc<dyn Store> at the repository root
+let repo = IcechunkStore::builder(backing)            // any `Store` at the repository root
     .version("tag:v1".parse::<IcechunkRef>()?)        // default: branch main
     .endpoints(EndpointPolicy::default()
         .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/")?])))

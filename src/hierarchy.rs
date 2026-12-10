@@ -87,7 +87,11 @@ fn is_metadata_name(name: &str) -> bool {
     )
 }
 
-async fn fetch(store: &dyn Store, key: &str, limits: &ReadLimits) -> Result<Option<Bytes>, Error> {
+async fn fetch<S: Store + ?Sized>(
+    store: &S,
+    key: &str,
+    limits: &ReadLimits,
+) -> Result<Option<Bytes>, Error> {
     let cap = u64::try_from(limits.max_hierarchy_metadata_bytes()).unwrap_or(u64::MAX);
     Ok(store
         .get(key, GetOptions::default().with_max_bytes(cap))
@@ -140,7 +144,7 @@ impl ZarrHierarchy {
     /// `.zmetadata` (v2 consolidated), `.zgroup` (v2 group, walked), `.zarray` (v2 root array).
     /// Walking obeys [`ReadLimits::max_hierarchy_nodes`] and
     /// [`ReadLimits::max_hierarchy_metadata_bytes`].
-    pub async fn open(store: &dyn Store, limits: &ReadLimits) -> Result<Self, Error> {
+    pub async fn open<S: Store + ?Sized>(store: &S, limits: &ReadLimits) -> Result<Self, Error> {
         if let Some(raw) = fetch(store, "zarr.json", limits).await? {
             let root: Value = serde_json::from_slice(&raw)?;
             return Self::open_v3(store, &root, raw.len(), limits).await;
@@ -182,8 +186,8 @@ impl ZarrHierarchy {
         Self::from_v2_meta_entries(meta_map.iter().map(|(k, v)| (k.as_str(), v)))
     }
 
-    async fn open_v3(
-        store: &dyn Store,
+    async fn open_v3<S: Store + ?Sized>(
+        store: &S,
         root_val: &Value,
         root_bytes: usize,
         limits: &ReadLimits,
@@ -223,7 +227,7 @@ impl ZarrHierarchy {
             && let Some(meta_map) = cons.get("metadata").and_then(Value::as_object)
         {
             for (raw_path, entry) in meta_map {
-                let path = normalize_path(raw_path);
+                let path = normalize_path(raw_path).to_string();
                 if path.is_empty() {
                     continue;
                 }
@@ -272,15 +276,15 @@ impl ZarrHierarchy {
             if trimmed == ".zgroup" {
                 zgroups.insert(String::new());
             } else if let Some(prefix) = trimmed.strip_suffix("/.zgroup") {
-                zgroups.insert(normalize_path(prefix));
+                zgroups.insert(normalize_path(prefix).to_string());
             } else if trimmed == ".zarray" {
                 zarrays.insert(String::new(), val);
             } else if let Some(prefix) = trimmed.strip_suffix("/.zarray") {
-                zarrays.insert(normalize_path(prefix), val);
+                zarrays.insert(normalize_path(prefix).to_string(), val);
             } else if trimmed == ".zattrs" {
                 zattrs.insert(String::new(), val);
             } else if let Some(prefix) = trimmed.strip_suffix("/.zattrs") {
-                zattrs.insert(normalize_path(prefix), val);
+                zattrs.insert(normalize_path(prefix).to_string(), val);
             }
         }
         let mut nodes = BTreeMap::new();
@@ -330,7 +334,7 @@ impl ZarrHierarchy {
 
     /// Look up any node by path (leading and trailing `/` ignored).
     pub fn node(&self, path: &str) -> Option<&ZarrNode> {
-        self.nodes.get(&normalize_path(path))
+        self.nodes.get(normalize_path(path))
     }
 
     /// If the store is a bare root array, its metadata.
@@ -363,8 +367,8 @@ impl ZarrHierarchy {
     }
 }
 
-async fn walk_group(
-    store: &dyn Store,
+async fn walk_group<S: Store + ?Sized>(
+    store: &S,
     version: ZarrVersion,
     nodes: &mut BTreeMap<String, ZarrNode>,
     root_bytes: usize,
@@ -400,7 +404,7 @@ async fn walk_group(
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
-            unlistable.insert(normalize_path(&dir));
+            unlistable.insert(normalize_path(&dir).to_string());
             continue;
         };
         for child in children {
@@ -483,12 +487,14 @@ async fn walk_group(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
     use crate::memory::MemoryStore;
-    use crate::store::{GetResult, Origin, StoreFuture};
+    use crate::store::{GetResult, MaybeSend, Origin};
     use futures_executor::block_on;
 
-    fn open(store: &dyn Store) -> Result<ZarrHierarchy, Error> {
+    fn open(store: &(impl Store + ?Sized)) -> Result<ZarrHierarchy, Error> {
         block_on(ZarrHierarchy::open(store, &ReadLimits::default()))
     }
 
@@ -541,7 +547,7 @@ mod tests {
             &'a self,
             key: &'a str,
             opts: GetOptions<'a>,
-        ) -> StoreFuture<'a, Option<GetResult>> {
+        ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
             self.0.get(key, opts)
         }
         fn origin(&self) -> Origin {
