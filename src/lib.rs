@@ -9,11 +9,11 @@
 //! filesystem), and this crate turns a manifest into *where the bytes of each chunk live*, then
 //! reads them through your store:
 //!
-//! | You have | Use | What you get |
-//! |---|---|---|
-//! | A Kerchunk v1 JSON reference file | [`KerchunkStore`] | A [`Store`] over inline, base64, byte-range and whole-object references |
-//! | An Icechunk v1 or v2 repository | [`IcechunkStore`] | A [`Store`] over one pinned snapshot, with lazy, extent-pruned manifest loading |
-//! | Any store plus your own [`ChunkResolver`] | [`VirtualStore`] | The same read pipeline over your resolver |
+//! | You have | Use | Hierarchy access | What you get |
+//! |---|---|---|---|
+//! | A Kerchunk v1 JSON reference file | [`KerchunkStore`] | `store.open_hierarchy().await?` *(async, fallible)* | A [`Store`] over inline, base64, byte-range and whole-object references |
+//! | An Icechunk v1 or v2 repository | [`IcechunkStore`] | `repo.hierarchy()` *(sync, infallible)* | A [`Store`] over one pinned snapshot, with lazy, extent-pruned manifest loading |
+//! | Any store plus your own [`ChunkResolver`] | [`VirtualStore`] | `ZarrHierarchy::open(&store, limits).await?` | The same read pipeline over your resolver |
 //!
 //! All three share one read pipeline: single reads ([`Store::get`]), range lists
 //! ([`Store::get_ranges`]) and coalesced batches ([`Store::get_many`]) agree on holes, on
@@ -72,18 +72,19 @@
 //! # #[cfg(feature = "icechunk")]
 //! # mod demo {
 //! use zarr_virtual::{
-//!     EndpointPolicy, GetOptions, IcechunkRef, IcechunkStore, RemoteTargets, Store, UrlPrefix,
+//!     EndpointPolicy, GetOptions, IcechunkRef, IcechunkStore, Store,
 //! };
 //!
 //! # async fn demo(backing: impl Store) -> Result<(), zarr_virtual::Error> {
 //! // `backing` addresses the repository root (`refs/`, `snapshots/`, `manifests/`, `chunks/`).
-//! let policy = EndpointPolicy::default()
-//!     .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/")?]));
+//! // Any `Store` (or `DynStore`) works directly without boxing.
+//! let policy = EndpointPolicy::allow_prefixes(["s3://my-bucket/"])?;
 //! let repo = IcechunkStore::builder(backing)
-//!     .version("tag:v1".parse::<IcechunkRef>()?)
+//!     .version(IcechunkRef::tag("v1")?)
 //!     .endpoints(policy)
 //!     .open()
 //!     .await?;
+//! // Synchronous and infallible: the snapshot already holds every node's metadata.
 //! let hierarchy = repo.hierarchy();
 //! // Inline, native or virtual: resolved for you.
 //! let chunk = repo.get("temp/c/0/0", GetOptions::default()).await?;
@@ -91,6 +92,61 @@
 //! # Ok(()) }
 //! # }
 //! # fn main() {}
+//! ```
+//!
+//! # Implementing a custom `Store`
+//!
+//! Only [`Store::get`] and [`Store::origin`] are required. You can write `async fn get(...)`
+//! directly (or return `impl Future<...> + MaybeSend`); futures are unboxed on both native
+//! (`Send`) and `wasm32` (`!Send`) targets. Wrap heterogeneous stores in [`DynStore`] (which uses
+//! [`StoreFuture`]) when you need dynamic dispatch:
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use zarr_virtual::{
+//!     Bytes, Error, ErrorKind, GetOptions, GetRange, GetResult, Origin, Store,
+//! };
+//!
+//! struct MapStore(HashMap<String, Bytes>);
+//!
+//! impl Store for MapStore {
+//!     async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+//!         let Some(data) = self.0.get(key) else {
+//!             return Ok(None);
+//!         };
+//!         let total = data.len() as u64;
+//!         let slice = match opts.range {
+//!             None => data.clone(),
+//!             Some(GetRange::Bounded(r)) if r.end() > total => {
+//!                 return Err(
+//!                     Error::new(ErrorKind::InvalidInput, "range out of bounds").with_key(key),
+//!                 );
+//!             }
+//!             Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
+//!             Some(GetRange::Suffix(n)) => data.slice((total - n.min(total)) as usize..),
+//!         };
+//!         if let Some(max) = opts.max_bytes
+//!             && slice.len() as u64 > max
+//!         {
+//!             return Err(
+//!                 Error::new_limit("response bytes", slice.len() as u64, max).with_key(key),
+//!             );
+//!         }
+//!         Ok(Some(GetResult::new(slice).with_total_size(total)))
+//!     }
+//!
+//!     fn origin(&self) -> Origin {
+//!         Origin::Local
+//!     }
+//! }
+//!
+//! # futures_executor::block_on(async {
+//! let store = MapStore(HashMap::from([("hello".into(), Bytes::from_static(b"world"))]));
+//! let opts = GetOptions::default().with_bounded_range(1, 3)?;
+//! let got = store.get("hello", opts).await?.unwrap();
+//! assert_eq!(&got.bytes[..], b"orl");
+//! # Ok::<(), Error>(())
+//! # }).unwrap();
 //! ```
 //!
 //! # Security
@@ -159,3 +215,8 @@ pub use store::{
     ByteRange, ChunkLocation, ChunkResolver, DynChunkResolver, DynStore, GetOptions, GetRange,
     GetResult, MaybeSend, MaybeSync, Origin, Store, StoreFuture,
 };
+
+#[cfg(all(doctest, feature = "kerchunk"))]
+#[doc = include_str!("../README.md")]
+#[allow(dead_code)]
+struct ReadmeDoctests;

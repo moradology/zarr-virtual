@@ -367,8 +367,15 @@ pub trait Store: MaybeSend + MaybeSync {
         }
     }
 
-    /// Names of the immediate children (objects and sub-directories) under `prefix` (`""` for
-    /// the root), sorted. `Ok(None)` when the store cannot list.
+    /// Names of **both** immediate leaf objects and immediate sub-directories directly under
+    /// `prefix` (`""` for the root), without leading or trailing `/`, sorted. `Ok(None)` when the
+    /// store cannot list.
+    ///
+    /// **Important for object-store adapters:** do not return only common prefixes
+    /// (sub-directories). Both hierarchy discovery (looking for leaf metadata files such as
+    /// `"zarr.json"` / `".zarray"`) and Icechunk v1 branch resolution (calling
+    /// `list_dir("refs/branch.<name>")` to find leaf `.json` sequence files like `"0001.json"`)
+    /// require immediate leaf object names alongside immediate sub-directory names.
     fn list_dir<'a>(
         &'a self,
         prefix: &'a str,

@@ -1,7 +1,7 @@
 //! URI scheme classification and RFC 3986 relative-reference resolution.
 
-/// Case-insensitive URI scheme classification shared by [`is_remote_uri`], [`href_is_absolute`],
-/// base resolution, and remote SSRF policy checks.
+/// Case-insensitive URI scheme classification shared by [`is_remote_uri`],
+/// base resolution, and [`EndpointPolicy::authorize`](crate::EndpointPolicy::authorize).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UriSchemeClass {
     /// `http://` or `https://` (case-insensitive).
@@ -101,7 +101,6 @@ pub(crate) enum UriBase<'a> {
         origin: &'a str,
         path: &'a str,
         query: Option<&'a str>,
-        is_remote: bool,
     },
     /// Absolute local filesystem path (`/dir/item.json`).
     Filesystem {
@@ -138,14 +137,12 @@ pub(crate) fn classify_uri_base(raw: &str) -> Option<UriBase<'_>> {
                         origin,
                         path,
                         query,
-                        is_remote: sc.is_remote(),
                     })
                 }
                 UriSchemeClass::File => Some(UriBase::AuthorityUri {
                     origin,
                     path,
                     query,
-                    is_remote: false,
                 }),
                 _ => None,
             }

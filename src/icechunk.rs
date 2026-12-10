@@ -1195,6 +1195,10 @@ impl<V> BoundedFifoCache<V> {
 /// `"<array>/c/<i>/<j>/…"` resolves the chunk through the snapshot's manifests (inline bytes,
 /// native `chunks/<id>` slices, or virtual chunks, which must lie in a container the repository
 /// declares and pass the [`EndpointPolicy`]).
+///
+/// Because opening a snapshot already loads every node's metadata, [`Self::hierarchy`] is
+/// synchronous and infallible (unlike `KerchunkStore::open_hierarchy`, which is `async` and
+/// fallible).
 pub struct IcechunkStore<S> {
     backing: S,
     snapshot_id: SnapshotId,
@@ -1316,6 +1320,10 @@ impl<S: Store> IcechunkStore<S> {
     }
 
     /// The Zarr hierarchy (groups and arrays) of the pinned snapshot.
+    ///
+    /// This is synchronous and infallible because snapshot opening already parsed every node's
+    /// metadata (contrast with `KerchunkStore::open_hierarchy`, which is `async` and returns
+    /// `Result`).
     #[inline]
     pub fn hierarchy(&self) -> &ZarrHierarchy {
         &self.hierarchy

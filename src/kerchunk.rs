@@ -55,6 +55,11 @@ enum MetaMode {
 /// references share interned target URIs and are read through `inner`'s
 /// [`Store::get_external`] / [`Store::get_external_ranges`] once the [`EndpointPolicy`]
 /// authorizes them. Keys the manifest does not list are holes.
+///
+/// Call [`Self::open_hierarchy`] (async and fallible, because non-inline metadata may require
+/// store reads) to inspect arrays and groups. By contrast,
+/// `IcechunkStore::hierarchy` is synchronous and infallible because Icechunk snapshots already
+/// carry the full hierarchy at open time.
 pub struct KerchunkStore<S> {
     inner: S,
     refs: KerchunkMap<String, ChunkLocation>,
@@ -331,6 +336,9 @@ impl<S: Store> KerchunkStore<S> {
 
     /// Open the Zarr hierarchy: with zero reads when every metadata document is inline v2,
     /// otherwise by probing this store like any other.
+    ///
+    /// Note that this method is `async` and fallible (unlike `IcechunkStore::hierarchy`, which
+    /// is synchronous because the snapshot already holds every node's metadata).
     pub async fn open_hierarchy(&self) -> Result<ZarrHierarchy, Error> {
         if let MetaMode::InlineV2 { entries, .. } = &self.meta
             && !entries.is_empty()
@@ -740,7 +748,7 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Er
         ));
     }
     // Any explicit URI scheme or absolute filesystem / VSI path passes through untouched so
-    // `is_local_or_non_remote_uri` & `check_uri_allowed` can enforce SSRF rules accurately.
+    // `is_remote_uri` and `EndpointPolicy::authorize` can enforce origin and SSRF rules accurately.
     if trimmed.contains("://") || trimmed.starts_with('/') {
         return Ok(trimmed.to_string());
     }

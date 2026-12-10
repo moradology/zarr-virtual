@@ -46,21 +46,28 @@ assert!(read("temp/9.9").await?.is_none()); // hole
 
 ## Example (Icechunk)
 
-```rust,ignore
-let repo = IcechunkStore::builder(backing)            // any `Store` at the repository root
-    .version("tag:v1".parse::<IcechunkRef>()?)        // default: branch main
-    .endpoints(EndpointPolicy::default()
-        .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/")?])))
+```rust,no_run
+# #[cfg(feature = "icechunk")]
+# async fn demo(backing: zarr_virtual::MemoryStore) -> Result<(), zarr_virtual::Error> {
+use zarr_virtual::{EndpointPolicy, GetOptions, IcechunkRef, IcechunkStore, Store};
+
+let repo = IcechunkStore::builder(backing)               // any `Store` (or `DynStore`) at repo root
+    .version(IcechunkRef::tag("v1")?)                    // default: branch main
+    .endpoints(EndpointPolicy::allow_prefixes(["s3://my-bucket/"])?)
     .open()
     .await?;
+let hierarchy = repo.hierarchy();                        // sync & infallible (unlike KerchunkStore::open_hierarchy)
 let chunk = repo.get("temp/c/0/0", GetOptions::default()).await?; // inline, native or virtual
+# let _ = (hierarchy, chunk);
+# Ok(())
+# }
 ```
 
 `IcechunkStore` reads Icechunk v1/v2 repositories: branches, tags and snapshots, lazily loaded extent-pruned manifests, and `config.yaml` `virtual_chunk_containers`.
 
 ## Implementing `Store`
 
-`get(key, GetOptions)` returns `Option<GetResult>`; `GetOptions` carries the range (`GetRange::Bounded(ByteRange)` or `GetRange::Suffix(n)`), an `if_match` validator (mismatch → `ErrorKind::SourceChanged`) and a `max_bytes` bound your transport should enforce early. `origin()` says whether the data is `Local` or `Remote`. Override `get_ranges` to coalesce ranges, `list_dir` to support listing, and `get_external` / `get_external_ranges` to serve virtual chunk targets: those take an `AuthorizedUri`, which only `EndpointPolicy::authorize` can produce. Wrap transport failures with `Error::backend(key, err)`; the original error stays reachable through `source()`.
+`get(key, GetOptions)` returns `Option<GetResult>`; `GetOptions` carries the range (`GetRange::Bounded(ByteRange)` or `GetRange::Suffix(n)`), an `if_match` validator (mismatch → `ErrorKind::SourceChanged`) and a `max_bytes` bound your transport should enforce early (reporting `Error::new_limit` so callers can inspect `Error::limit_exceeded()`). `origin()` says whether the data is `Local` or `Remote`. Override `get_ranges` to coalesce ranges, `list_dir` to support listing (returning both immediate leaf objects and sub-directories), and `get_external` / `get_external_ranges` to serve virtual chunk targets: those take an `AuthorizedUri`, which only `EndpointPolicy::authorize` can produce. Wrap transport failures with `Error::backend(key, err)`; the original error stays reachable through `source()`.
 
 ## Untrusted manifests & safety caps
 

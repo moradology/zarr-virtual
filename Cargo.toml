@@ -9,7 +9,15 @@ description = "Pure-Rust, sans-IO, WASM-ready read-only Icechunk v1/v2 and Kerch
 readme = "README.md"
 keywords = ["zarr", "icechunk", "kerchunk", "wasm", "virtual"]
 categories = ["science", "wasm", "encoding"]
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = [
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+    "/tests/oracle.rs",
+    "/tests/zero_alloc.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+]
 
 [features]
 default = ["kerchunk", "icechunk"]
@@ -53,3 +61,12 @@ required-features = ["kerchunk", "icechunk"]
 name = "bench_hot_paths"
 path = "examples/bench_hot_paths.rs"
 required-features = ["kerchunk", "icechunk", "__fixtures"]
+
+[[example]]
+name = "kerchunk_quickstart"
+path = "examples/kerchunk_quickstart.rs"
+required-features = ["kerchunk"]
+
+[[example]]
+name = "custom_store"
+path = "examples/custom_store.rs"
