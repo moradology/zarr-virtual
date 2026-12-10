@@ -73,43 +73,43 @@ macro_rules! limit {
 }
 
 impl ReadLimits {
-    limit!(
+    limit! {
         /// Maximum decompressed size of one Icechunk snapshot, manifest, or repo object
         /// (default 32 MiB).
         max_manifest_bytes, with_max_manifest_bytes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum size of a Kerchunk v1 JSON manifest (default 128 MiB).
         max_kerchunk_manifest_bytes, with_max_kerchunk_manifest_bytes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum bytes materialised by one read: a chunk, a sub-range, an inline payload, or a
         /// whole external object (default 128 MiB). Enforced on what a request returns, never at
         /// resolution, so `head`-style suffix reads of a large chunk still work.
         max_chunk_bytes, with_max_chunk_bytes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum number of parsed Icechunk manifests kept in memory, FIFO-evicted (default 256).
         max_cached_manifests, with_max_cached_manifests, NonZeroUsize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum length of one Kerchunk target URI after `{{template}}` expansion (default
         /// 64 KiB). Literal targets obey it too.
         max_kerchunk_target_uri_bytes, with_max_kerchunk_target_uri_bytes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum total bytes produced by `{{template}}` expansion across one Kerchunk manifest
         /// (default 512 MiB).
         max_kerchunk_expanded_bytes, with_max_kerchunk_expanded_bytes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum number of nodes discovered while walking an unconsolidated hierarchy
         /// (default 4096).
         max_hierarchy_nodes, with_max_hierarchy_nodes, usize
-    );
-    limit!(
+    }
+    limit! {
         /// Maximum cumulative metadata bytes read while walking an unconsolidated hierarchy
         /// (default 64 MiB).
         max_hierarchy_metadata_bytes, with_max_hierarchy_metadata_bytes, usize
-    );
+    }
 }
