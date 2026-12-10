@@ -493,3 +493,39 @@ fn differential_oracle() {
         mismatches.join("\n")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn oracle_runner_refuses_to_overwrite_existing_children() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/run.sh");
+    if !script.exists() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!(
+        "zarr-virtual-oracle-runner-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    for child in ["kerchunk", "icechunk"] {
+        let out = base.join(format!("case-{child}"));
+        let sentinel = out.join(child).join("keep.txt");
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let status = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&out)
+            .output()
+            .expect("invoke tests/oracle/run.sh");
+        assert!(
+            !status.status.success(),
+            "run.sh unexpectedly succeeded when {child} already existed"
+        );
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"do-not-delete",
+            "run.sh deleted or modified pre-existing {child} data"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}

@@ -1673,3 +1673,129 @@ fn truncated_suffix_with_known_total_size_is_rejected() {
         ErrorKind::Backend
     );
 }
+
+/// Yields once to the executor so concurrently polled futures overlap deterministically.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Backing store that tracks peak in-flight reads across `get`, `get_ranges`, and
+/// `get_external_ranges`.
+#[derive(Debug)]
+struct ConcurrencyStore {
+    inner: MemoryStore,
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl ConcurrencyStore {
+    fn new(inner: MemoryStore) -> Self {
+        Self {
+            inner,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(&self) -> impl Drop + '_ {
+        use std::sync::atomic::Ordering;
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+        struct Guard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        Guard(&self.in_flight)
+    }
+
+    fn take_max_in_flight(&self) -> usize {
+        self.max_in_flight
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Store for ConcurrencyStore {
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+        let _guard = self.enter();
+        YieldOnce(false).await;
+        self.inner.get(key, opts).await
+    }
+
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[ByteRange],
+        opts: GetOptions<'_>,
+    ) -> Result<Option<Vec<Bytes>>, Error> {
+        let _guard = self.enter();
+        YieldOnce(false).await;
+        self.inner.get_ranges(key, ranges, opts).await
+    }
+
+    async fn get_external_ranges(
+        &self,
+        uri: &AuthorizedUri,
+        ranges: &[ByteRange],
+    ) -> Result<Option<Vec<Bytes>>, Error> {
+        let _guard = self.enter();
+        YieldOnce(false).await;
+        self.inner.get_external_ranges(uri, ranges).await
+    }
+
+    fn origin(&self) -> Origin {
+        Origin::Remote
+    }
+}
+
+#[test]
+fn get_many_enforces_concurrency_limit_across_all_work_types() {
+    let mut mem = MemoryStore::new();
+    mem.insert("whole", b"WHOLE".to_vec());
+    mem.insert("blob", b"0123456789".to_vec());
+    mem.insert("https://example.com/ext.bin", b"abcdefghij".to_vec());
+
+    let store = vstore(
+        ConcurrencyStore::new(mem),
+        resolver([
+            ("k_whole", store_whole("whole")),
+            ("k_store_a", store_slice("blob", 0, 4)),
+            ("k_store_b", store_slice("blob", 6, 4)),
+            ("k_ext", ext_slice("https://example.com/ext.bin", 2, 5)),
+        ]),
+        Unresolved::Missing,
+    );
+
+    let keys = ["k_whole", "k_store_a", "k_ext", "k_store_b"];
+    let expected = vec![
+        Some(Bytes::from_static(b"WHOLE")),
+        Some(Bytes::from_static(b"0123")),
+        Some(Bytes::from_static(b"cdefg")),
+        Some(Bytes::from_static(b"6789")),
+    ];
+
+    // Concurrency 1: whole object, store slice group, and external slice group must never overlap.
+    let got_1 = futures_executor::block_on(store.get_many(&keys, 1)).unwrap();
+    assert_eq!(got_1, expected);
+    assert_eq!(store.inner().take_max_in_flight(), 1);
+
+    // Concurrency 2: at most 2 backing reads in flight across the 3 work items.
+    let got_2 = futures_executor::block_on(store.get_many(&keys, 2)).unwrap();
+    assert_eq!(got_2, expected);
+    assert_eq!(store.inner().take_max_in_flight(), 2);
+}

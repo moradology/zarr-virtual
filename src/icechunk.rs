@@ -29,7 +29,7 @@ use crate::error::{Error, ErrorKind};
 use crate::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
 use crate::limits::ReadLimits;
-use crate::meta::{ArrayMeta, GroupMeta};
+use crate::meta::{ArrayMeta, ChunkKeyEncoding, GroupMeta};
 use crate::policy::{AuthorizedUri, EndpointPolicy, uri_prefix_matches};
 use crate::read::{
     ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
@@ -537,6 +537,52 @@ impl CoordsBuf {
             Self::Heap(v) => v.as_slice(),
         }
     }
+}
+
+fn parse_chunk_suffix(suffix: &str, encoding: ChunkKeyEncoding, ndim: usize) -> Option<CoordsBuf> {
+    let (tail, separator) = match encoding {
+        ChunkKeyEncoding::Default { separator } => {
+            if ndim == 0 {
+                return (suffix == "c").then_some(CoordsBuf::Inline {
+                    buf: [0; 8],
+                    len: 0,
+                });
+            }
+            let tail = suffix.strip_prefix('c')?.strip_prefix(separator)?;
+            (tail, separator)
+        }
+        ChunkKeyEncoding::V2 { separator } => {
+            if ndim == 0 {
+                return (suffix == "0").then_some(CoordsBuf::Inline {
+                    buf: [0; 8],
+                    len: 0,
+                });
+            }
+            (suffix, separator)
+        }
+    };
+    let mut buf = [0u32; 8];
+    let mut len = 0usize;
+    let mut heap: Option<Vec<u32>> = None;
+    for s in tail.split(separator) {
+        let v = s.parse::<u32>().ok()?;
+        if let Some(vec) = &mut heap {
+            vec.push(v);
+        } else if len < buf.len() {
+            buf[len] = v;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(ndim.max(16));
+            vec.extend_from_slice(&buf);
+            vec.push(v);
+            heap = Some(vec);
+        }
+    }
+    let coords = match heap {
+        Some(vec) => CoordsBuf::Heap(vec),
+        None => CoordsBuf::Inline { buf, len },
+    };
+    (coords.as_slice().len() == ndim).then_some(coords)
 }
 
 /// One node of a snapshot: its synthesized `zarr.json` and what it is.
@@ -1332,47 +1378,26 @@ impl<S: Store> IcechunkStore<S> {
     /// `(array path, chunk coordinates)` for a chunk key of an array in this snapshot.
     fn parse_chunk_key(&self, key: &str) -> Option<(&str, &SnapshotNode, CoordsBuf)> {
         let norm = key.trim_matches('/');
-        let (array_path, tail) = if norm == "c" {
-            ("", None)
-        } else if let Some(rest) = norm.strip_prefix("c/") {
-            ("", Some(rest))
-        } else if let Some(array_path) = norm.strip_suffix("/c") {
-            (array_path, None)
-        } else {
-            let (array_path, tail) = norm.rsplit_once("/c/")?;
-            (array_path, Some(tail))
-        };
-        let coords = match tail {
-            None => CoordsBuf::Inline {
-                buf: [0; 8],
-                len: 0,
-            },
-            Some(t) => {
-                let mut buf = [0u32; 8];
-                let mut len = 0usize;
-                let mut heap: Option<Vec<u32>> = None;
-                for s in t.split('/') {
-                    let v = s.parse::<u32>().ok()?;
-                    if let Some(vec) = &mut heap {
-                        vec.push(v);
-                    } else if len < buf.len() {
-                        buf[len] = v;
-                        len += 1;
-                    } else {
-                        let mut vec = Vec::with_capacity(16);
-                        vec.extend_from_slice(&buf);
-                        vec.push(v);
-                        heap = Some(vec);
-                    }
-                }
-                match heap {
-                    Some(vec) => CoordsBuf::Heap(vec),
-                    None => CoordsBuf::Inline { buf, len },
-                }
+        if norm.is_empty() {
+            return None;
+        }
+        for (idx, _) in norm.rmatch_indices('/') {
+            let array_path = &norm[..idx];
+            if let Some((path, node)) = self.nodes.get_key_value(array_path)
+                && let NodeData::Array { meta, .. } = &node.data
+                && let Some(coords) =
+                    parse_chunk_suffix(&norm[idx + 1..], meta.chunk_key, meta.shape.len())
+            {
+                return Some((path.as_str(), node, coords));
             }
-        };
-        let (path, node) = self.nodes.get_key_value(array_path)?;
-        matches!(node.data, NodeData::Array { .. }).then_some((path.as_str(), node, coords))
+        }
+        if let Some((path, node)) = self.nodes.get_key_value("")
+            && let NodeData::Array { meta, .. } = &node.data
+            && let Some(coords) = parse_chunk_suffix(norm, meta.chunk_key, meta.shape.len())
+        {
+            return Some((path.as_str(), node, coords));
+        }
+        None
     }
 
     async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {

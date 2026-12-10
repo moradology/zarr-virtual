@@ -2297,3 +2297,238 @@ fn icechunk_id_traits_ref_constructors_and_zero_manifest_cache() {
     .unwrap();
     assert_eq!(get(&store, "grp/a/c/0/0").unwrap(), Some(vec![42]));
 }
+
+#[test]
+fn array_named_c_resolves_its_chunks() {
+    let snap_id = [21u8; 12];
+    let man_1d = [22u8; 12];
+    let man_0d = [23u8; 12];
+    let node_1d = [0xC1u8; 8];
+    let node_0d = [0xC0u8; 8];
+
+    let array_1d_json = serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8],
+        "data_type": "uint8",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap();
+    let array_0d_json = serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [],
+        "data_type": "uint8",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [] } },
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap();
+
+    let snapshot = build_test_snapshot(
+        snap_id,
+        br#"{"attributes":{}}"#,
+        &[
+            TestArraySpec {
+                node_id: node_1d,
+                path: "/c".into(),
+                zarr_json: array_1d_json,
+                shape: vec![(8, 2)],
+                dim_names: vec!["x".into()],
+                manifests: vec![(man_1d, vec![(0, 2)])],
+            },
+            TestArraySpec {
+                node_id: node_0d,
+                path: "/grp/c".into(),
+                zarr_json: array_0d_json,
+                shape: vec![],
+                dim_names: vec![],
+                manifests: vec![(man_0d, vec![])],
+            },
+        ],
+    );
+    let m1 = build_test_manifest(
+        man_1d,
+        node_1d,
+        &[
+            TestChunk::Inline(vec![0], b"chunk-0".to_vec()),
+            TestChunk::Inline(vec![1], b"chunk-1".to_vec()),
+        ],
+    );
+    let m0 = build_test_manifest(
+        man_0d,
+        node_0d,
+        &[TestChunk::Inline(vec![], b"scalar-c".to_vec())],
+    );
+
+    let mut backing = MemoryStore::new();
+    backing.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        snapshot,
+    );
+    backing.insert(format!("manifests/{}", encode_crockford(&man_1d)), m1);
+    backing.insert(format!("manifests/{}", encode_crockford(&man_0d)), m0);
+
+    let store =
+        open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&snap_id))).unwrap();
+
+    assert_eq!(get(&store, "c/c/0").unwrap(), Some(b"chunk-0".to_vec()));
+    assert_eq!(get(&store, "/c/c/1").unwrap(), Some(b"chunk-1".to_vec()));
+    assert_eq!(get(&store, "c/c/2").unwrap(), None);
+    assert_eq!(get(&store, "grp/c/c").unwrap(), Some(b"scalar-c".to_vec()));
+}
+
+#[test]
+fn chunk_reads_follow_declared_chunk_key_encoding() {
+    let snap_id = [31u8; 12];
+    let man_dot = [32u8; 12];
+    let man_v2_dot = [33u8; 12];
+    let man_v2_slash = [34u8; 12];
+    let man_v2_scalar = [35u8; 12];
+    let node_dot = [0xD1u8; 8];
+    let node_v2_dot = [0xD2u8; 8];
+    let node_v2_slash = [0xD3u8; 8];
+    let node_v2_scalar = [0xD4u8; 8];
+
+    let encoding_json = |enc: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({
+            "data_type": "int16",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": -9,
+            "chunk_key_encoding": enc,
+        }))
+        .unwrap()
+    };
+
+    let snapshot = build_test_snapshot(
+        snap_id,
+        br#"{"attributes":{}}"#,
+        &[
+            TestArraySpec {
+                node_id: node_dot,
+                path: "/temp".into(),
+                zarr_json: encoding_json(serde_json::json!({
+                    "name": "default",
+                    "configuration": {"separator": "."}
+                })),
+                shape: vec![(4, 2), (6, 2)],
+                dim_names: vec!["lat".into(), "lon".into()],
+                manifests: vec![(man_dot, vec![(0, 2), (0, 2)])],
+            },
+            TestArraySpec {
+                node_id: node_v2_dot,
+                path: "/v2dot".into(),
+                zarr_json: encoding_json(serde_json::json!({
+                    "name": "v2",
+                    "configuration": {"separator": "."}
+                })),
+                shape: vec![(4, 2), (6, 2)],
+                dim_names: vec!["lat".into(), "lon".into()],
+                manifests: vec![(man_v2_dot, vec![(0, 2), (0, 2)])],
+            },
+            TestArraySpec {
+                node_id: node_v2_slash,
+                path: "/v2slash".into(),
+                zarr_json: encoding_json(serde_json::json!({
+                    "name": "v2",
+                    "configuration": {"separator": "/"}
+                })),
+                shape: vec![(4, 2), (6, 2)],
+                dim_names: vec!["lat".into(), "lon".into()],
+                manifests: vec![(man_v2_slash, vec![(0, 2), (0, 2)])],
+            },
+            TestArraySpec {
+                node_id: node_v2_scalar,
+                path: "/v2scalar".into(),
+                zarr_json: serde_json::to_vec(&serde_json::json!({
+                    "shape": [],
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                    "data_type": "int16",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": -9,
+                    "chunk_key_encoding": {
+                        "name": "v2",
+                        "configuration": {"separator": "."}
+                    },
+                }))
+                .unwrap(),
+                shape: vec![],
+                dim_names: vec![],
+                manifests: vec![(man_v2_scalar, vec![])],
+            },
+        ],
+    );
+
+    let mut backing = MemoryStore::new();
+    backing.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        snapshot,
+    );
+    backing.insert(
+        format!("manifests/{}", encode_crockford(&man_dot)),
+        build_test_manifest(
+            man_dot,
+            node_dot,
+            &[
+                TestChunk::Inline(vec![0, 0], b"dot-0-0".to_vec()),
+                TestChunk::Inline(vec![1, 0], b"dot-1-0".to_vec()),
+            ],
+        ),
+    );
+    backing.insert(
+        format!("manifests/{}", encode_crockford(&man_v2_dot)),
+        build_test_manifest(
+            man_v2_dot,
+            node_v2_dot,
+            &[TestChunk::Inline(vec![0, 1], b"v2dot-0-1".to_vec())],
+        ),
+    );
+    backing.insert(
+        format!("manifests/{}", encode_crockford(&man_v2_slash)),
+        build_test_manifest(
+            man_v2_slash,
+            node_v2_slash,
+            &[TestChunk::Inline(vec![1, 1], b"v2slash-1-1".to_vec())],
+        ),
+    );
+    backing.insert(
+        format!("manifests/{}", encode_crockford(&man_v2_scalar)),
+        build_test_manifest(
+            man_v2_scalar,
+            node_v2_scalar,
+            &[TestChunk::Inline(vec![], b"v2scalar".to_vec())],
+        ),
+    );
+
+    let store =
+        open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&snap_id))).unwrap();
+
+    // Key generated by the store's own published metadata must resolve to the stored chunk.
+    let temp_meta = store.hierarchy().array("temp").unwrap();
+    let key_00 = format!("temp/{}", temp_meta.chunk_key.key(&[0, 0]));
+    assert_eq!(key_00, "temp/c.0.0");
+    assert_eq!(get(&store, &key_00).unwrap(), Some(b"dot-0-0".to_vec()));
+    assert_eq!(
+        get(&store, "temp/c.1.0").unwrap(),
+        Some(b"dot-1-0".to_vec())
+    );
+    // Mismatched separator must not resolve.
+    assert_eq!(get(&store, "temp/c/0/0").unwrap(), None);
+
+    assert_eq!(
+        get(&store, "v2dot/0.1").unwrap(),
+        Some(b"v2dot-0-1".to_vec())
+    );
+    assert_eq!(get(&store, "v2dot/0/1").unwrap(), None);
+    assert_eq!(
+        get(&store, "v2slash/1/1").unwrap(),
+        Some(b"v2slash-1-1".to_vec())
+    );
+    assert_eq!(get(&store, "v2slash/1.1").unwrap(), None);
+    assert_eq!(
+        get(&store, "v2scalar/0").unwrap(),
+        Some(b"v2scalar".to_vec())
+    );
+}

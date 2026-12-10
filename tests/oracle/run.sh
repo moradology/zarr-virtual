@@ -7,7 +7,10 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 out="${1:-$(mktemp -d)}"
-rm -rf "$out/kerchunk" "$out/icechunk"
+if [[ -e "$out/kerchunk" || -e "$out/icechunk" ]]; then
+  echo "error: refusing to overwrite existing $out/kerchunk or $out/icechunk" >&2
+  exit 1
+fi
 mkdir -p "$out"
 
 # Reference pins. Bump deliberately; the oracle is only meaningful against known versions.

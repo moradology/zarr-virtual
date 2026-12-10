@@ -19,7 +19,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::future::try_join3;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use crate::error::{Error, ErrorKind};
@@ -497,6 +496,56 @@ enum SingleWork {
     ExternalWhole(AuthorizedUri),
 }
 
+enum BatchWork {
+    Single(usize, SingleWork),
+    StoreGroup(Arc<str>, Group),
+    ExternalGroup(Arc<str>, AuthorizedUri, Group),
+}
+
+enum BatchOutput {
+    Single(usize, Option<Bytes>),
+    Group(Group, Vec<Bytes>),
+}
+
+async fn read_batch_work<S: Store + ?Sized>(
+    ctx: &ReadCtx<'_, S>,
+    keys: &[&str],
+    work: BatchWork,
+    opts: GetOptions<'_>,
+    cap: u64,
+) -> Result<BatchOutput, Error> {
+    match work {
+        BatchWork::Single(slot, single) => {
+            let bytes = read_single_work(ctx, keys[slot], single, opts, cap).await?;
+            Ok(BatchOutput::Single(slot, bytes))
+        }
+        BatchWork::StoreGroup(skey, items) => {
+            let first = keys[items[0].0];
+            let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+            let got = ctx
+                .backing
+                .get_ranges(&skey, &wanted, opts)
+                .await
+                .map_err(|e| target_error(first, &skey, e))?
+                .ok_or_else(|| missing_target(first, &skey))?;
+            let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
+            Ok(BatchOutput::Group(items, got))
+        }
+        BatchWork::ExternalGroup(uri, auth, items) => {
+            let first = keys[items[0].0];
+            let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
+            let got = ctx
+                .backing
+                .get_external_ranges(&auth, &wanted)
+                .await
+                .map_err(|e| target_error(first, &uri, e))?
+                .ok_or_else(|| missing_target(first, &uri))?;
+            let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
+            Ok(BatchOutput::Group(items, got))
+        }
+    }
+}
+
 async fn read_single_work<S: Store + ?Sized>(
     ctx: &ReadCtx<'_, S>,
     key: &str,
@@ -615,115 +664,48 @@ pub(crate) async fn read_many<S: Store + ?Sized>(
     let opts = GetOptions::default().with_max_bytes(cap);
     let conc = concurrency.max(1);
 
-    let singles_fut = async move {
-        if singles.is_empty() {
-            Ok::<_, Error>(Vec::new())
-        } else if singles.len() == 1 {
-            let Some((slot, work)) = singles.pop() else {
-                return Ok(Vec::new());
-            };
-            let bytes = read_single_work(ctx, keys[slot], work, opts, cap).await?;
-            Ok(vec![(slot, bytes)])
-        } else {
-            stream::iter(singles)
-                .map(|(slot, work)| async move {
-                    let bytes = read_single_work(ctx, keys[slot], work, opts, cap).await?;
-                    Ok::<_, Error>((slot, bytes))
-                })
-                .buffer_unordered(conc)
-                .try_collect()
-                .await
-        }
+    let mut work = Vec::with_capacity(singles.len() + store_groups.len() + external_groups.len());
+    work.extend(
+        singles
+            .into_iter()
+            .map(|(slot, single)| BatchWork::Single(slot, single)),
+    );
+    work.extend(
+        store_groups
+            .into_iter()
+            .map(|(skey, items)| BatchWork::StoreGroup(skey, items)),
+    );
+    work.extend(
+        external_groups
+            .into_iter()
+            .map(|(uri, (auth, items))| BatchWork::ExternalGroup(uri, auth, items)),
+    );
+
+    let results = if work.is_empty() {
+        Vec::new()
+    } else if work.len() == 1 {
+        let Some(item) = work.pop() else {
+            return Ok(out);
+        };
+        vec![read_batch_work(ctx, keys, item, opts, cap).await?]
+    } else {
+        stream::iter(work)
+            .map(|item| read_batch_work(ctx, keys, item, opts, cap))
+            .buffer_unordered(conc)
+            .try_collect()
+            .await?
     };
 
-    let store_fut = async move {
-        if store_groups.is_empty() {
-            Ok::<_, Error>(Vec::new())
-        } else if store_groups.len() == 1 {
-            let Some((skey, items)) = store_groups.into_iter().next() else {
-                return Ok(Vec::new());
-            };
-            let first = keys[items[0].0];
-            let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-            let got = ctx
-                .backing
-                .get_ranges(&skey, &wanted, opts)
-                .await
-                .map_err(|e| target_error(first, &skey, e))?
-                .ok_or_else(|| missing_target(first, &skey))?;
-            let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
-            Ok(vec![(items, got)])
-        } else {
-            stream::iter(store_groups)
-                .map(|(skey, items)| async move {
-                    let first = keys[items[0].0];
-                    let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-                    let got = ctx
-                        .backing
-                        .get_ranges(&skey, &wanted, opts)
-                        .await
-                        .map_err(|e| target_error(first, &skey, e))?
-                        .ok_or_else(|| missing_target(first, &skey))?;
-                    let got = check_batch(&skey, got, &wanted).map_err(|e| e.with_key(first))?;
-                    Ok::<_, Error>((items, got))
-                })
-                .buffer_unordered(conc)
-                .try_collect()
-                .await
-        }
-    };
-
-    let external_fut = async move {
-        if external_groups.is_empty() {
-            Ok::<_, Error>(Vec::new())
-        } else if external_groups.len() == 1 {
-            let Some((uri, (auth, items))) = external_groups.into_iter().next() else {
-                return Ok(Vec::new());
-            };
-            let first = keys[items[0].0];
-            let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-            let got = ctx
-                .backing
-                .get_external_ranges(&auth, &wanted)
-                .await
-                .map_err(|e| target_error(first, &uri, e))?
-                .ok_or_else(|| missing_target(first, &uri))?;
-            let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
-            Ok(vec![(items, got)])
-        } else {
-            stream::iter(external_groups)
-                .map(|(uri, (auth, items))| async move {
-                    let first = keys[items[0].0];
-                    let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
-                    let got = ctx
-                        .backing
-                        .get_external_ranges(&auth, &wanted)
-                        .await
-                        .map_err(|e| target_error(first, &uri, e))?
-                        .ok_or_else(|| missing_target(first, &uri))?;
-                    let got = check_batch(&uri, got, &wanted).map_err(|e| e.with_key(first))?;
-                    Ok::<_, Error>((items, got))
-                })
-                .buffer_unordered(conc)
-                .try_collect()
-                .await
-        }
-    };
-
-    let (single_results, store_results, external_results) =
-        try_join3(singles_fut, store_fut, external_fut).await?;
-
-    for (slot, bytes) in single_results {
-        out[slot] = bytes;
-    }
-    for (items, got) in store_results {
-        for ((slot, _), bytes) in items.into_iter().zip(got) {
-            out[slot] = Some(bytes);
-        }
-    }
-    for (items, got) in external_results {
-        for ((slot, _), bytes) in items.into_iter().zip(got) {
-            out[slot] = Some(bytes);
+    for result in results {
+        match result {
+            BatchOutput::Single(slot, bytes) => {
+                out[slot] = bytes;
+            }
+            BatchOutput::Group(items, got) => {
+                for ((slot, _), bytes) in items.into_iter().zip(got) {
+                    out[slot] = Some(bytes);
+                }
+            }
         }
     }
 
