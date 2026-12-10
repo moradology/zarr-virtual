@@ -1,38 +1,41 @@
-//! Pure-Rust, `#![forbid(unsafe_code)]` Icechunk repository reader (spec `v1` & `v2`).
+//! Pure-Rust, `#![forbid(unsafe_code)]` Icechunk repository reader (spec `v1` and `v2`).
 //!
 //! Reads versioned Icechunk Zarr v3 repositories (branch / tag / snapshot refs) directly over a
-//! [`ZarrStore`], without the heavy `icechunk` engine crate (`object_store`, `aws-sdk-*`) or an
-//! Arrow/FlexBuffers runtime:
+//! [`Store`], without the `icechunk` engine crate or an Arrow / FlexBuffers runtime:
 //!
-//! - Parses Icechunk's 39-byte binary file header (`ICE🧊CHUNK` magic + spec version + file type +
-//!   Zstd compression) and decodes `Snapshot`, `Manifest`, and v2 `Repo` FlatBuffer tables with
-//!   strictly bounds-checked safe Rust slice access.
-//! - Resolves mutable branch tips (`refs/branch.<name>/ref.json` or the lexicographically first
-//!   sequence file via [`ZarrStore::list_prefix_objects`]), tags (`refs/tag.<name>/ref.json`),
-//!   pinned snapshot IDs (`snapshots/<id>`), and v2 consolidated `repo` objects.
-//! - Lazily fetches and caches only the `manifests/<id>` objects whose `ManifestRef` coordinate
-//!   extents overlap requested chunk keys, routing inline payloads, native `chunks/<id>` byte
-//!   ranges, and external virtual chunks through [`VirtualChunkResolver`] while enforcing the
-//!   repository's `virtual_chunk_containers`, [`VirtualStoreConfig::allowed_url_prefixes`], and
-//!   remote-to-local SSRF blocks.
+//! - Parses Icechunk's 39-byte binary file header (`ICE🧊CHUNK` magic, spec version, file type,
+//!   compression) and decodes `Snapshot`, `Manifest`, and v2 `Repo` FlatBuffer tables with
+//!   strictly bounds-checked safe slice access.
+//! - Resolves branch tips (`refs/branch.<name>/ref.json`, or the lexicographically first sequence
+//!   file found with [`Store::list_dir`]), tags (`refs/tag.<name>/ref.json`), and v2
+//!   consolidated `repo` objects.
+//! - Lazily fetches and caches only the `manifests/<id>` objects whose extents overlap requested
+//!   chunks, and routes inline payloads, native `chunks/<id>` slices and external virtual chunks
+//!   through the shared read pipeline, enforcing the repository's `virtual_chunk_containers` and
+//!   the [`EndpointPolicy`].
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::io::Read as _;
+use std::num::NonZeroUsize;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-type IcechunkMap<K, V> = HashMap<K, V>;
-
+use bytes::Bytes;
 use serde_json::{Map, Value};
 
-use crate::config::VirtualStoreConfig;
-use crate::error::VirtualStoreError;
+use crate::error::{Error, ErrorKind};
 use crate::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
-use crate::hierarchy::{ZarrHierarchy, ZarrNode};
+use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
+use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, GroupMeta};
-use crate::policy::authorize_endpoint;
-use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
-use crate::virtual_store::{
-    ChunkTarget, check_external_range_batch, fetch_target_get, is_allowed_by_prefixes,
+use crate::policy::{AuthorizedUri, EndpointPolicy, UrlPrefix, matches_any};
+use crate::read::{
+    ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
+    get_via,
+};
+use crate::store::{
+    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, Origin, Store, StoreFuture,
 };
 
 pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
@@ -47,49 +50,146 @@ pub(crate) const COMP_NONE: u8 = 0;
 pub(crate) const COMP_ZSTD: u8 = 1;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// Crockford-Base32 length of a 12-byte Icechunk object id.
+const SNAPSHOT_ID_LEN: usize = 20;
 
-/// Reference target inside an Icechunk repository.
+/// Cap on a `refs/**/ref.json` object (a tiny JSON document naming one snapshot id).
+const MAX_REF_JSON_BYTES: usize = 64 * 1024;
+/// Cap on a repository `config.yaml`.
+const MAX_CONFIG_YAML_BYTES: usize = 4 * 1024 * 1024;
+
+// ============================================================================
+// Validated identifiers
+// ============================================================================
+
+/// A validated Icechunk branch or tag name: 1 to 256 characters, with no `..`, whitespace,
+/// control characters, `/`, `\`, `%`, `?` or `#`, so it can never escape its `refs/` directory.
+///
+/// ```
+/// use zarr_virtual::RefName;
+///
+/// assert_eq!(RefName::new("main").unwrap().as_str(), "main");
+/// assert!(RefName::new("../../etc").is_err());
+/// assert!(RefName::new("v1/foo").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RefName(String);
+
+impl RefName {
+    /// Validate `name`; [`ErrorKind::InvalidInput`] if it is unsafe.
+    pub fn new(name: impl Into<String>) -> Result<Self, Error> {
+        let name = name.into();
+        if name.is_empty() || name.len() > 256 {
+            return Err(Error::invalid_input(format!(
+                "invalid Icechunk ref name {name:?}: expected 1..=256 characters"
+            )));
+        }
+        if name.contains("..")
+            || name.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '%' | '?' | '#')
+            })
+        {
+            return Err(Error::invalid_input(format!(
+                "invalid Icechunk ref name {name:?}: contains disallowed characters"
+            )));
+        }
+        Ok(Self(name))
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RefName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for RefName {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+/// A validated Icechunk snapshot id: 20 uppercase Crockford-Base32 characters (12 bytes).
+///
+/// ```
+/// use zarr_virtual::SnapshotId;
+///
+/// assert!(SnapshotId::new("1CECHNKREP0F1RSTCMT0").is_ok());
+/// assert!(SnapshotId::new("snap%201").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    /// Validate `id`; [`ErrorKind::InvalidInput`] unless it is 20 uppercase Crockford-Base32
+    /// characters.
+    pub fn new(id: impl Into<String>) -> Result<Self, Error> {
+        let id = id.into();
+        if id.len() != SNAPSHOT_ID_LEN || !id.bytes().all(|b| CROCKFORD.contains(&b)) {
+            return Err(Error::invalid_input(format!(
+                "invalid Icechunk snapshot id {id:?}: expected {SNAPSHOT_ID_LEN} uppercase Crockford-Base32 characters"
+            )));
+        }
+        Ok(Self(id))
+    }
+
+    fn from_bytes(bytes: &[u8; 12]) -> Self {
+        Self(encode_crockford(bytes))
+    }
+
+    /// The id text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SnapshotId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+/// Which version of an Icechunk repository to open.
+///
+/// Displays as, and parses from, `branch:<name>`, `tag:<name>` or `snapshot:<id>`.
+///
+/// ```
+/// use zarr_virtual::IcechunkRef;
+///
+/// let r: IcechunkRef = "tag:v1".parse().unwrap();
+/// assert_eq!(r.to_string(), "tag:v1");
+/// assert_eq!(IcechunkRef::main().to_string(), "branch:main");
+/// assert!(!IcechunkRef::main().is_immutable());
+/// assert!("branch:../x".parse::<IcechunkRef>().is_err());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IcechunkRef {
-    /// The repository's default branch (`main`).
-    Default,
     /// The tip of the named branch.
-    Branch(String),
+    Branch(RefName),
     /// The snapshot the named tag points at.
-    Tag(String),
-    /// An explicit Crockford-Base32 snapshot id.
-    Snapshot(String),
+    Tag(RefName),
+    /// An explicit snapshot.
+    Snapshot(SnapshotId),
 }
 
 impl IcechunkRef {
-    /// Parse and validate `(snapshot, branch, tag)` query parameters, rejecting mutually
-    /// exclusive combinations or unsafe ref tokens with [`VirtualStoreError::InvalidRef`].
-    pub fn from_parts(
-        snapshot: Option<&str>,
-        branch: Option<&str>,
-        tag: Option<&str>,
-    ) -> Result<Self, VirtualStoreError> {
-        let count = usize::from(snapshot.is_some())
-            + usize::from(branch.is_some())
-            + usize::from(tag.is_some());
-        if count > 1 {
-            return Err(VirtualStoreError::InvalidRef {
-                detail: "specify at most one of 'snapshot', 'branch', or 'tag'".into(),
-            });
-        }
-        if let Some(s) = snapshot {
-            validate_ref_token("snapshot", s)?;
-            return Ok(Self::Snapshot(s.to_string()));
-        }
-        if let Some(b) = branch {
-            validate_ref_token("branch", b)?;
-            return Ok(Self::Branch(b.to_string()));
-        }
-        if let Some(t) = tag {
-            validate_ref_token("tag", t)?;
-            return Ok(Self::Tag(t.to_string()));
-        }
-        Ok(Self::Default)
+    /// The repository's default branch, `main`.
+    pub fn main() -> Self {
+        Self::Branch(RefName("main".to_string()))
     }
 
     /// Whether this ref always resolves to the same snapshot (only explicit snapshot ids do;
@@ -97,44 +197,40 @@ impl IcechunkRef {
     pub fn is_immutable(&self) -> bool {
         matches!(self, Self::Snapshot(_))
     }
+}
 
-    /// Stable string identifying this ref (e.g. `branch:main`, `snapshot:<id>`) for use in
-    /// external cache keys.
-    pub fn cache_key_suffix(&self) -> String {
+impl Default for IcechunkRef {
+    fn default() -> Self {
+        Self::main()
+    }
+}
+
+impl fmt::Display for IcechunkRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Default => "branch:main".to_string(),
-            Self::Branch(b) => format!("branch:{b}"),
-            Self::Tag(t) => format!("tag:{t}"),
-            Self::Snapshot(s) => format!("snapshot:{s}"),
+            Self::Branch(b) => write!(f, "branch:{b}"),
+            Self::Tag(t) => write!(f, "tag:{t}"),
+            Self::Snapshot(s) => write!(f, "snapshot:{s}"),
         }
     }
 }
 
-/// Validate a ref or snapshot identifier against path traversal, percent escapes, and control bytes.
-pub fn validate_ref_token(kind: &str, token: &str) -> Result<(), VirtualStoreError> {
-    if token.is_empty() || token.len() > 256 {
-        return Err(VirtualStoreError::InvalidRef {
-            detail: format!("invalid Icechunk {kind} {token:?}: expected 1..=256 characters"),
-        });
+impl FromStr for IcechunkRef {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s.split_once(':') {
+            Some(("branch", name)) => Ok(Self::Branch(RefName::new(name)?)),
+            Some(("tag", name)) => Ok(Self::Tag(RefName::new(name)?)),
+            Some(("snapshot", id)) => Ok(Self::Snapshot(SnapshotId::new(id)?)),
+            _ => Err(Error::invalid_input(format!(
+                "invalid Icechunk ref {s:?}: expected branch:<name>, tag:<name> or snapshot:<id>"
+            ))),
+        }
     }
-    if token.contains("..")
-        || token.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '%' | '?' | '#' | '\0')
-        })
-    {
-        return Err(VirtualStoreError::InvalidRef {
-            detail: format!("invalid Icechunk {kind} {token:?}: contains disallowed characters"),
-        });
-    }
-    Ok(())
 }
 
-/// Encode raw bytes (`[u8; 8]` / `[u8; 12]`) using unpadded uppercase Crockford Base32, matching
-/// `icechunk-format` (`base32::Alphabet::Crockford`).
-pub fn encode_crockford(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
+/// Encode raw bytes using unpadded uppercase Crockford Base32, matching `icechunk-format`.
+pub(crate) fn encode_crockford(bytes: &[u8]) -> String {
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut bit_buf: u32 = 0;
     let mut bits = 0u8;
@@ -143,25 +239,34 @@ pub fn encode_crockford(bytes: &[u8]) -> String {
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            let idx = ((bit_buf >> bits) & 0x1F) as usize;
-            out.push(CROCKFORD[idx] as char);
+            out.push(CROCKFORD[((bit_buf >> bits) & 0x1F) as usize] as char);
         }
     }
     if bits > 0 {
-        let idx = ((bit_buf << (5 - bits)) & 0x1F) as usize;
-        out.push(CROCKFORD[idx] as char);
+        out.push(CROCKFORD[((bit_buf << (5 - bits)) & 0x1F) as usize] as char);
     }
     out
 }
 
+// ============================================================================
+// Binary envelope
+// ============================================================================
+
 /// Minimum zstd window limit, so small caps still accept frames from streaming encoders.
 const MIN_ZSTD_WINDOW_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
+fn manifest_limit(observed: usize, cap: usize) -> Error {
+    Error::limit(
+        "decoded Icechunk metadata bytes",
+        observed as u64,
+        cap as u64,
+    )
+}
+
 /// Decompress a Zstd frame, failing once the output would exceed `cap` bytes.
-fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, VirtualStoreError> {
-    let decode_err = |detail: String| VirtualStoreError::Decompress {
-        what: "icechunk metadata (zstd)",
-        detail,
+fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Error> {
+    let decode_err = |detail: String| {
+        Error::invalid_metadata(format!("cannot decompress Icechunk metadata: {detail}"))
     };
     // The decoder buffers a whole window (plus blocks) internally before yielding bytes, so the
     // window limit, not just the `Read` cap below, bounds its allocation. Frames that declare a
@@ -179,11 +284,7 @@ fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Virtual
         .read_to_end(&mut out)
         .map_err(|e| decode_err(e.to_string()))?;
     if out.len() > cap {
-        return Err(VirtualStoreError::CapExceeded {
-            kind: "icechunk_manifest_bytes",
-            computed: out.len(),
-            cap,
-        });
+        return Err(manifest_limit(out.len(), cap));
     }
     Ok(out)
 }
@@ -191,7 +292,7 @@ fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Virtual
 /// Upper bound on the raw (on-disk) size of an Icechunk metadata object whose decoded payload is
 /// capped at `max_decoded`: header plus payload plus worst-case Zstd framing overhead.
 /// Overflow-safe for any `max_decoded`, including `usize::MAX`.
-pub fn max_raw_object_bytes(max_decoded: usize) -> usize {
+pub(crate) fn max_raw_object_bytes(max_decoded: usize) -> usize {
     max_decoded
         .saturating_add(max_decoded / 128)
         .saturating_add(HEADER_LEN + 1024)
@@ -200,66 +301,50 @@ pub fn max_raw_object_bytes(max_decoded: usize) -> usize {
 /// Unwrap the 39-byte Icechunk binary file header and decompress Zstd payloads if configured.
 ///
 /// `max_bytes` caps the decompressed payload size. Returns `(spec_version, payload)`.
-pub fn unwrap_icechunk_file(
+pub(crate) fn unwrap_icechunk_file(
     raw: &[u8],
     expected_file_type: u8,
     max_bytes: usize,
-) -> Result<(u8, Vec<u8>), VirtualStoreError> {
+) -> Result<(u8, Vec<u8>), Error> {
     if raw.len() < HEADER_LEN || !raw.starts_with(ICECHUNK_MAGIC) {
-        return Err(VirtualStoreError::BadField {
-            field: "icechunk.header",
-            detail: "missing or invalid ICECHUNK binary file header".into(),
-        });
+        return Err(Error::invalid_metadata(
+            "missing or invalid ICECHUNK binary file header",
+        ));
     }
     let spec_version = raw[ICECHUNK_MAGIC.len() + IMPL_NAME_LEN];
     if spec_version != 1 && spec_version != 2 {
-        return Err(VirtualStoreError::UnsupportedVersion(u64::from(
-            spec_version,
-        )));
+        return Err(unsupported_version(u64::from(spec_version)));
     }
     let file_type = raw[ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 1];
     if file_type != expected_file_type {
-        return Err(VirtualStoreError::BadField {
-            field: "icechunk.file_type",
-            detail: format!("expected Icechunk file type {expected_file_type}, got {file_type}"),
-        });
+        return Err(Error::invalid_metadata(format!(
+            "expected Icechunk file type {expected_file_type}, got {file_type}"
+        )));
     }
     let comp = raw[ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 2];
     let payload = &raw[HEADER_LEN..];
     let decoded = match comp {
         COMP_NONE => {
             if payload.len() > max_bytes {
-                return Err(VirtualStoreError::CapExceeded {
-                    kind: "icechunk_manifest_bytes",
-                    computed: payload.len(),
-                    cap: max_bytes,
-                });
+                return Err(manifest_limit(payload.len(), max_bytes));
             }
             payload.to_vec()
         }
         COMP_ZSTD => zstd_decompress_capped(payload, max_bytes)?,
         other => {
-            return Err(VirtualStoreError::Unsupported {
-                feature: "icechunk compression",
-                detail: format!("compression id {other} (supported: none, zstd)"),
-            });
+            return Err(Error::unsupported(format!(
+                "Icechunk compression id {other} (supported: none, zstd)"
+            )));
         }
     };
     Ok((spec_version, decoded))
 }
 
-// ============================================================================
-// Minimal, safe, zero-unsafe FlatBuffers reader for Icechunk tables
-// ============================================================================
-
-fn fb_err(detail: impl Into<String>) -> VirtualStoreError {
-    VirtualStoreError::BadField {
-        field: "icechunk.flatbuffer",
-        detail: detail.into(),
-    }
+fn fb_err(detail: impl Into<String>) -> Error {
+    Error::invalid_metadata(format!("malformed Icechunk FlatBuffer: {}", detail.into()))
 }
 
-impl From<FbError> for VirtualStoreError {
+impl From<FbError> for Error {
     fn from(err: FbError) -> Self {
         fb_err(err.into_detail())
     }
@@ -292,49 +377,58 @@ impl ManifestRefEntry {
 
 #[derive(Debug, Clone)]
 enum DecodedChunkRef {
-    Inline(Vec<u8>),
+    Inline(Bytes),
     Native {
         chunk_id: String,
         offset: u64,
         length: u64,
     },
     Virtual {
-        location: String,
+        location: Arc<str>,
         offset: u64,
         length: u64,
     },
 }
 
-#[derive(Debug, Clone)]
+/// One node of a snapshot: its synthesized `zarr.json` and what it is.
+#[derive(Debug)]
+struct SnapshotNode {
+    zarr_json: Bytes,
+    data: NodeData,
+}
+
+#[derive(Debug)]
+enum NodeData {
+    Group(GroupMeta),
+    Array {
+        meta: ArrayMeta,
+        node_id: [u8; 8],
+        manifests: Vec<ManifestRefEntry>,
+    },
+}
+
+#[derive(Debug)]
 struct ParsedSnapshot {
-    snapshot_id: String,
-    nodes: BTreeMap<String, ZarrNode>,
-    array_docs: IcechunkMap<String, Value>,
-    array_node_ids: IcechunkMap<String, [u8; 8]>,
-    array_manifests: IcechunkMap<String, Vec<ManifestRefEntry>>,
+    snapshot_id: SnapshotId,
+    nodes: BTreeMap<String, SnapshotNode>,
 }
 
-type NodeChunkMap = IcechunkMap<[u8; 8], IcechunkMap<Vec<u32>, DecodedChunkRef>>;
-
-fn normalize_icechunk_node_path(raw: &str) -> String {
-    raw.trim_matches('/').to_string()
-}
+type NodeChunkMap = HashMap<[u8; 8], HashMap<Vec<u32>, DecodedChunkRef>>;
 
 fn synthesize_array_meta(
     user_data: &[u8],
     shape: &[u64],
     chunk_counts: &[u32],
     dim_names: Option<Vec<String>>,
-) -> Result<(ArrayMeta, Value), VirtualStoreError> {
+) -> Result<(ArrayMeta, Value), Error> {
     let mut val: Value = if user_data.is_empty() {
         serde_json::json!({})
     } else {
         serde_json::from_slice(user_data)?
     };
-    let obj = val.as_object_mut().ok_or(VirtualStoreError::BadField {
-        field: "node.user_data",
-        detail: "Icechunk array user_data must be a JSON object".into(),
-    })?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| Error::invalid_metadata("Icechunk array user_data must be a JSON object"))?;
     if obj.get("zarr_format").and_then(Value::as_u64).is_none() {
         obj.insert("zarr_format".into(), serde_json::json!(3));
     }
@@ -371,7 +465,7 @@ fn synthesize_array_meta(
     Ok((meta, val))
 }
 
-fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, VirtualStoreError> {
+fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, Error> {
     if user_data.is_empty() {
         return Ok(GroupMeta::default());
     }
@@ -379,35 +473,44 @@ fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, VirtualStoreError> {
     let attrs = if let Some(a) = val.get("attributes").and_then(Value::as_object) {
         a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     } else if let Some(obj) = val.as_object() {
-        let mut m = BTreeMap::new();
-        for (k, v) in obj {
-            if !matches!(
-                k.as_str(),
-                "zarr_format" | "node_type" | "consolidated_metadata"
-            ) {
-                m.insert(k.clone(), v.clone());
-            }
-        }
-        m
+        obj.iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "zarr_format" | "node_type" | "consolidated_metadata"
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     } else {
         BTreeMap::new()
     };
-    Ok(GroupMeta { attributes: attrs })
+    Ok(GroupMeta::new(attrs))
 }
 
-fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, VirtualStoreError> {
+fn group_zarr_json(group: &GroupMeta) -> Result<Bytes, Error> {
+    let attrs: Map<String, Value> = group
+        .attributes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let doc = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": attrs,
+    });
+    Ok(Bytes::from(serde_json::to_vec(&doc)?))
+}
+
+fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_SNAPSHOT, max_bytes)?;
     let root = FbTable::root(&decoded)?;
     let id_bytes = root
         .get_bytes_inline::<12>(0)?
         .ok_or_else(|| fb_err("Snapshot missing id"))?;
-    let snapshot_id = encode_crockford(&id_bytes);
+    let snapshot_id = SnapshotId::from_bytes(&id_bytes);
 
     let mut nodes = BTreeMap::new();
-    let mut array_docs = IcechunkMap::default();
-    let mut array_node_ids = IcechunkMap::default();
-    let mut array_manifests = IcechunkMap::default();
-
     for node_tab in root.get_table_vec(2)? {
         let node_id = node_tab
             .get_bytes_inline::<8>(0)?
@@ -415,14 +518,12 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
         let raw_path = node_tab
             .get_str(1)?
             .ok_or_else(|| fb_err("NodeSnapshot missing path"))?;
-        let path = normalize_icechunk_node_path(raw_path);
+        let path = raw_path.trim_matches('/').to_string();
         if nodes.contains_key(&path) {
             return Err(fb_err(format!("duplicate node path {path:?} in snapshot")));
         }
         let user_data = node_tab.get_bytes_vec(2)?.unwrap_or(&[]);
-        let node_data_type = node_tab.get_u8(3, 0)?;
-
-        match node_data_type {
+        let node = match node_tab.get_u8(3, 0)? {
             1 => {
                 // NodeData::Array
                 let arr_tab = node_tab
@@ -453,63 +554,62 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     Some(names)
                 };
 
-                let mut mrefs = Vec::new();
+                let mut manifests = Vec::new();
                 for mr in arr_tab.get_table_vec(2)? {
                     let mid_bytes = mr
                         .get_bytes_inline::<12>(0)?
                         .ok_or_else(|| fb_err("ManifestRef missing object_id"))?;
-                    let manifest_id = encode_crockford(&mid_bytes);
                     let mut extents = Vec::new();
                     for ex_bytes in mr.get_struct_vec_slice(1, 8)? {
                         extents.push((read_u32_le(ex_bytes, 0)?, read_u32_le(ex_bytes, 4)?));
                     }
-                    mrefs.push(ManifestRefEntry {
-                        manifest_id,
+                    manifests.push(ManifestRefEntry {
+                        manifest_id: encode_crockford(&mid_bytes),
                         extents,
                     });
                 }
 
                 let (meta, doc) =
                     synthesize_array_meta(user_data, &shape, &chunk_counts, dim_names)?;
-                nodes.insert(path.clone(), ZarrNode::Array(meta));
-                array_docs.insert(path.clone(), doc);
-                array_node_ids.insert(path.clone(), node_id);
-                array_manifests.insert(path, mrefs);
+                SnapshotNode {
+                    zarr_json: Bytes::from(serde_json::to_vec(&doc)?),
+                    data: NodeData::Array {
+                        meta,
+                        node_id,
+                        manifests,
+                    },
+                }
             }
             2 => {
                 // NodeData::Group
-                let gmeta = parse_group_meta(user_data)?;
-                nodes.insert(path, ZarrNode::Group(gmeta));
+                let group = parse_group_meta(user_data)?;
+                SnapshotNode {
+                    zarr_json: group_zarr_json(&group)?,
+                    data: NodeData::Group(group),
+                }
             }
-            other => {
-                return Err(fb_err(format!("unexpected NodeData discriminant {other}")));
-            }
-        }
+            other => return Err(fb_err(format!("unexpected NodeData discriminant {other}"))),
+        };
+        nodes.insert(path, node);
     }
 
-    Ok(ParsedSnapshot {
-        snapshot_id,
-        nodes,
-        array_docs,
-        array_node_ids,
-        array_manifests,
-    })
+    Ok(ParsedSnapshot { snapshot_id, nodes })
 }
 
-fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, VirtualStoreError> {
+fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
     let root = FbTable::root(&decoded)?;
-    let mut out: NodeChunkMap = IcechunkMap::default();
+    let mut out: NodeChunkMap = HashMap::new();
 
     for arr_tab in root.get_table_vec(1)? {
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
-        let mut chunks = IcechunkMap::default();
+        let mut chunks = HashMap::new();
         for cref in arr_tab.get_table_vec(1)? {
             let coords = cref.get_u32_vec(0)?;
             let payload = if let Some(inline) = cref.get_bytes_vec(1)? {
-                DecodedChunkRef::Inline(inline.to_vec())
+                DecodedChunkRef::Inline(Bytes::copy_from_slice(inline))
             } else if let Some(cid) = cref.get_bytes_inline::<12>(4)? {
                 DecodedChunkRef::Native {
                     chunk_id: encode_crockford(&cid),
@@ -518,17 +618,14 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Vi
                 }
             } else if let Some(loc) = cref.get_str(5)? {
                 DecodedChunkRef::Virtual {
-                    location: loc.to_string(),
+                    location: Arc::from(loc),
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
                 }
             } else if cref.get_bytes_vec(8)?.is_some() {
-                return Err(VirtualStoreError::Unsupported {
-                    feature: "icechunk compressed location dictionary",
-                    detail: format!(
-                        "chunk {coords:?} (supported: plain location strings, native chunk refs, inline chunks)"
-                    ),
-                });
+                return Err(Error::unsupported(format!(
+                    "Icechunk compressed location dictionary at chunk {coords:?} (supported: plain location strings, native chunk refs, inline chunks)"
+                )));
             } else {
                 continue;
             };
@@ -543,11 +640,11 @@ fn parse_repo_info_ref(
     raw: &[u8],
     ref_spec: &IcechunkRef,
     max_bytes: usize,
-) -> Result<Option<String>, VirtualStoreError> {
+) -> Result<Option<SnapshotId>, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_REPO, max_bytes)?;
     let root = FbTable::root(&decoded)?;
     let snap_tabs = root.get_table_vec(4)?;
-    let lookup = |vec_slot: usize, name: &str| -> Result<Option<String>, VirtualStoreError> {
+    let lookup = |vec_slot: usize, name: &str| -> Result<Option<SnapshotId>, Error> {
         for r in root.get_table_vec(vec_slot)? {
             if r.get_str(0)? == Some(name) {
                 let idx = r.get_u32(1, u32::MAX)? as usize;
@@ -555,66 +652,98 @@ fn parse_repo_info_ref(
                     return Err(fb_err("Repo Ref snapshot_index out of bounds"));
                 };
                 if let Some(id_bytes) = s.get_bytes_inline::<12>(0)? {
-                    return Ok(Some(encode_crockford(&id_bytes)));
+                    return Ok(Some(SnapshotId::from_bytes(&id_bytes)));
                 }
             }
         }
         Ok(None)
     };
     match ref_spec {
-        IcechunkRef::Default => lookup(2, "main"),
-        IcechunkRef::Branch(name) => lookup(2, name),
-        IcechunkRef::Tag(name) => lookup(1, name),
+        IcechunkRef::Branch(name) => lookup(2, name.as_str()),
+        IcechunkRef::Tag(name) => lookup(1, name.as_str()),
         IcechunkRef::Snapshot(s) => Ok(Some(s.clone())),
     }
 }
 
-fn parse_ref_json_snapshot(bytes: &[u8], key: &str) -> Result<String, VirtualStoreError> {
-    let val: Value = serde_json::from_slice(bytes)?;
-    let snap = val
-        .get("snapshot")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| VirtualStoreError::BadField {
-            field: "snapshot",
-            detail: format!("Icechunk ref object {key:?} missing 'snapshot' string"),
-        })?;
-    validate_ref_token("snapshot", snap)?;
-    Ok(snap.to_string())
+fn parse_ref_json_snapshot(bytes: &[u8], key: &str) -> Result<SnapshotId, Error> {
+    let val: Value = serde_json::from_slice(bytes).map_err(|e| Error::from(e).with_key(key))?;
+    let snap = val.get("snapshot").and_then(Value::as_str).ok_or_else(|| {
+        Error::invalid_metadata("Icechunk ref object is missing a \"snapshot\" string")
+            .with_key(key)
+    })?;
+    SnapshotId::new(snap).map_err(|e| {
+        Error::invalid_metadata(format!(
+            "Icechunk ref object names a bad snapshot id: {}",
+            e.message()
+        ))
+        .with_key(key)
+    })
 }
 
-/// Virtual-chunk-container policy declared by a repository's `config.yaml`.
-///
-/// `Unconfigured` (no `config.yaml`, or no `virtual_chunk_containers` key) leaves virtual targets
-/// to the endpoint policy alone. `Restricted` is an explicit allowlist: an empty list (`[]` / `{}`
-/// or a block without any `url_prefix`) denies every virtual target.
+// ============================================================================
+// Virtual chunk containers
+// ============================================================================
+
+/// Virtual-chunk-container declaration from a repository's `config.yaml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum VccPolicy {
-    Unconfigured,
-    Restricted(Vec<String>),
+    /// No `config.yaml`, or no `virtual_chunk_containers` key.
+    Undeclared,
+    /// An explicit allowlist; an empty list denies every virtual target.
+    Declared(Vec<UrlPrefix>),
 }
 
-impl VccPolicy {
-    fn prefixes(&self) -> &[String] {
-        match self {
-            Self::Unconfigured => &[],
-            Self::Restricted(p) => p,
-        }
-    }
+/// How an Icechunk store treats virtual chunks when the repository declares no
+/// `virtual_chunk_containers`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UndeclaredContainers {
+    /// Refuse every virtual chunk (the default): a repository must declare where its virtual
+    /// chunks may live.
+    #[default]
+    Deny,
+    /// Apply only the [`EndpointPolicy`].
+    EndpointPolicyOnly,
+}
 
-    fn check(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        match self {
-            Self::Restricted(p) if !is_allowed_by_prefixes(p, uri) => {
-                Err(VirtualStoreError::Forbidden(uri.to_string()))
-            }
-            _ => Ok(()),
-        }
+/// Strip a trailing ` # comment` from an unquoted YAML scalar.
+fn strip_yaml_comment(s: &str) -> &str {
+    match s.find(" #") {
+        Some(at) => &s[..at],
+        None => s,
     }
 }
 
-/// Extract `url_prefix` strings from `config.yaml` under `virtual_chunk_containers`.
-fn parse_vcc_policy_from_config_yaml(text: &str) -> VccPolicy {
-    let mut out = Vec::new();
+/// Parse a (possibly quoted) YAML scalar, refusing shapes this scanner does not understand.
+fn yaml_scalar(raw: &str) -> Result<String, Error> {
+    let raw = raw.trim();
+    let unreadable = || {
+        Error::unsupported(format!(
+            "cannot read virtual_chunk_containers value {raw:?} in config.yaml"
+        ))
+    };
+    if let Some(q) = raw.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let body = &raw[1..];
+        let end = body.find(q).ok_or_else(unreadable)?;
+        let rest = body[end + 1..].trim();
+        if !(rest.is_empty() || rest.starts_with('#')) || body[..end].contains('\\') {
+            return Err(unreadable());
+        }
+        return Ok(body[..end].to_string());
+    }
+    let value = strip_yaml_comment(raw).trim();
+    if value.starts_with(['[', '{', '&', '*', '!', '|', '>']) {
+        return Err(unreadable());
+    }
+    Ok(value.to_string())
+}
+
+/// Read `url_prefix` entries under `virtual_chunk_containers` from `config.yaml`.
+///
+/// This is a line scanner, not a YAML parser, so it fails closed: flow-style collections and
+/// other shapes it cannot read are errors rather than silently empty allowlists.
+fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
+    let mut prefixes = Vec::new();
     let mut declared = false;
     let mut in_vcc = false;
     let mut vcc_indent = 0usize;
@@ -625,179 +754,223 @@ fn parse_vcc_policy_from_config_yaml(text: &str) -> VccPolicy {
         }
         let indent = line.len() - line.trim_start().len();
         if let Some(rest) = trimmed.strip_prefix("virtual_chunk_containers:") {
+            if declared {
+                return Err(Error::invalid_metadata(
+                    "config.yaml declares virtual_chunk_containers more than once",
+                ));
+            }
             declared = true;
-            if rest.trim() == "[]" || rest.trim() == "{}" {
-                in_vcc = false;
-            } else {
-                in_vcc = true;
-                vcc_indent = indent;
+            vcc_indent = indent;
+            let value: String = strip_yaml_comment(rest)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            match value.as_str() {
+                "" => in_vcc = true,
+                "[]" | "{}" | "~" | "null" => in_vcc = false,
+                _ => {
+                    return Err(Error::unsupported(
+                        "flow-style virtual_chunk_containers in config.yaml cannot be read; use block style",
+                    ));
+                }
             }
             continue;
         }
-        if in_vcc {
-            if indent <= vcc_indent && !trimmed.starts_with('-') {
-                in_vcc = false;
-                continue;
-            }
-            let after_dash = trimmed.trim_start_matches('-').trim_start();
-            if let Some(val) = after_dash
-                .strip_prefix("url_prefix:")
-                .or_else(|| after_dash.strip_prefix("prefix:"))
-            {
-                let cleaned = val
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .to_string();
-                if !cleaned.is_empty() {
-                    out.push(cleaned);
-                }
-            }
+        if !in_vcc {
+            continue;
+        }
+        if indent <= vcc_indent && !trimmed.starts_with('-') {
+            in_vcc = false;
+            continue;
+        }
+        let after_dash = trimmed.trim_start_matches('-').trim_start();
+        if after_dash.starts_with(['{', '[']) {
+            return Err(Error::unsupported(
+                "flow-style virtual chunk container entries in config.yaml cannot be read",
+            ));
+        }
+        if let Some(val) = after_dash
+            .strip_prefix("url_prefix:")
+            .or_else(|| after_dash.strip_prefix("prefix:"))
+        {
+            let value = yaml_scalar(val)?;
+            prefixes.push(
+                UrlPrefix::new(value).map_err(|e| {
+                    Error::invalid_metadata(format!("config.yaml: {}", e.message()))
+                })?,
+            );
         }
     }
-    if declared {
-        VccPolicy::Restricted(out)
+    Ok(if declared {
+        VccPolicy::Declared(prefixes)
     } else {
-        VccPolicy::Unconfigured
+        VccPolicy::Undeclared
+    })
+}
+
+// ============================================================================
+// Opening
+// ============================================================================
+
+/// Read `key` refusing anything over `cap` bytes, whether or not the store honours `max_bytes`.
+async fn get_bounded(store: &dyn Store, key: &str, cap: usize) -> Result<Option<Bytes>, Error> {
+    let opts = GetOptions::default().with_max_bytes(u64::try_from(cap).unwrap_or(u64::MAX));
+    match store.get(key, opts).await.map_err(|e| e.or_key(key))? {
+        Some(res) if res.bytes.len() > cap => {
+            Err(Error::limit("object bytes", res.bytes.len() as u64, cap as u64).with_key(key))
+        }
+        other => Ok(other.map(|r| r.bytes)),
     }
 }
 
-/// Cap on a `refs/**/ref.json` object (a tiny JSON document naming one snapshot id).
-const MAX_REF_JSON_BYTES: usize = 64 * 1024;
-/// Cap on a repository `config.yaml`.
-const MAX_CONFIG_YAML_BYTES: usize = 4 * 1024 * 1024;
+/// Where [`IcechunkBuilder`] gets the repository's `config.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigYaml<'a> {
+    /// Read `config.yaml` from the repository (the default).
+    Fetch,
+    /// Use these bytes (for example ones you already fetched and fingerprinted).
+    Bytes(&'a [u8]),
+    /// The repository has no `config.yaml`.
+    Absent,
+}
 
-/// Existence probe that never buffers more than `cap` bytes (via [`ZarrStore::get_bounded`]).
-/// An object over the cap still exists; any other error counts as absent.
-async fn object_exists_bounded(store: &dyn ZarrStore, key: &str, cap: usize) -> bool {
-    match store.get_bounded(key, cap).await {
-        Ok(found) => found.is_some(),
-        Err(VirtualStoreError::CapExceeded { .. }) => true,
-        Err(_) => false,
+#[derive(Debug, Clone)]
+enum ConfigSource {
+    Fetch,
+    Bytes(Vec<u8>),
+    Absent,
+}
+
+/// Configures and opens an [`IcechunkStore`]; see [`IcechunkStore::builder`].
+pub struct IcechunkBuilder {
+    backing: Arc<dyn Store>,
+    version: IcechunkRef,
+    config_yaml: ConfigSource,
+    undeclared: UndeclaredContainers,
+    policy: EndpointPolicy,
+    limits: ReadLimits,
+}
+
+impl fmt::Debug for IcechunkBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcechunkBuilder")
+            .field("version", &self.version)
+            .field("config_yaml", &self.config_yaml)
+            .field("undeclared", &self.undeclared)
+            .field("policy", &self.policy)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
     }
 }
 
-/// Probe whether `store` looks like an Icechunk repository (used to distinguish plain Zarr stores
-/// cleanly with zero false positives).
-pub async fn looks_like_icechunk(store: &dyn ZarrStore, explicit_ref: &IcechunkRef) -> bool {
-    if *explicit_ref != IcechunkRef::Default {
-        return true;
+impl IcechunkBuilder {
+    /// Which version to open (default: [`IcechunkRef::main`]).
+    #[must_use]
+    pub fn version(mut self, version: IcechunkRef) -> Self {
+        self.version = version;
+        self
     }
-    let repo_cap = max_raw_object_bytes(VirtualStoreConfig::default().max_manifest_bytes);
-    if object_exists_bounded(store, "refs/branch.main/ref.json", MAX_REF_JSON_BYTES).await
-        || object_exists_bounded(store, "repo", repo_cap).await
-        || object_exists_bounded(store, "config.yaml", MAX_CONFIG_YAML_BYTES).await
-    {
-        return true;
-    }
-    matches!(
-        store.list_prefix_objects("refs/branch.main/", 4).await,
-        Ok(Some(list)) if !list.is_empty()
-    )
-}
 
-/// Resolve an [`IcechunkRef`] to a concrete `snapshot_id` (`refs/`, `list_prefix_objects`, or
-/// v2 `repo`) using [`VirtualStoreConfig::default`].
-pub async fn resolve_snapshot_id(
-    store: &dyn ZarrStore,
-    ref_spec: &IcechunkRef,
-) -> Result<String, VirtualStoreError> {
-    resolve_snapshot_id_with_config(store, ref_spec, &VirtualStoreConfig::default()).await
-}
-
-/// Like [`resolve_snapshot_id`] but honoring `config.max_manifest_bytes` for the v2 `repo` file.
-pub async fn resolve_snapshot_id_with_config(
-    store: &dyn ZarrStore,
-    ref_spec: &IcechunkRef,
-    config: &VirtualStoreConfig,
-) -> Result<String, VirtualStoreError> {
-    // `IcechunkRef` variants are public, so re-validate here rather than trusting `from_parts`.
-    match ref_spec {
-        IcechunkRef::Default => {}
-        IcechunkRef::Branch(b) => validate_ref_token("branch", b)?,
-        IcechunkRef::Tag(t) => validate_ref_token("tag", t)?,
-        IcechunkRef::Snapshot(s) => validate_ref_token("snapshot", s)?,
+    /// Where to get `config.yaml` (default: [`ConfigYaml::Fetch`]).
+    #[must_use]
+    pub fn config_yaml(mut self, config: ConfigYaml<'_>) -> Self {
+        self.config_yaml = match config {
+            ConfigYaml::Fetch => ConfigSource::Fetch,
+            ConfigYaml::Bytes(b) => ConfigSource::Bytes(b.to_vec()),
+            ConfigYaml::Absent => ConfigSource::Absent,
+        };
+        self
     }
-    let max_bytes = config.max_manifest_bytes;
-    let raw_cap = max_raw_object_bytes(max_bytes);
-    match ref_spec {
-        IcechunkRef::Snapshot(s) => Ok(s.clone()),
-        IcechunkRef::Tag(name) => {
-            if store
-                .get_bounded(
-                    &format!("refs/tag.{name}/ref.json.deleted"),
-                    MAX_REF_JSON_BYTES,
-                )
+
+    /// What to do with virtual chunks when the repository declares no containers (default:
+    /// [`UndeclaredContainers::Deny`]).
+    #[must_use]
+    pub fn undeclared_containers(mut self, undeclared: UndeclaredContainers) -> Self {
+        self.undeclared = undeclared;
+        self
+    }
+
+    /// The policy every virtual chunk target must pass, in addition to the repository's
+    /// declared containers (default: [`EndpointPolicy::default`]).
+    #[must_use]
+    pub fn endpoints(mut self, policy: EndpointPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Size limits for repository objects and reads.
+    #[must_use]
+    pub fn limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Resolve the version, read `config.yaml` and the snapshot, and open the store.
+    pub async fn open(self) -> Result<IcechunkStore, Error> {
+        let Self {
+            backing,
+            version,
+            config_yaml,
+            undeclared,
+            policy,
+            limits,
+        } = self;
+        let snapshot_id = IcechunkStore::resolve(&*backing, &version, &limits).await?;
+        let config_bytes = match config_yaml {
+            ConfigSource::Fetch => get_bounded(&*backing, "config.yaml", MAX_CONFIG_YAML_BYTES)
                 .await?
-                .is_some()
-            {
-                return Err(VirtualStoreError::NotFound {
-                    key: format!("refs/tag.{name}"),
-                });
+                .map(|b| b.to_vec()),
+            ConfigSource::Bytes(b) => Some(b),
+            ConfigSource::Absent => None,
+        };
+        let vcc = match config_bytes {
+            Some(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::invalid_metadata("config.yaml is not UTF-8").with_key("config.yaml")
+                })?;
+                parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
             }
-            let key = format!("refs/tag.{name}/ref.json");
-            if let Some(bytes) = store.get_bounded(&key, MAX_REF_JSON_BYTES).await? {
-                return parse_ref_json_snapshot(&bytes, &key);
-            }
-            if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
-                && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
-            {
-                return Ok(snap);
-            }
-            Err(VirtualStoreError::NotFound { key })
+            None => VccPolicy::Undeclared,
+        };
+
+        let snap_key = format!("snapshots/{snapshot_id}");
+        let max = limits.max_manifest_bytes();
+        let snap_raw = get_bounded(&*backing, &snap_key, max_raw_object_bytes(max))
+            .await?
+            .ok_or_else(|| Error::not_found(&snap_key))?;
+        let snapshot = parse_snapshot_bytes(&snap_raw, max).map_err(|e| e.or_key(&snap_key))?;
+        if snapshot.snapshot_id != snapshot_id {
+            return Err(fb_err(format!(
+                "expected snapshot {snapshot_id}, found {}",
+                snapshot.snapshot_id
+            ))
+            .with_key(snap_key));
         }
-        IcechunkRef::Branch(_) | IcechunkRef::Default => {
-            let branch = match ref_spec {
-                IcechunkRef::Branch(b) => b.as_str(),
-                _ => "main",
-            };
-            let ref_json_key = format!("refs/branch.{branch}/ref.json");
-            if let Some(bytes) = store.get_bounded(&ref_json_key, MAX_REF_JSON_BYTES).await? {
-                return parse_ref_json_snapshot(&bytes, &ref_json_key);
-            }
-            let prefix = format!("refs/branch.{branch}/");
-            let mut repo_checked = false;
-            match store.list_prefix_objects(&prefix, 64).await {
-                Ok(Some(mut keys)) => {
-                    keys.sort();
-                    if let Some(first_json) = keys
-                        .into_iter()
-                        .find(|k| k.ends_with(".json") && !k.ends_with(".deleted"))
-                    {
-                        let full_key = format!("{prefix}{first_json}");
-                        let Some(bytes) = store.get_bounded(&full_key, MAX_REF_JSON_BYTES).await?
-                        else {
-                            return Err(VirtualStoreError::NotFound { key: full_key });
-                        };
-                        return parse_ref_json_snapshot(&bytes, &full_key);
-                    }
-                }
-                Ok(None) | Err(VirtualStoreError::UnsupportedOperation { .. }) => {
-                    repo_checked = true;
-                    if let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
-                        && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
-                    {
-                        return Ok(snap);
-                    }
-                    if matches!(ref_spec, IcechunkRef::Branch(_)) {
-                        return Err(VirtualStoreError::UnsupportedOperation {
-                            detail: format!(
-                                "cannot list Icechunk branch '{branch}' over plain HTTP(S) without prefix listing or v2 repo index; specify an explicit snapshot or tag, or use s3:// / gs:// / az://"
-                            ),
-                        });
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-            if !repo_checked
-                && let Some(repo_raw) = store.get_bounded("repo", raw_cap).await?
-                && let Some(snap) = parse_repo_info_ref(&repo_raw, ref_spec, max_bytes)?
-            {
-                return Ok(snap);
-            }
-            Err(VirtualStoreError::NotFound {
-                key: format!("refs/branch.{branch}"),
-            })
-        }
+        let hierarchy = ZarrHierarchy::from_v3_nodes(
+            snapshot
+                .nodes
+                .iter()
+                .map(|(path, node)| {
+                    let n = match &node.data {
+                        NodeData::Group(g) => ZarrNode::Group(g.clone()),
+                        NodeData::Array { meta, .. } => ZarrNode::Array(meta.clone()),
+                    };
+                    (path.clone(), n)
+                })
+                .collect(),
+        );
+        let manifests = Mutex::new(BoundedFifoCache::new(limits.max_cached_manifests()));
+        Ok(IcechunkStore {
+            backing,
+            snapshot_id,
+            nodes: snapshot.nodes,
+            hierarchy,
+            vcc,
+            undeclared,
+            policy,
+            limits,
+            manifests,
+        })
     }
 }
 
@@ -806,15 +979,15 @@ pub async fn resolve_snapshot_id_with_config(
 struct BoundedFifoCache<V> {
     map: HashMap<String, V>,
     order: VecDeque<String>,
-    cap: usize,
+    cap: NonZeroUsize,
 }
 
 impl<V> BoundedFifoCache<V> {
-    fn new(cap: usize) -> Self {
+    fn new(cap: NonZeroUsize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
-            cap: cap.max(1),
+            cap,
         }
     }
 
@@ -826,7 +999,7 @@ impl<V> BoundedFifoCache<V> {
         if self.map.contains_key(&key) {
             return;
         }
-        while self.map.len() >= self.cap
+        while self.map.len() >= self.cap.get()
             && let Some(oldest) = self.order.pop_front()
         {
             self.map.remove(&oldest);
@@ -836,196 +1009,160 @@ impl<V> BoundedFifoCache<V> {
     }
 }
 
-/// FNV-1a 64-bit hash, used to fingerprint `config.yaml` bytes.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |state, &b| {
-        (state ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
+// ============================================================================
+// The store
+// ============================================================================
 
-/// [`ZarrStore`] + [`VirtualChunkResolver`] backed by a pinned snapshot of an Icechunk repo.
+/// A read-only [`Store`] over one pinned snapshot of an Icechunk repository.
 ///
-/// Reading `"<array>/zarr.json"` returns the array's Zarr v3 metadata; reading
+/// Reading `"<node>/zarr.json"` returns the node's Zarr v3 metadata; reading
 /// `"<array>/c/<i>/<j>/…"` resolves the chunk through the snapshot's manifests (inline bytes,
-/// native `chunks/<id>` slices, or external virtual chunks).
+/// native `chunks/<id>` slices, or virtual chunks, which must lie in a container the repository
+/// declares and pass the [`EndpointPolicy`]).
 pub struct IcechunkStore {
-    backing: Arc<dyn ZarrStore>,
-    snapshot: ParsedSnapshot,
-    hierarchy: Arc<ZarrHierarchy>,
-    vcc_policy: VccPolicy,
-    config_fingerprint: String,
-    config: VirtualStoreConfig,
+    backing: Arc<dyn Store>,
+    snapshot_id: SnapshotId,
+    nodes: BTreeMap<String, SnapshotNode>,
+    hierarchy: ZarrHierarchy,
+    vcc: VccPolicy,
+    undeclared: UndeclaredContainers,
+    policy: EndpointPolicy,
+    limits: ReadLimits,
     manifests: Mutex<BoundedFifoCache<Arc<NodeChunkMap>>>,
 }
 
-impl std::fmt::Debug for IcechunkStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for IcechunkStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcechunkStore")
-            .field("snapshot_id", &self.snapshot.snapshot_id)
-            .field("vcc_policy", &self.vcc_policy)
-            .field("config_fingerprint", &self.config_fingerprint)
+            .field("snapshot_id", &self.snapshot_id)
+            .field("vcc", &self.vcc)
+            .field("undeclared", &self.undeclared)
+            .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
 }
 
 impl IcechunkStore {
-    /// Compute a deterministic fingerprint for raw `config.yaml` bytes (or `None` when absent).
-    pub fn config_yaml_fingerprint(config_yaml: Option<&[u8]>) -> String {
-        match config_yaml {
-            Some(bytes) => format!("cfg:{}:{:016x}", bytes.len(), fnv1a64(bytes)),
-            None => "cfg:none".to_string(),
-        }
-    }
-
-    /// Open a resolved `snapshot_id` (fetching `snapshots/<snapshot_id>` and optional
-    /// `config.yaml`) with [`VirtualStoreConfig::default`].
-    pub async fn open_snapshot(
-        backing: Arc<dyn ZarrStore>,
-        snapshot_id: &str,
-    ) -> Result<Arc<Self>, VirtualStoreError> {
-        Self::open_snapshot_with_config(backing, snapshot_id, VirtualStoreConfig::default()).await
-    }
-
-    /// Like [`Self::open_snapshot`] with explicit policy configuration.
-    pub async fn open_snapshot_with_config(
-        backing: Arc<dyn ZarrStore>,
-        snapshot_id: &str,
-        config: VirtualStoreConfig,
-    ) -> Result<Arc<Self>, VirtualStoreError> {
-        let cfg_bytes = backing
-            .get_bounded("config.yaml", MAX_CONFIG_YAML_BYTES)
-            .await?;
-        Self::open_snapshot_with_config_yaml(backing, snapshot_id, cfg_bytes.as_deref(), config)
-            .await
-    }
-
-    /// Open a resolved `snapshot_id` using caller-fetched `config.yaml` bytes, so the config
-    /// fingerprint and the parsed virtual-chunk-container policy derive from the exact same bytes.
-    pub async fn open_snapshot_with_config_yaml(
-        backing: Arc<dyn ZarrStore>,
-        snapshot_id: &str,
-        config_yaml: Option<&[u8]>,
-        config: VirtualStoreConfig,
-    ) -> Result<Arc<Self>, VirtualStoreError> {
-        validate_ref_token("snapshot", snapshot_id)?;
-        let snap_key = format!("snapshots/{snapshot_id}");
-        let snap_raw = backing
-            .get_bounded(&snap_key, max_raw_object_bytes(config.max_manifest_bytes))
-            .await?
-            .ok_or(VirtualStoreError::NotFound { key: snap_key })?;
-        let snapshot = parse_snapshot_bytes(&snap_raw, config.max_manifest_bytes)?;
-        if snapshot.snapshot_id != snapshot_id {
-            return Err(fb_err(format!(
-                "expected snapshot {snapshot_id}, found {}",
-                snapshot.snapshot_id
-            )));
-        }
-        let hierarchy = Arc::new(ZarrHierarchy::from_v3_nodes(snapshot.nodes.clone()));
-        let config_fingerprint = Self::config_yaml_fingerprint(config_yaml);
-        let vcc_policy = match config_yaml {
-            Some(cfg_bytes) => {
-                parse_vcc_policy_from_config_yaml(&String::from_utf8_lossy(cfg_bytes))
-            }
-            None => VccPolicy::Unconfigured,
-        };
-        let manifests = Mutex::new(BoundedFifoCache::new(config.max_cached_manifests));
-        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let store = Arc::new(Self {
+    /// Start configuring a store over the repository root `backing` (the store holding
+    /// `refs/`, `snapshots/`, `manifests/` and `chunks/`). Virtual chunk targets are read
+    /// through `backing`'s [`Store::get_external`].
+    pub fn builder(backing: Arc<dyn Store>) -> IcechunkBuilder {
+        IcechunkBuilder {
             backing,
-            snapshot,
-            hierarchy,
-            vcc_policy,
-            config_fingerprint,
-            config,
-            manifests,
-        });
-        Ok(store)
+            version: IcechunkRef::main(),
+            config_yaml: ConfigSource::Fetch,
+            undeclared: UndeclaredContainers::Deny,
+            policy: EndpointPolicy::default(),
+            limits: ReadLimits::default(),
+        }
     }
 
-    /// Resolve `ref_spec` and open the resulting snapshot in one call with
-    /// [`VirtualStoreConfig::default`].
-    pub async fn open(
-        backing: Arc<dyn ZarrStore>,
-        ref_spec: &IcechunkRef,
-    ) -> Result<Arc<Self>, VirtualStoreError> {
-        Self::open_with_config(backing, ref_spec, VirtualStoreConfig::default()).await
+    /// Resolve `version` to a snapshot id without opening the snapshot.
+    ///
+    /// Branches read `refs/branch.<name>/ref.json`, then the first sequence file found with
+    /// [`Store::list_dir`], then a v2 `repo` object. Tags read `refs/tag.<name>/ref.json` (a
+    /// deletion marker makes them [`ErrorKind::NotFound`]), then the `repo` object.
+    pub async fn resolve(
+        backing: &dyn Store,
+        version: &IcechunkRef,
+        limits: &ReadLimits,
+    ) -> Result<SnapshotId, Error> {
+        let max = limits.max_manifest_bytes();
+        let raw_cap = max_raw_object_bytes(max);
+        let from_repo = || async {
+            match get_bounded(backing, "repo", raw_cap).await? {
+                Some(raw) => parse_repo_info_ref(&raw, version, max).map_err(|e| e.or_key("repo")),
+                None => Ok(None),
+            }
+        };
+        match version {
+            IcechunkRef::Snapshot(id) => Ok(id.clone()),
+            IcechunkRef::Tag(name) => {
+                let deleted = format!("refs/tag.{name}/ref.json.deleted");
+                if get_bounded(backing, &deleted, MAX_REF_JSON_BYTES)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::not_found(format!("refs/tag.{name}")));
+                }
+                let key = format!("refs/tag.{name}/ref.json");
+                if let Some(bytes) = get_bounded(backing, &key, MAX_REF_JSON_BYTES).await? {
+                    return parse_ref_json_snapshot(&bytes, &key);
+                }
+                from_repo().await?.ok_or_else(|| Error::not_found(key))
+            }
+            IcechunkRef::Branch(name) => {
+                let ref_json = format!("refs/branch.{name}/ref.json");
+                if let Some(bytes) = get_bounded(backing, &ref_json, MAX_REF_JSON_BYTES).await? {
+                    return parse_ref_json_snapshot(&bytes, &ref_json);
+                }
+                let dir = format!("refs/branch.{name}");
+                let listing = match backing.list_dir(&dir).await {
+                    Ok(listing) => listing,
+                    Err(e) if e.kind() == ErrorKind::Unsupported => None,
+                    Err(e) => return Err(e),
+                };
+                match listing {
+                    Some(mut names) => {
+                        names.sort();
+                        if let Some(first) = names
+                            .into_iter()
+                            .find(|k| k.ends_with(".json") && !k.ends_with(".deleted"))
+                        {
+                            let key = format!("{dir}/{first}");
+                            let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
+                                .await?
+                                .ok_or_else(|| Error::not_found(&key))?;
+                            return parse_ref_json_snapshot(&bytes, &key);
+                        }
+                        from_repo().await?.ok_or_else(|| Error::not_found(dir))
+                    }
+                    None => from_repo().await?.ok_or_else(|| {
+                        Error::unsupported(format!(
+                            "cannot resolve Icechunk branch {name:?}: the store cannot list refs/ and the repository has no v2 repo object; open an explicit snapshot or tag instead"
+                        ))
+                        .with_key(dir)
+                    }),
+                }
+            }
+        }
     }
 
-    /// Like [`Self::open`] with explicit policy configuration.
-    pub async fn open_with_config(
-        backing: Arc<dyn ZarrStore>,
-        ref_spec: &IcechunkRef,
-        config: VirtualStoreConfig,
-    ) -> Result<Arc<Self>, VirtualStoreError> {
-        let snapshot_id = resolve_snapshot_id_with_config(&*backing, ref_spec, &config).await?;
-        Self::open_snapshot_with_config(backing, &snapshot_id, config).await
+    /// The pinned snapshot.
+    pub fn snapshot_id(&self) -> &SnapshotId {
+        &self.snapshot_id
     }
 
-    /// Fingerprint of the `config.yaml` this store was opened with (see
-    /// [`Self::config_yaml_fingerprint`]); useful as part of external cache keys.
-    pub fn config_fingerprint(&self) -> &str {
-        &self.config_fingerprint
+    /// The Zarr hierarchy (groups and arrays) of the pinned snapshot.
+    pub fn hierarchy(&self) -> &ZarrHierarchy {
+        &self.hierarchy
     }
 
-    /// Policy configuration this store was opened with.
-    pub fn config(&self) -> &VirtualStoreConfig {
-        &self.config
-    }
-
-    /// Virtual chunk container URL prefixes declared by the repository's `config.yaml`.
-    pub fn virtual_chunk_container_prefixes(&self) -> &[String] {
-        self.vcc_policy.prefixes()
-    }
-
-    /// Crockford-Base32 id of the pinned snapshot.
-    pub fn snapshot_id(&self) -> &str {
-        &self.snapshot.snapshot_id
-    }
-
-    /// Zarr hierarchy (groups and arrays) of the pinned snapshot.
-    pub fn hierarchy(&self) -> Arc<ZarrHierarchy> {
-        Arc::clone(&self.hierarchy)
-    }
-
-    fn parse_chunk_key(&self, key: &str) -> Option<(String, Vec<u32>)> {
+    /// `(array path, chunk coordinates)` for a chunk key of an array in this snapshot.
+    fn parse_chunk_key(&self, key: &str) -> Option<(&str, &SnapshotNode, Vec<u32>)> {
         let norm = key.trim_matches('/');
-        if norm == "c" {
-            return self
-                .snapshot
-                .array_node_ids
-                .contains_key("")
-                .then(|| (String::new(), Vec::new()));
-        }
-        if let Some(rest) = norm.strip_prefix("c/") {
-            let coords = parse_u32_coords(rest)?;
-            return self
-                .snapshot
-                .array_node_ids
-                .contains_key("")
-                .then_some((String::new(), coords));
-        }
-        if let Some(array_path) = norm.strip_suffix("/c") {
-            return self
-                .snapshot
-                .array_node_ids
-                .contains_key(array_path)
-                .then(|| (array_path.to_string(), Vec::new()));
-        }
-        if let Some((array_path, tail)) = norm.rsplit_once("/c/") {
-            let coords = parse_u32_coords(tail)?;
-            return self
-                .snapshot
-                .array_node_ids
-                .contains_key(array_path)
-                .then(|| (array_path.to_string(), coords));
-        }
-        None
+        let (array_path, tail) = if norm == "c" {
+            ("", None)
+        } else if let Some(rest) = norm.strip_prefix("c/") {
+            ("", Some(rest))
+        } else if let Some(array_path) = norm.strip_suffix("/c") {
+            (array_path, None)
+        } else {
+            let (array_path, tail) = norm.rsplit_once("/c/")?;
+            (array_path, Some(tail))
+        };
+        let coords = match tail {
+            None => Vec::new(),
+            Some(t) => t
+                .split('/')
+                .map(|s| s.parse::<u32>().ok())
+                .collect::<Option<Vec<u32>>>()?,
+        };
+        let (path, node) = self.nodes.get_key_value(array_path)?;
+        matches!(node.data, NodeData::Array { .. }).then_some((path.as_str(), node, coords))
     }
 
-    async fn load_manifest(
-        &self,
-        manifest_id: &str,
-    ) -> Result<Arc<NodeChunkMap>, VirtualStoreError> {
+    async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {
         if let Some(hit) = self
             .manifests
             .lock()
@@ -1036,12 +1173,11 @@ impl IcechunkStore {
             return Ok(hit);
         }
         let mkey = format!("manifests/{manifest_id}");
-        let raw = self
-            .backing
-            .get_bounded(&mkey, max_raw_object_bytes(self.config.max_manifest_bytes))
+        let max = self.limits.max_manifest_bytes();
+        let raw = get_bounded(&*self.backing, &mkey, max_raw_object_bytes(max))
             .await?
-            .ok_or(VirtualStoreError::NotFound { key: mkey })?;
-        let parsed = Arc::new(parse_manifest_bytes(&raw, self.config.max_manifest_bytes)?);
+            .ok_or_else(|| Error::not_found(&mkey))?;
+        let parsed = Arc::new(parse_manifest_bytes(&raw, max).map_err(|e| e.or_key(&mkey))?);
         self.manifests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1049,217 +1185,195 @@ impl IcechunkStore {
         Ok(parsed)
     }
 
-    fn authorize_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        self.vcc_policy.check(uri)?;
-        authorize_endpoint(&self.config, self.backing.is_remote_store(), uri)?;
-        self.backing.check_external_uri(uri)
-    }
-
-    async fn lookup_chunk_ref(
-        &self,
-        key: &str,
-    ) -> Result<Option<DecodedChunkRef>, VirtualStoreError> {
-        let Some((array_path, coords)) = self.parse_chunk_key(key) else {
+    async fn lookup_chunk_ref(&self, key: &str) -> Result<Option<DecodedChunkRef>, Error> {
+        let Some((_, node, coords)) = self.parse_chunk_key(key) else {
             return Ok(None);
         };
-        let Some(&node_id) = self.snapshot.array_node_ids.get(&array_path) else {
+        let NodeData::Array {
+            node_id, manifests, ..
+        } = &node.data
+        else {
             return Ok(None);
         };
-        let Some(mrefs) = self.snapshot.array_manifests.get(&array_path) else {
-            return Ok(None);
-        };
-        for mref in mrefs {
+        for mref in manifests {
             if !mref.contains(&coords) {
                 continue;
             }
             let manifest = self.load_manifest(&mref.manifest_id).await?;
-            if let Some(cref) = manifest.get(&node_id).and_then(|m| m.get(&coords)) {
+            if let Some(cref) = manifest.get(node_id).and_then(|m| m.get(&coords)) {
                 return Ok(Some(cref.clone()));
             }
         }
         Ok(None)
     }
-}
 
-fn parse_u32_coords(tail: &str) -> Option<Vec<u32>> {
-    tail.split('/')
-        .map(|s| s.parse::<u32>().ok())
-        .collect::<Option<Vec<u32>>>()
-}
-
-/// Prefix of the [`ChunkLocation::StoreKey`] values [`IcechunkStore::resolve_chunk`] returns for
-/// native chunks. The remainder is the *logical* chunk key, never a raw `chunks/<id>` address, so
-/// the key can only be redeemed by re-resolving through the snapshot and its manifests.
-const NATIVE_KEY_PREFIX: &str = "__icechunk_native__/";
-
-impl IcechunkStore {
-    fn prepare_read<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> (
-        &'a dyn ZarrStore,
-        &'a str,
-        impl std::future::Future<Output = Result<Option<ChunkTarget>, VirtualStoreError>> + 'a,
-    ) {
-        (self.backing.as_ref(), key, self.resolve_target(key))
+    /// The repository's virtual chunk containers, combined with [`UndeclaredContainers`].
+    fn check_container(&self, uri: &str) -> Result<(), Error> {
+        let allowed = match (&self.vcc, self.undeclared) {
+            (VccPolicy::Declared(prefixes), _) => matches_any(prefixes, uri),
+            (VccPolicy::Undeclared, UndeclaredContainers::Deny) => false,
+            (VccPolicy::Undeclared, UndeclaredContainers::EndpointPolicyOnly) => true,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::Forbidden,
+                "virtual chunk target is outside the repository's declared virtual chunk containers",
+            )
+            .with_key(uri))
+        }
     }
 
-    async fn resolve_target(&self, key: &str) -> Result<Option<ChunkTarget>, VirtualStoreError> {
+    async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
         let norm = key.trim_matches('/');
-        if norm.ends_with("/zarr.json") || norm == "zarr.json" {
-            let node_path = norm.strip_suffix("/zarr.json").unwrap_or("");
-            if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
-                let json = node_to_v3_json(group);
-                return Ok(Some(ChunkTarget::Inline(serde_json::to_vec(&json)?)));
-            }
-            let json = self.snapshot.array_docs.get(node_path);
-            return Ok(json
-                .map(serde_json::to_vec)
-                .transpose()?
-                .map(ChunkTarget::Inline));
+        if norm == "zarr.json" || norm.ends_with("/zarr.json") {
+            let node_path = norm
+                .strip_suffix("zarr.json")
+                .unwrap_or("")
+                .trim_end_matches('/');
+            return Ok(self
+                .nodes
+                .get(node_path)
+                .map(|n| ChunkLocation::Inline(n.zarr_json.clone())));
         }
         let Some(cref) = self.lookup_chunk_ref(key).await? else {
             return Ok(None);
         };
-        let target = match cref {
-            DecodedChunkRef::Inline(b) => ChunkTarget::Inline(b),
+        let range = |offset: u64, length: u64| {
+            ByteRange::new(offset, length).map_err(|_| {
+                Error::invalid_metadata(format!(
+                    "manifest chunk range {offset}+{length} overflows u64"
+                ))
+                .with_key(key)
+            })
+        };
+        Ok(Some(match cref {
+            DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
             DecodedChunkRef::Native {
                 chunk_id,
                 offset,
                 length,
-            } => ChunkTarget::StoreByteRange {
+            } => ChunkLocation::Store {
                 key: format!("chunks/{chunk_id}"),
-                offset,
-                length,
+                range: Some(range(offset, length)?),
             },
             DecodedChunkRef::Virtual {
                 location,
                 offset,
                 length,
-            } => ChunkTarget::ExternalByteRange {
-                uri: location.into(),
-                offset,
-                length,
-            },
-        };
-        Ok(Some(target))
-    }
-}
-
-impl VirtualChunkResolver for IcechunkStore {
-    fn resolve_chunk<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ChunkLocation>, VirtualStoreError>> {
-        Box::pin(async move {
-            let Some(cref) = self.lookup_chunk_ref(key).await? else {
-                return Ok(None);
-            };
-            let loc = match cref {
-                DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
-                DecodedChunkRef::Native { .. } => {
-                    ChunkLocation::StoreKey(format!("{NATIVE_KEY_PREFIX}{key}"))
+            } => {
+                self.check_container(&location)?;
+                ChunkLocation::External {
+                    range: Some(range(offset, length)?),
+                    uri: location,
                 }
-                DecodedChunkRef::Virtual {
-                    location,
-                    offset,
-                    length,
-                } => {
-                    self.authorize_external_uri(&location)?;
-                    ChunkLocation::ByteRange {
-                        uri: location.into(),
-                        offset,
-                        length,
-                    }
-                }
-            };
-            Ok(Some(loc))
-        })
-    }
-}
-
-impl ZarrStore for IcechunkStore {
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-        Box::pin(async move {
-            if let Some(logical) = key.strip_prefix(NATIVE_KEY_PREFIX) {
-                // Only keys minted by `resolve_chunk` are honoured: re-resolve the logical key
-                // through the snapshot instead of trusting caller-supplied chunk ids / offsets.
-                return match self.lookup_chunk_ref(logical).await? {
-                    Some(DecodedChunkRef::Native {
-                        chunk_id,
-                        offset,
-                        length,
-                    }) => {
-                        let target = ChunkTarget::StoreByteRange {
-                            key: format!("chunks/{chunk_id}"),
-                            offset,
-                            length,
-                        };
-                        fetch_target_get(self, self.backing.as_ref(), logical, target).await
-                    }
-                    _ => Ok(None),
-                };
             }
-            self.backing.get(key).await
+        }))
+    }
+}
+
+impl ChunkResolver for IcechunkStore {
+    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
+        Box::pin(self.locate(key))
+    }
+
+    /// Sequential so each manifest is fetched once per batch, then served from the cache.
+    fn resolve_many<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(self.locate(key).await?);
+            }
+            Ok(out)
         })
     }
+}
 
-    crate::impl_resolved_reads!();
+impl VirtualParts for IcechunkStore {
+    fn ctx(&self) -> ReadCtx<'_> {
+        ReadCtx {
+            backing: &*self.backing,
+            origin: self.backing.origin(),
+            policy: &self.policy,
+            limits: &self.limits,
+        }
+    }
+}
 
-    fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
-        Some(self)
+impl Store for IcechunkStore {
+    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+        get_via(self, key, opts)
     }
 
-    fn is_remote_store(&self) -> bool {
-        self.backing.is_remote_store()
+    fn origin(&self) -> Origin {
+        self.backing.origin()
     }
 
-    fn max_chunk_bytes(&self) -> usize {
-        self.config.max_chunk_bytes
+    fn get_ranges<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+        get_ranges_via(self, key, ranges, opts)
     }
 
-    fn check_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        self.authorize_external_uri(uri)
+    fn get_many<'a>(
+        &'a self,
+        keys: &'a [String],
+        concurrency: NonZeroUsize,
+    ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
+        get_many_via(self, keys, concurrency)
+    }
+
+    /// Children of a node in the snapshot: child node names, plus `zarr.json` for the node itself.
+    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+        let norm = prefix.trim_matches('/');
+        let mut names = std::collections::BTreeSet::new();
+        if self.nodes.contains_key(norm) {
+            names.insert("zarr.json".to_string());
+        }
+        for path in self.nodes.keys() {
+            let rest = if norm.is_empty() {
+                Some(path.as_str())
+            } else {
+                path.strip_prefix(norm).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(first) = rest.and_then(|r| r.split('/').next())
+                && !first.is_empty()
+            {
+                names.insert(first.to_string());
+            }
+        }
+        let out: Vec<String> = names.into_iter().collect();
+        Box::pin(async move { Ok(Some(out)) })
+    }
+
+    fn get_external<'a>(
+        &'a self,
+        uri: &'a AuthorizedUri,
+        opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<GetResult>> {
+        match self.check_container(uri.as_str()) {
+            Ok(()) => get_external_via(self, uri, opts),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
     }
 
     fn get_external_ranges<'a>(
         &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
-        Box::pin(async move {
-            self.authorize_external_uri(uri)?;
-            check_external_range_batch(self.config.max_chunk_bytes, uri, ranges)?;
-            self.backing.get_external_ranges(uri, ranges).await
-        })
+        uri: &'a AuthorizedUri,
+        ranges: &'a [ByteRange],
+    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+        match self.check_container(uri.as_str()) {
+            Ok(()) => get_external_ranges_via(self, uri, ranges),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
     }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-        Box::pin(async move {
-            self.authorize_external_uri(uri)?;
-            self.backing.get_external_object(uri, max_bytes).await
-        })
-    }
-}
-
-fn node_to_v3_json(group: &GroupMeta) -> Value {
-    let attrs: Map<String, Value> = group
-        .attributes
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": attrs,
-    })
 }
 
 #[cfg(test)]

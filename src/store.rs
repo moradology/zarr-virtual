@@ -1,458 +1,496 @@
-//! Core async store and virtual chunk resolution traits.
+//! The [`Store`] trait transport authors implement, its request and response types, and the
+//! [`ChunkResolver`] seam virtual stores are built on.
 //!
-//! The crate performs no I/O itself: all bytes arrive through a caller-provided [`ZarrStore`].
-//! On native targets the returned futures are `Send`; on `wasm32` they are relaxed so
-//! single-threaded `fetch`-based stores work unchanged.
+//! The crate performs no I/O itself: all bytes arrive through a caller-provided [`Store`].
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use futures_util::stream::{self, StreamExt};
+use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 
-use crate::config::DEFAULT_MAX_CHUNK_BYTES;
-use crate::error::VirtualStoreError;
-use crate::uri::is_remote_uri;
+use crate::error::{Error, ErrorKind};
+use crate::policy::AuthorizedUri;
 
-/// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
+/// `Send` on native targets; no bound at all on `wasm32`.
+///
+/// Browser transports (`fetch` futures, `JsValue`s) are `!Send`, so on `wasm32` this trait and
+/// [`MaybeSync`] relax to blanket-implemented markers and [`StoreFuture`] drops its `Send`
+/// bound. Code that must compile for both should bound on these markers rather than on `Send`.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSend: Send {}
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: Send + ?Sized> MaybeSend for T {}
-/// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
+/// `Send` on native targets; no bound at all on `wasm32`.
+///
+/// Browser transports (`fetch` futures, `JsValue`s) are `!Send`, so on `wasm32` this trait and
+/// [`MaybeSync`] relax to blanket-implemented markers and [`StoreFuture`] drops its `Send`
+/// bound. Code that must compile for both should bound on these markers rather than on `Send`.
 #[cfg(target_arch = "wasm32")]
 pub trait MaybeSend {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSend for T {}
 
-/// Marker trait requiring `Sync` on native targets and relaxed on single-threaded `wasm32`.
+/// `Sync` on native targets; no bound at all on `wasm32` (see [`MaybeSend`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSync: Sync {}
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: Sync + ?Sized> MaybeSync for T {}
-/// Marker trait requiring `Sync` on native targets and relaxed on single-threaded `wasm32`.
+/// `Sync` on native targets; no bound at all on `wasm32` (see [`MaybeSend`]).
 #[cfg(target_arch = "wasm32")]
 pub trait MaybeSync {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSync for T {}
 
-/// Boxed future type for object-safe async traits (`Send` on native, unconstrained on `wasm32`).
-#[cfg(not(target_arch = "wasm32"))]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// Boxed future type for object-safe async traits (`Send` on native, unconstrained on `wasm32`).
-#[cfg(target_arch = "wasm32")]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
-/// Returns `true` if `uri` is NOT an explicit remote protocol URI (`http(s)://`, `s3://`, `gs://`,
-/// `az://`, `abfs(s)://`, `/vsicurl/http(s)://`, `/vsis3/`, …): that is `file://`, bare
-/// filesystem paths, relative paths, or unknown schemes such as `ftp://`.
+/// Boxed future returned by every [`Store`] and [`ChunkResolver`] method.
 ///
-/// Remote manifests must never resolve targets pointing at local files.
-pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
-    !is_remote_uri(uri)
-}
+/// The future is `Send` on native targets and carries no `Send` bound on `wasm32` (see
+/// [`MaybeSend`]). It resolves to `Result<T, Error>`.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+/// Boxed future returned by every [`Store`] and [`ChunkResolver`] method.
+///
+/// The future is `Send` on native targets and carries no `Send` bound on `wasm32` (see
+/// [`MaybeSend`]). It resolves to `Result<T, Error>`.
+#[cfg(target_arch = "wasm32")]
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a>>;
 
-/// Suffix byte payload paired with the total object size in bytes.
-pub type SuffixWithSize = (Vec<u8>, u64);
-/// Byte range payload paired with an optional object revision validator.
-pub type RangeWithValidator = (Vec<u8>, Option<String>);
-/// Suffix byte payload paired with total object size and an optional object revision validator.
-pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
-
-/// Resolved backing location of a logical Zarr chunk key (or shard object).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChunkLocation {
-    /// Normal Zarr store key relative to the store root.
-    StoreKey(String),
-    /// Inline bytes embedded directly inside a manifest (`base64:` / small literal strings).
-    Inline(Vec<u8>),
-    /// Byte slice `[offset .. offset + length)` inside an external URI or local path.
-    ByteRange {
-        /// Interned target URI.
-        uri: Arc<str>,
-        /// Start offset in bytes.
-        offset: u64,
-        /// Length in bytes.
-        length: u64,
-    },
-    /// Entire external object (`[uri]` reference in Kerchunk v1).
-    WholeObject {
-        /// Interned target URI.
-        uri: Arc<str>,
-    },
-}
-
-/// Async resolver translating logical Zarr keys (e.g. `"temp/0.0"` or `"0/c/0/0"`) into
-/// [`ChunkLocation`]s.
-pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
-    /// Resolve one logical key. `Ok(None)` means the chunk is absent (a hole / fill value).
-    fn resolve_chunk<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ChunkLocation>, VirtualStoreError>>;
-
-    /// Batch resolution hook allowing stores (e.g. Icechunk) to deduplicate manifest reads across
-    /// all keys in a single window fetch. Results are returned in `keys` order.
-    fn resolve_chunks<'a>(
-        &'a self,
-        keys: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, VirtualStoreError>> {
-        Box::pin(async move {
-            let fetched: Vec<Result<(usize, Option<ChunkLocation>), VirtualStoreError>> =
-                stream::iter(0..keys.len())
-                    .map(|slot| async move {
-                        let loc = self.resolve_chunk(&keys[slot]).await?;
-                        Ok((slot, loc))
-                    })
-                    .buffer_unordered(16)
-                    .collect()
-                    .await;
-            let mut out = vec![None; keys.len()];
-            for item in fetched {
-                let (slot, loc) = item?;
-                out[slot] = loc;
-            }
-            Ok(out)
-        })
-    }
-}
-
-/// Return `offset + len`, or an [`VirtualStoreError::InvalidRange`] error for `key`.
-pub(crate) fn checked_range_end(
-    key: &str,
+/// A non-empty or empty byte span `[offset, offset + len)` whose end is guaranteed to fit in a
+/// `u64`.
+///
+/// ```
+/// use zarr_virtual::{ByteRange, ErrorKind};
+///
+/// let r = ByteRange::new(10, 5).unwrap();
+/// assert_eq!((r.offset(), r.len(), r.end()), (10, 5, 15));
+/// assert_eq!(ByteRange::new(u64::MAX, 1).unwrap_err().kind(), ErrorKind::InvalidInput);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ByteRange {
     offset: u64,
     len: u64,
-) -> Result<u64, VirtualStoreError> {
-    offset
-        .checked_add(len)
-        .ok_or_else(|| VirtualStoreError::InvalidRange {
-            chunk_key: key.to_string(),
-            detail: format!("range {offset}+{len} overflows u64"),
+}
+
+impl ByteRange {
+    /// A range of `len` bytes starting at `offset`; [`ErrorKind::InvalidInput`] if
+    /// `offset + len` overflows `u64`.
+    pub fn new(offset: u64, len: u64) -> Result<Self, Error> {
+        if offset.checked_add(len).is_none() {
+            return Err(Error::invalid_input(format!(
+                "byte range {offset}+{len} overflows u64"
+            )));
+        }
+        Ok(Self { offset, len })
+    }
+
+    /// The half-open range `[start, end)`; [`ErrorKind::InvalidInput`] if `start > end`.
+    pub fn from_bounds(start: u64, end: u64) -> Result<Self, Error> {
+        if start > end {
+            return Err(Error::invalid_input(format!(
+                "byte range {start}..{end} is reversed"
+            )));
+        }
+        Ok(Self {
+            offset: start,
+            len: end - start,
         })
-}
-
-fn checked_spans(key: &str, ranges: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, VirtualStoreError> {
-    let mut spans = Vec::with_capacity(ranges.len());
-    for &(offset, len) in ranges {
-        spans.push((offset, checked_range_end(key, offset, len)?));
     }
-    Ok(spans)
-}
 
-async fn fetch_spans_buffered<'a, F>(
-    spans: Vec<(u64, u64)>,
-    fetch: F,
-) -> Result<Vec<Option<Vec<u8>>>, VirtualStoreError>
-where
-    F: FnMut((u64, u64)) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>>,
-{
-    const DEFAULT_RANGE_CONCURRENCY: usize = 4;
-    let len = spans.len();
-    let mut results = stream::iter(spans)
-        .map(fetch)
-        .buffered(DEFAULT_RANGE_CONCURRENCY);
-    let mut out = Vec::with_capacity(len);
-    while let Some(res) = results.next().await {
-        out.push(res?);
+    /// First byte of the range.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
-    Ok(out)
+
+    /// Number of bytes in the range.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the range covers zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// One past the last byte of the range.
+    pub fn end(&self) -> u64 {
+        // Cannot overflow: checked at construction.
+        self.offset + self.len
+    }
 }
 
-/// Suffix slice returned by [`ZarrStore::get_shard_index_tail`], covering `[start..total_size)`
-/// where the last `index_bytes` hold the encoded shard index and any leading bytes are
-/// speculatively fetched shard payload bytes, paired with an optional object revision validator
-/// (e.g. HTTP `ETag`) captured atomically with the index.
-#[derive(Debug, Clone)]
-pub struct ShardIndexTail {
-    /// Raw tail bytes.
-    pub raw: Vec<u8>,
-    /// Absolute offset of `raw[0]` within the object.
-    pub start: u64,
-    /// Total object size in bytes.
-    pub total_size: u64,
-    /// Optional revision validator.
+/// Which bytes of an object a [`Store::get`] should return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GetRange {
+    /// Exactly the bytes of the range. A range that extends past the end of the object is an
+    /// [`ErrorKind::InvalidInput`] error, never a short read.
+    Bounded(ByteRange),
+    /// The last `n` bytes, or the whole object when it is shorter. The response must report
+    /// [`GetResult::total_size`]. `Suffix(0)` is a size probe.
+    Suffix(u64),
+}
+
+/// Options for one [`Store::get`] request.
+///
+/// ```
+/// use zarr_virtual::{ByteRange, GetOptions, GetRange};
+///
+/// let opts = GetOptions::default()
+///     .with_range(GetRange::Bounded(ByteRange::new(0, 16).unwrap()))
+///     .with_if_match("\"etag-1\"")
+///     .with_max_bytes(1 << 20);
+/// assert_eq!(opts.if_match, Some("\"etag-1\""));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GetOptions<'a> {
+    /// The bytes to return; `None` reads the whole object.
+    pub range: Option<GetRange>,
+    /// Revision validator (for example an HTTP `ETag`) the object must still match. On mismatch
+    /// a store returns [`ErrorKind::SourceChanged`]. Stores that cannot check validators ignore
+    /// it.
+    pub if_match: Option<&'a str>,
+    /// Upper bound on the bytes the response may carry. A store should refuse early (for example
+    /// from `Content-Length`) or abort the transfer once it is exceeded, returning
+    /// [`ErrorKind::LimitExceeded`]; virtual stores check it again on what comes back.
+    pub max_bytes: Option<u64>,
+}
+
+impl<'a> GetOptions<'a> {
+    /// Set [`Self::range`].
+    #[must_use]
+    pub fn with_range(mut self, range: GetRange) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    /// Set [`Self::if_match`].
+    #[must_use]
+    pub fn with_if_match(mut self, validator: &'a str) -> Self {
+        self.if_match = Some(validator);
+        self
+    }
+
+    /// Set [`Self::max_bytes`].
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+}
+
+/// The response to a [`Store::get`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GetResult {
+    /// The requested bytes.
+    pub bytes: Bytes,
+    /// Total size of the object, when the store knows it. Required for [`GetRange::Suffix`]
+    /// reads.
+    pub total_size: Option<u64>,
+    /// Revision validator (for example an HTTP `ETag`) captured with the bytes, for later
+    /// [`GetOptions::if_match`] reads.
     pub validator: Option<String>,
 }
 
-/// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
+impl GetResult {
+    /// A result carrying `bytes`, with no size or validator.
+    pub fn new(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            total_size: None,
+            validator: None,
+        }
+    }
+
+    /// Set [`Self::total_size`].
+    #[must_use]
+    pub fn with_total_size(mut self, total_size: u64) -> Self {
+        self.total_size = Some(total_size);
+        self
+    }
+
+    /// Set [`Self::validator`].
+    #[must_use]
+    pub fn with_validator(mut self, validator: impl Into<String>) -> Self {
+        self.validator = Some(validator.into());
+        self
+    }
+}
+
+/// Where a store's data comes from, which decides what its manifests may point at.
 ///
-/// This crate does not own HTTP/S3/GCS/Azure transport: callers implement this trait over their
-/// own client (`fetch` in the browser, `reqwest`, an object-store SDK, the filesystem, …), or use
-/// [`MemoryStore`](crate::MemoryStore) for tests. Only [`Self::get`] is required.
-pub trait ZarrStore: MaybeSend + MaybeSync {
-    /// Fetch raw bytes at `key` (relative to the store root, forward-slash separated, no leading
-    /// `/`). Returns `Ok(None)` when the key does not exist.
-    fn get<'a>(&'a self, key: &'a str)
-    -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>>;
+/// A [`Remote`](Self::Remote) store never resolves targets to local paths, `file://` URIs, or
+/// unknown schemes, whatever the [`EndpointPolicy`](crate::EndpointPolicy) says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// Local data (a filesystem, an in-memory store). Manifests may name local paths, subject
+    /// to [`LocalTargets`](crate::LocalTargets).
+    Local,
+    /// Network data (HTTP, an object store).
+    Remote,
+}
 
-    /// Fetch raw bytes for an already-resolved [`ChunkLocation::StoreKey`] without re-running
-    /// [`VirtualChunkResolver`] lookup.
+/// Minimal async read-only object store: the one trait transport authors implement.
+///
+/// Only [`get`](Self::get) and [`origin`](Self::origin) are required. Keys are relative to the
+/// store root, forward-slash separated, without a leading `/`. Override the provided methods to
+/// coalesce ranges, list directories, or serve external (virtual chunk) targets.
+pub trait Store: MaybeSend + MaybeSync {
+    /// Read `key`, honouring [`GetOptions`]. `Ok(None)` means the object does not exist.
+    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>>;
+
+    /// Whether this store's data is local or remote. Network transports return
+    /// [`Origin::Remote`]; there is deliberately no default.
+    fn origin(&self) -> Origin;
+
+    /// Read several ranges of `key`, in caller order. `Ok(None)` means the object does not exist.
     ///
-    /// Default delegates to [`Self::get`]; virtual wrappers override this to read directly from
-    /// their backing store so `A -> StoreKey("B")` does not re-resolve `B` through the manifest.
-    fn get_resolved_store_key<'a>(
+    /// [`GetOptions::range`] is ignored; `if_match` and `max_bytes` apply to every range. The
+    /// default issues one bounded [`get`](Self::get) per range (four at a time); remote backends
+    /// override it to coalesce adjacent ranges into fewer requests.
+    fn get_ranges<'a>(
         &'a self,
         key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-        self.get(key)
-    }
-
-    /// Fetch half-open byte range `[start..end)` of `key`. Default falls back to `get(key)` and
-    /// slices.
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
         Box::pin(async move {
-            let Some(all) = self.get(key).await? else {
-                return Ok(None);
-            };
-            let s = usize::try_from(start).unwrap_or(all.len());
-            let e = usize::try_from(end).unwrap_or(all.len());
-            if s > e || e > all.len() {
-                return Err(VirtualStoreError::Io {
-                    key: key.to_string(),
-                    message: format!("range {start}..{end} out of bounds for len {}", all.len()),
-                });
+            let results: Vec<Option<GetResult>> = stream::iter(ranges.iter().copied())
+                .map(|r| self.get(key, opts.with_range(GetRange::Bounded(r))))
+                .buffered(4)
+                .try_collect()
+                .await?;
+            let mut out = Vec::with_capacity(results.len());
+            for (res, r) in results.into_iter().zip(ranges) {
+                let Some(res) = res else { return Ok(None) };
+                out.push(check_len(key, res.bytes, r.len())?);
             }
-            Ok(Some(all[s..e].to_vec()))
+            Ok(Some(out))
         })
     }
 
-    /// Fetch byte range `[start..end)` of `key`, optionally returning an object revision
-    /// validator captured alongside the bytes. Default delegates to [`Self::get_range`].
-    fn get_range_with_validator<'a>(
+    /// Read whole objects for `keys`, in caller order, at most `concurrency` at a time. Missing
+    /// keys are `None`.
+    ///
+    /// Virtual stores override this to resolve every key in one batch, coalesce external ranges
+    /// per target, and enforce the same limits and policies as [`get`](Self::get).
+    fn get_many<'a>(
         &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, VirtualStoreError>> {
-        Box::pin(async move { Ok(self.get_range(key, start, end).await?.map(|b| (b, None))) })
-    }
-
-    /// Fetch byte range `[start..end)` of `key`, verifying that the backing object still matches
-    /// `validator` when supported and returning [`VirtualStoreError::SourceChanged`] on mismatch.
-    fn get_range_validated<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-        _validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-        self.get_range(key, start, end)
-    }
-
-    /// Return the byte length of `key`, or `Ok(None)` if missing.
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, VirtualStoreError>> {
-        Box::pin(async move { Ok(self.get(key).await?.map(|b| b.len() as u64)) })
-    }
-
-    /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
-    /// round-trip when supported (e.g. HTTP `Range: bytes=-N` + `Content-Range`).
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, VirtualStoreError>> {
+        keys: &'a [String],
+        concurrency: NonZeroUsize,
+    ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
         Box::pin(async move {
-            let Some(total_size) = self.size(key).await? else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(suffix_bytes);
-            let Some(raw) = self.get_range(key, start, total_size).await? else {
-                return Ok(None);
-            };
-            Ok(Some((raw, total_size)))
+            // Index rather than iterate `keys` so the future stays `Send` (rust-lang/rust#102211).
+            stream::iter(0..keys.len())
+                .map(|i| async move {
+                    let res = self.get(&keys[i], GetOptions::default()).await?;
+                    Ok::<_, Error>(res.map(|r| r.bytes))
+                })
+                .buffered(concurrency.get())
+                .try_collect()
+                .await
         })
     }
 
-    /// Like [`Self::get_suffix_with_size`] with an optional revision validator.
-    fn get_suffix_with_size_and_validator<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, VirtualStoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .get_suffix_with_size(key, suffix_bytes)
-                .await?
-                .map(|(raw, total_size)| (raw, total_size, None)))
-        })
-    }
-
-    /// Fetch the trailing shard index (`index_bytes`) of a sharded Zarr chunk together with an
-    /// optional validator captured atomically with it. The hint arguments let remote backends
-    /// speculatively over-fetch payload bytes; the default fetches exactly `index_bytes`.
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        _demanded_chunks: usize,
-        _total_inner_chunks: usize,
-        _uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, VirtualStoreError>> {
-        Box::pin(async move {
-            let Some((raw, total_size, validator)) = self
-                .get_suffix_with_size_and_validator(key, index_bytes)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(raw.len() as u64);
-            Ok(Some(ShardIndexTail {
-                raw,
-                start,
-                total_size,
-                validator,
-            }))
-        })
-    }
-
-    /// Fetch multiple `(offset, length)` byte ranges from a single store `key` in caller order.
-    /// Remote backends override this to coalesce adjacent reads into fewer requests.
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
-        Box::pin(async move {
-            let spans = checked_spans(key, ranges)?;
-            fetch_spans_buffered(spans, |(offset, end)| self.get_range(key, offset, end)).await
-        })
-    }
-
-    /// Validator-aware variant of [`Self::get_ranges_for_key`].
-    fn get_ranges_for_key_validated<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
-        let Some(val) = validator else {
-            return self.get_ranges_for_key(key, ranges);
-        };
-        Box::pin(async move {
-            let spans = checked_spans(key, ranges)?;
-            fetch_spans_buffered(spans, |(offset, end)| {
-                self.get_range_validated(key, offset, end, Some(val))
-            })
-            .await
-        })
-    }
-
-    /// List immediate child directory/node names under `prefix` (empty string `""` for the store
-    /// root). Returns `Ok(None)` when the backend does not support directory listing.
-    fn list_dir<'a>(
-        &'a self,
-        _prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, VirtualStoreError>> {
+    /// Names of the immediate children (objects and sub-directories) under `prefix` (`""` for
+    /// the root), sorted. `Ok(None)` when the store cannot list.
+    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+        let _ = prefix;
         Box::pin(async { Ok(None) })
     }
 
-    /// List object names (relative to `prefix`, sorted lexicographically, capped at `max_keys`)
-    /// including leaf objects (used for Icechunk branch resolution under `refs/branch.<name>/`).
-    /// Returns `Ok(None)` when unsupported.
-    fn list_prefix_objects<'a>(
-        &'a self,
-        _prefix: &'a str,
-        _max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, VirtualStoreError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Optional resolver for virtual stores (Kerchunk, Icechunk) translating logical chunk keys
-    /// to inline bytes, store keys, or external byte ranges.
-    fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
-        None
-    }
-
-    /// Fetch `key` but fail with [`VirtualStoreError::CapExceeded`] when the object is larger than
-    /// `max_bytes`.
+    /// Read an external target that a manifest resolved to and the
+    /// [`EndpointPolicy`](crate::EndpointPolicy) authorized. `Ok(None)` means the object does not
+    /// exist.
     ///
-    /// Used for Icechunk snapshot / manifest / repo objects and whole-object virtual reads, so a
-    /// hostile repository cannot make the reader buffer arbitrarily large objects. The default
-    /// implementation fetches with [`Self::get`] and checks afterwards; network adapters should
-    /// override it to refuse early (e.g. from `Content-Length`) or abort the transfer once more
-    /// than `max_bytes` have arrived.
-    fn get_bounded<'a>(
+    /// The default refuses with [`ErrorKind::Unsupported`]. Network adapters must still check
+    /// the *resolved* address of every connection with
+    /// [`is_private_network_addr`](crate::policy::is_private_network_addr) and authorize each
+    /// redirect hop with [`EndpointPolicy::authorize_redirect`](crate::EndpointPolicy::authorize_redirect)
+    /// (or not follow redirects).
+    fn get_external<'a>(
         &'a self,
-        key: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
+        uri: &'a AuthorizedUri,
+        opts: GetOptions<'a>,
+    ) -> StoreFuture<'a, Option<GetResult>> {
+        let _ = opts;
         Box::pin(async move {
-            match self.get(key).await? {
-                Some(bytes) if bytes.len() > max_bytes => Err(VirtualStoreError::CapExceeded {
-                    kind: "object_bytes",
-                    computed: bytes.len(),
-                    cap: max_bytes,
-                }),
-                other => Ok(other),
-            }
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "this store does not read external targets",
+            )
+            .with_key(uri.as_str()))
         })
     }
 
-    /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.). Remote stores
-    /// refuse manifest targets that resolve to local files.
-    ///
-    /// Adapters over a network transport should return `true`: the default `false` means "local
-    /// origin", under which manifests may name local paths.
-    fn is_remote_store(&self) -> bool {
-        false
-    }
-
-    /// Maximum bytes accepted for a single virtual chunk read or whole-object fetch.
-    fn max_chunk_bytes(&self) -> usize {
-        DEFAULT_MAX_CHUNK_BYTES
-    }
-
-    /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
-    ///
-    /// The default applies [`crate::policy::check_origin`]: empty targets and control characters
-    /// are refused, and remote stores refuse local / non-remote targets. Config-aware stores
-    /// ([`KerchunkStore`](crate::KerchunkStore), [`IcechunkStore`](crate::IcechunkStore)) layer
-    /// [`crate::policy::authorize_endpoint`] on top. Adapters that follow HTTP redirects must
-    /// authorize each hop (see [`crate::policy::authorize_redirect`]).
-    fn check_external_uri(&self, uri: &str) -> Result<(), VirtualStoreError> {
-        crate::policy::check_origin(self.is_remote_store(), uri)
-    }
-
-    /// Fetch multiple `(offset, length)` byte ranges from an external `uri` in caller order.
+    /// Read several ranges of an authorized external target, in caller order. The default issues
+    /// one bounded [`get_external`](Self::get_external) per range.
     fn get_external_ranges<'a>(
         &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, VirtualStoreError>> {
+        uri: &'a AuthorizedUri,
+        ranges: &'a [ByteRange],
+    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
         Box::pin(async move {
-            self.check_external_uri(uri)?;
             let mut out = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = checked_range_end(uri, offset, len)?;
-                out.push(self.get_range(uri, offset, end).await?);
+            for r in ranges {
+                let opts = GetOptions::default().with_range(GetRange::Bounded(*r));
+                let Some(res) = self.get_external(uri, opts).await? else {
+                    return Ok(None);
+                };
+                out.push(check_len(uri.as_str(), res.bytes, r.len())?);
             }
-            Ok(out)
+            Ok(Some(out))
         })
     }
+}
 
-    /// Fetch an entire external object `uri` up to `max_bytes`.
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-        Box::pin(async move {
-            self.check_external_uri(uri)?;
-            match self.get_bounded(uri, max_bytes).await {
-                Err(VirtualStoreError::CapExceeded { computed, cap, .. }) => {
-                    Err(VirtualStoreError::ChunkTooLarge {
-                        chunk_key: uri.to_string(),
-                        bytes: computed,
-                        cap,
-                    })
-                }
-                other => other,
+/// Reject a bounded read whose payload is not exactly `expected` bytes long.
+pub(crate) fn check_len(key: &str, bytes: Bytes, expected: u64) -> Result<Bytes, Error> {
+    if bytes.len() as u64 != expected {
+        return Err(Error::new(
+            ErrorKind::Backend,
+            format!(
+                "store returned {} bytes for a {expected}-byte range",
+                bytes.len()
+            ),
+        )
+        .with_key(key));
+    }
+    Ok(bytes)
+}
+
+macro_rules! forward_store {
+    ($($ty:ty),+) => {$(
+        impl<T: Store + ?Sized> Store for $ty {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+                opts: GetOptions<'a>,
+            ) -> StoreFuture<'a, Option<GetResult>> {
+                (**self).get(key, opts)
             }
+            fn origin(&self) -> Origin {
+                (**self).origin()
+            }
+            fn get_ranges<'a>(
+                &'a self,
+                key: &'a str,
+                ranges: &'a [ByteRange],
+                opts: GetOptions<'a>,
+            ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+                (**self).get_ranges(key, ranges, opts)
+            }
+            fn get_many<'a>(
+                &'a self,
+                keys: &'a [String],
+                concurrency: NonZeroUsize,
+            ) -> StoreFuture<'a, Vec<Option<Bytes>>> {
+                (**self).get_many(keys, concurrency)
+            }
+            fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+                (**self).list_dir(prefix)
+            }
+            fn get_external<'a>(
+                &'a self,
+                uri: &'a AuthorizedUri,
+                opts: GetOptions<'a>,
+            ) -> StoreFuture<'a, Option<GetResult>> {
+                (**self).get_external(uri, opts)
+            }
+            fn get_external_ranges<'a>(
+                &'a self,
+                uri: &'a AuthorizedUri,
+                ranges: &'a [ByteRange],
+            ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
+                (**self).get_external_ranges(uri, ranges)
+            }
+        }
+    )+};
+}
+
+forward_store!(&T, Box<T>, Arc<T>);
+
+/// Resolved location of a logical Zarr key (a chunk, a shard, or a metadata document).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChunkLocation {
+    /// Bytes embedded in the manifest itself.
+    Inline(Bytes),
+    /// An object in the backing store. `range: None` is the whole object, and a missing object
+    /// is a hole (`Ok(None)`). `range: Some` is a slice the manifest vouches for, so a missing
+    /// object is an error.
+    Store {
+        /// Backing-store key.
+        key: String,
+        /// Slice of the object, or `None` for all of it.
+        range: Option<ByteRange>,
+    },
+    /// An external target (URL or path), read through [`Store::get_external`] once the
+    /// [`EndpointPolicy`](crate::EndpointPolicy) authorizes it. A missing object is an error.
+    External {
+        /// Target URI exactly as the manifest resolved it.
+        uri: Arc<str>,
+        /// Slice of the target, or `None` for all of it.
+        range: Option<ByteRange>,
+    },
+}
+
+/// Async resolver translating logical Zarr keys (`"temp/0.0"`, `"elev/c/0/0"`,
+/// `"zarr.json"`) into [`ChunkLocation`]s.
+pub trait ChunkResolver: MaybeSend + MaybeSync {
+    /// Resolve one key. `Ok(None)` always means "no such key": a chunk hole, to be filled with
+    /// the array's fill value.
+    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>>;
+
+    /// Resolve several keys, in caller order. Override to deduplicate work across a batch (for
+    /// example one manifest fetch for many chunks).
+    fn resolve_many<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
+        Box::pin(async move {
+            stream::iter(0..keys.len())
+                .map(|i| self.resolve(&keys[i]))
+                .buffered(16)
+                .try_collect()
+                .await
         })
+    }
+}
+
+impl<T: ChunkResolver + ?Sized> ChunkResolver for Arc<T> {
+    fn resolve<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<ChunkLocation>> {
+        (**self).resolve(key)
+    }
+    fn resolve_many<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> StoreFuture<'a, Vec<Option<ChunkLocation>>> {
+        (**self).resolve_many(keys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_range_rejects_overflow_and_reversal() {
+        assert!(ByteRange::new(u64::MAX - 1, 1).is_ok());
+        assert_eq!(
+            ByteRange::new(u64::MAX, 1).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            ByteRange::from_bounds(5, 4).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let r = ByteRange::from_bounds(4, 9).unwrap();
+        assert_eq!(
+            (r.offset(), r.len(), r.end(), r.is_empty()),
+            (4, 5, 9, false)
+        );
     }
 }

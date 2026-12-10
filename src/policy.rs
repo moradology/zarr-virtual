@@ -1,131 +1,274 @@
-//! Endpoint authorization for external (virtual) chunk targets.
+//! Endpoint authorization for external (virtual chunk) targets.
 //!
 //! The crate performs no I/O, so it cannot see DNS answers or HTTP redirects. What it *can* do is
-//! classify every target a manifest resolves to and refuse the obviously dangerous ones before any
-//! backend read is issued:
+//! classify every target a manifest resolves to and refuse the dangerous ones before any backend
+//! read is issued. One [`EndpointPolicy`] does this for every store, and the only way to obtain
+//! the [`AuthorizedUri`] that [`Store::get_external`](crate::Store::get_external) requires is
+//! [`EndpointPolicy::authorize`]: skipping the check does not compile.
 //!
-//! - **Origin.** A store whose origin is remote (an `http(s)://` / object-store manifest, or a
-//!   backend whose [`ZarrStore::is_remote_store`](crate::ZarrStore::is_remote_store) is `true`)
-//!   never resolves targets to local paths, `file://`, or unknown schemes.
-//! - **Allowlist.** [`VirtualStoreConfig::allowed_url_prefixes`] restricts targets to explicit
-//!   prefixes matched at a clean boundary. A match is an explicit authorization.
-//! - **Private networks.** Without an allowlist match, and unless
-//!   [`VirtualStoreConfig::deny_private_network_targets`] is turned off, remote targets naming a
-//!   loopback / private / link-local / CGNAT / multicast / unspecified IP literal, `localhost`, or
-//!   a cloud metadata hostname are refused.
-//! - **Filesystem roots.** Local targets must be free of `..` segments, control characters and
-//!   percent-encoded separators, and must sit under
-//!   [`VirtualStoreConfig::local_target_roots`] when configured.
+//! - **Origin.** A store whose [`Origin`] is [`Remote`](Origin::Remote) never resolves targets
+//!   to local paths, `file://`, or unknown schemes.
+//! - **Remote targets** ([`RemoteTargets`]): by default ([`PublicOnly`](RemoteTargets::PublicOnly))
+//!   a target naming a loopback / private / link-local / CGNAT / multicast / unspecified IP
+//!   literal (in any IPv4 spelling a WHATWG URL parser accepts), `localhost`, or a cloud metadata
+//!   hostname is refused. [`Prefixes`](RemoteTargets::Prefixes) is an explicit allowlist matched
+//!   at clean boundaries; a match authorizes the endpoint even if it is private.
+//! - **Local targets** ([`LocalTargets`]): refused by default. When allowed, they must be free of
+//!   `..` segments, control characters and percent-encoded separators, and may be confined to
+//!   filesystem roots.
 //!
 //! Adapters that perform network I/O remain responsible for what only they can observe: validate
 //! the *resolved* address of every connection with [`is_private_network_addr`] (DNS rebinding),
-//! and either disable redirect following or authorize every hop with [`authorize_redirect`].
+//! and either disable redirect following or authorize every hop with
+//! [`EndpointPolicy::authorize_redirect`].
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
-use crate::config::VirtualStoreConfig;
-use crate::error::VirtualStoreError;
+use crate::error::Error;
+use crate::store::Origin;
 use crate::text::has_encoded_traversal_or_control;
 use crate::uri::{UriSchemeClass, classify_uri_scheme, is_remote_uri};
-use crate::virtual_store::is_allowed_by_prefixes;
 
-fn forbidden(uri: &str) -> VirtualStoreError {
-    VirtualStoreError::Forbidden(uri.to_string())
+fn has_control(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x1f || b == 0x7f)
 }
 
-fn has_control(uri: &str) -> bool {
-    uri.bytes().any(|b| b <= 0x1f || b == 0x7f)
-}
-
-/// Minimal origin check shared by every store, independent of any [`VirtualStoreConfig`]:
-/// rejects empty targets and control characters, and (when `remote_origin`) any target that is
-/// not an explicit remote URI.
+/// A validated URL (or path) prefix for allowlists.
 ///
-/// This is what the default [`ZarrStore::check_external_uri`](crate::ZarrStore::check_external_uri)
-/// applies.
-pub fn check_origin(remote_origin: bool, uri: &str) -> Result<(), VirtualStoreError> {
-    if uri.trim().is_empty() || has_control(uri) {
-        return Err(forbidden(uri));
-    }
-    if remote_origin && !is_remote_uri(uri) {
-        return Err(forbidden(uri));
-    }
-    Ok(())
-}
-
-/// Authorize an external target `uri` resolved from an untrusted manifest.
-///
-/// `remote_origin` states whether the manifest (or its backing store) came from a non-local
-/// origin. See the [module documentation](self) for the full rule set. Returns
-/// [`VirtualStoreError::Forbidden`] on refusal; never performs I/O.
+/// Matching is boundary-aware: `s3://bucket` matches `s3://bucket/a.nc` but never
+/// `s3://bucket-other/a.nc`, and targets with control characters, `..` segments, backslashes, or
+/// percent-encoded traversal never match.
 ///
 /// ```
-/// use zarr_virtual::{VirtualStoreConfig, policy::authorize_endpoint};
+/// use zarr_virtual::UrlPrefix;
 ///
-/// let cfg = VirtualStoreConfig::default();
-/// assert!(authorize_endpoint(&cfg, true, "https://data.example.com/a.nc").is_ok());
-/// assert!(authorize_endpoint(&cfg, true, "/etc/passwd").is_err());
-/// assert!(authorize_endpoint(&cfg, true, "http://169.254.169.254/latest/meta-data").is_err());
-/// assert!(authorize_endpoint(&cfg, false, "../../etc/passwd").is_err());
+/// let p = UrlPrefix::new("s3://bucket").unwrap();
+/// assert!(p.matches("s3://bucket/a.nc"));
+/// assert!(!p.matches("s3://bucket-other/a.nc"));
+/// assert!(!p.matches("s3://bucket/%2e%2e/secret"));
+/// assert!(UrlPrefix::new("").is_err());
 /// ```
-pub fn authorize_endpoint(
-    config: &VirtualStoreConfig,
-    remote_origin: bool,
-    uri: &str,
-) -> Result<(), VirtualStoreError> {
-    check_origin(remote_origin, uri)?;
-    if is_remote_uri(uri) {
-        if let Some(prefixes) = &config.allowed_url_prefixes {
-            // An explicit allowlist match is an explicit authorization of that endpoint.
-            return if is_allowed_by_prefixes(prefixes, uri) {
-                Ok(())
-            } else {
-                Err(forbidden(uri))
-            };
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UrlPrefix(String);
+
+impl UrlPrefix {
+    /// Validate `prefix`: non-empty after trimming, with no control characters.
+    pub fn new(prefix: impl Into<String>) -> Result<Self, Error> {
+        let prefix = prefix.into();
+        if prefix.trim().is_empty() || has_control(&prefix) {
+            return Err(Error::invalid_input(format!(
+                "invalid URL prefix {prefix:?}: must be non-empty without control characters"
+            )));
         }
-        if config.deny_private_network_targets && targets_private_network(uri) {
-            return Err(forbidden(uri));
-        }
-        return Ok(());
+        Ok(Self(prefix))
     }
 
-    // Local (or unknown-scheme) target, reachable only from a local origin.
-    if let Some(prefixes) = &config.allowed_url_prefixes
-        && !is_allowed_by_prefixes(prefixes, uri)
-    {
-        return Err(forbidden(uri));
+    /// The prefix text.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    if has_encoded_traversal_or_control(uri, false) {
-        return Err(forbidden(uri));
+
+    /// Whether `uri` lies under this prefix at a clean boundary (exact match, the prefix ends
+    /// with `/`, or the next character of `uri` is `/`, `?` or `#`).
+    pub fn matches(&self, uri: &str) -> bool {
+        uri_prefix_matches(&self.0, uri)
     }
-    if let Some(roots) = &config.local_target_roots {
-        let path = strip_file_scheme(uri);
-        if !roots.iter().any(|root| local_root_contains(root, path)) {
-            return Err(forbidden(uri));
-        }
-    }
-    Ok(())
 }
 
-/// Authorize an HTTP redirect from `from_uri` to `to_uri` for an adapter that follows redirects.
-///
-/// The redirect target is treated as remote-origin (it may never land on a local path), must pass
-/// [`authorize_endpoint`], and may not downgrade `https` to `http`.
-pub fn authorize_redirect(
-    config: &VirtualStoreConfig,
-    from_uri: &str,
-    to_uri: &str,
-) -> Result<(), VirtualStoreError> {
-    authorize_endpoint(config, true, to_uri)?;
-    let lower_from = from_uri.trim().to_ascii_lowercase();
-    let lower_to = to_uri.trim().to_ascii_lowercase();
-    let from_https =
-        lower_from.starts_with("https://") || lower_from.starts_with("/vsicurl/https://");
-    let to_http = lower_to.starts_with("http://") || lower_to.starts_with("/vsicurl/http://");
-    if from_https && to_http {
-        return Err(forbidden(to_uri));
+impl fmt::Display for UrlPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
-    Ok(())
+}
+
+impl std::str::FromStr for UrlPrefix {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::new(s)
+    }
+}
+
+/// Boundary-aware allowlist prefix match (see [`UrlPrefix::matches`]).
+fn uri_prefix_matches(prefix: &str, uri: &str) -> bool {
+    if prefix.is_empty() || has_control(uri) {
+        return false;
+    }
+    let is_http = uri.starts_with("http://") || uri.starts_with("https://");
+    let inspect = if is_http {
+        uri.split(['?', '#']).next().unwrap_or(uri)
+    } else {
+        uri
+    };
+    if has_encoded_traversal_or_control(inspect, true) {
+        return false;
+    }
+    match uri.strip_prefix(prefix) {
+        Some(rest) => {
+            rest.is_empty()
+                || prefix.ends_with('/')
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn matches_any(prefixes: &[UrlPrefix], uri: &str) -> bool {
+    prefixes.iter().any(|p| p.matches(uri))
+}
+
+/// Which remote (`http(s)://`, object-store, `/vsi*`) targets a manifest may name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RemoteTargets {
+    /// Any remote target except private-network endpoints (the default).
+    #[default]
+    PublicOnly,
+    /// Any remote target, including private-network endpoints.
+    Unrestricted,
+    /// Only targets under one of these prefixes. A match authorizes the endpoint even when it is
+    /// private; an empty list refuses every remote target.
+    Prefixes(Vec<UrlPrefix>),
+}
+
+/// Which local targets (paths, `file://`, unknown schemes) a manifest read from a
+/// [`Origin::Local`] store may name. Remote-origin stores never reach local targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalTargets {
+    /// No local target (the default).
+    #[default]
+    Forbidden,
+    /// Any traversal-free local path.
+    AnyPath,
+    /// Traversal-free paths under one of these filesystem roots, matched at component
+    /// boundaries (`/data` contains `/data/a.nc` but not `/database`).
+    Under(Vec<String>),
+}
+
+/// Proof that a target passed an [`EndpointPolicy`]. Only [`EndpointPolicy::authorize`] and
+/// [`EndpointPolicy::authorize_redirect`] create one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuthorizedUri(Arc<str>);
+
+impl AuthorizedUri {
+    /// The authorized target.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AuthorizedUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The one rule set every store applies to external targets (see the [module docs](self)).
+///
+/// The default is [`RemoteTargets::PublicOnly`] with [`LocalTargets::Forbidden`].
+///
+/// ```
+/// use zarr_virtual::{EndpointPolicy, LocalTargets, Origin, RemoteTargets, UrlPrefix};
+///
+/// let policy = EndpointPolicy::default();
+/// assert!(policy.authorize(Origin::Remote, "https://data.example.com/a.nc").is_ok());
+/// assert!(policy.authorize(Origin::Remote, "/etc/passwd").is_err());
+/// assert!(policy.authorize(Origin::Remote, "http://169.254.169.254/latest/meta-data").is_err());
+/// assert!(policy.authorize(Origin::Local, "/data/a.nc").is_err()); // local targets: opt in
+///
+/// let policy = EndpointPolicy::default()
+///     .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/").unwrap()]))
+///     .local_targets(LocalTargets::Under(vec!["/data".into()]));
+/// assert!(policy.authorize(Origin::Local, "/data/a.nc").is_ok());
+/// assert!(policy.authorize(Origin::Local, "s3://other/a.nc").is_err());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointPolicy {
+    remote: RemoteTargets,
+    local: LocalTargets,
+}
+
+impl EndpointPolicy {
+    /// Replace the remote-target rule.
+    #[must_use]
+    pub fn remote_targets(mut self, targets: RemoteTargets) -> Self {
+        self.remote = targets;
+        self
+    }
+
+    /// Replace the local-target rule.
+    #[must_use]
+    pub fn local_targets(mut self, targets: LocalTargets) -> Self {
+        self.local = targets;
+        self
+    }
+
+    /// The remote-target rule.
+    pub fn remote(&self) -> &RemoteTargets {
+        &self.remote
+    }
+
+    /// The local-target rule.
+    pub fn local(&self) -> &LocalTargets {
+        &self.local
+    }
+
+    /// Authorize `uri`, resolved from a manifest read through a store of the given `origin`.
+    /// Returns [`ErrorKind::Forbidden`](crate::ErrorKind::Forbidden) on refusal; never performs
+    /// I/O.
+    pub fn authorize(&self, origin: Origin, uri: &str) -> Result<AuthorizedUri, Error> {
+        if uri.trim().is_empty() || has_control(uri) {
+            return Err(Error::forbidden(uri));
+        }
+        let allowed = if is_remote_uri(uri) {
+            match &self.remote {
+                RemoteTargets::Prefixes(prefixes) => matches_any(prefixes, uri),
+                RemoteTargets::PublicOnly => !targets_private_network(uri),
+                RemoteTargets::Unrestricted => true,
+            }
+        } else {
+            origin == Origin::Local
+                && !has_encoded_traversal_or_control(uri, false)
+                && match &self.local {
+                    LocalTargets::Forbidden => false,
+                    LocalTargets::AnyPath => true,
+                    LocalTargets::Under(roots) => {
+                        let path = strip_file_scheme(uri);
+                        roots.iter().any(|root| local_root_contains(root, path))
+                    }
+                }
+        };
+        if allowed {
+            Ok(AuthorizedUri(Arc::from(uri)))
+        } else {
+            Err(Error::forbidden(uri))
+        }
+    }
+
+    /// Authorize an HTTP redirect from `from` to `to` for an adapter that follows redirects.
+    ///
+    /// The target is treated as remote-origin (it may never land on a local path), must pass
+    /// [`Self::authorize`], and may not downgrade `https` to `http`.
+    pub fn authorize_redirect(
+        &self,
+        from: &AuthorizedUri,
+        to: &str,
+    ) -> Result<AuthorizedUri, Error> {
+        let authorized = self.authorize(Origin::Remote, to)?;
+        let lower_from = from.as_str().trim().to_ascii_lowercase();
+        let lower_to = to.trim().to_ascii_lowercase();
+        let from_https =
+            lower_from.starts_with("https://") || lower_from.starts_with("/vsicurl/https://");
+        let to_http = lower_to.starts_with("http://") || lower_to.starts_with("/vsicurl/http://");
+        if from_https && to_http {
+            return Err(Error::forbidden(to));
+        }
+        Ok(authorized)
+    }
 }
 
 /// Filesystem-component containment: `path` equals `root` or lies beneath it. Unlike URI prefix
@@ -178,7 +321,7 @@ fn http_host(uri: &str) -> Option<String> {
 /// Whether `uri` is an HTTP(S) URI whose host names a non-public endpoint: a private-network IP
 /// literal (see [`is_private_network_addr`]), `localhost` / `*.localhost`, or a well-known cloud
 /// metadata hostname. Object-store URIs (`s3://bucket`) name buckets, not hosts, and return `false`.
-pub fn targets_private_network(uri: &str) -> bool {
+fn targets_private_network(uri: &str) -> bool {
     let Some(host) = http_host(uri) else {
         return false;
     };
@@ -321,20 +464,38 @@ pub fn is_private_network_addr(addr: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    fn allow(prefixes: &[&str]) -> RemoteTargets {
+        RemoteTargets::Prefixes(
+            prefixes
+                .iter()
+                .map(|p| UrlPrefix::new(*p).unwrap())
+                .collect(),
+        )
+    }
+
+    fn any_local() -> EndpointPolicy {
+        EndpointPolicy::default().local_targets(LocalTargets::AnyPath)
+    }
+
     #[test]
-    fn origin_check_rejects_control_and_remote_to_local() {
-        assert!(check_origin(false, "").is_err());
-        assert!(check_origin(false, "a\nb").is_err());
-        assert!(check_origin(true, "/etc/passwd").is_err());
-        assert!(check_origin(true, "file:///etc/passwd").is_err());
-        assert!(check_origin(true, "ftp://x/y").is_err());
-        assert!(check_origin(true, "s3://bucket/k").is_ok());
-        assert!(check_origin(false, "/data/a.nc").is_ok());
+    fn origin_rules_reject_control_and_remote_to_local() {
+        let p = any_local();
+        assert!(p.authorize(Origin::Local, "").is_err());
+        assert!(p.authorize(Origin::Local, "a\nb").is_err());
+        assert!(p.authorize(Origin::Remote, "/etc/passwd").is_err());
+        assert!(p.authorize(Origin::Remote, "file:///etc/passwd").is_err());
+        assert!(p.authorize(Origin::Remote, "ftp://x/y").is_err());
+        assert!(p.authorize(Origin::Remote, "s3://bucket/k").is_ok());
+        assert!(p.authorize(Origin::Local, "/data/a.nc").is_ok());
+        assert_eq!(
+            p.authorize(Origin::Local, "/data/a.nc").unwrap().as_str(),
+            "/data/a.nc"
+        );
     }
 
     #[test]
     fn private_network_hosts_are_denied_by_default() {
-        let cfg = VirtualStoreConfig::default();
+        let p = any_local();
         for uri in [
             "http://127.0.0.1/x",
             "http://127.1/x",
@@ -357,9 +518,11 @@ mod tests {
             "http://user:pw@127.0.0.1/x",
             "http://metadata.google.internal/computeMetadata/v1/",
             "/vsicurl/http://127.0.0.1/x",
+            "http://%6c%6f%63%61%6c%68%6f%73%74/x",
+            "http://metadata%2egoogle%2einternal/",
         ] {
-            assert!(authorize_endpoint(&cfg, true, uri).is_err(), "{uri}");
-            assert!(authorize_endpoint(&cfg, false, uri).is_err(), "{uri}");
+            assert!(p.authorize(Origin::Remote, uri).is_err(), "{uri}");
+            assert!(p.authorize(Origin::Local, uri).is_err(), "{uri}");
         }
         for uri in [
             "https://data.example.com/a.nc",
@@ -368,44 +531,105 @@ mod tests {
             "s3://localhost/key",
             "https://127.example.com/x",
         ] {
-            assert!(authorize_endpoint(&cfg, true, uri).is_ok(), "{uri}");
+            assert!(p.authorize(Origin::Remote, uri).is_ok(), "{uri}");
         }
     }
 
     #[test]
-    fn explicit_allowlist_or_opt_out_permits_private_hosts() {
-        let cfg =
-            VirtualStoreConfig::default().with_allowed_url_prefixes(["http://127.0.0.1:9000/"]);
-        assert!(authorize_endpoint(&cfg, true, "http://127.0.0.1:9000/a").is_ok());
-        assert!(authorize_endpoint(&cfg, true, "http://127.0.0.1:9001/a").is_err());
-        let cfg = VirtualStoreConfig::default().with_deny_private_network_targets(false);
-        assert!(authorize_endpoint(&cfg, true, "http://127.0.0.1/a").is_ok());
+    fn explicit_allowlist_or_unrestricted_permits_private_hosts() {
+        let p = EndpointPolicy::default().remote_targets(allow(&["http://127.0.0.1:9000/"]));
+        assert!(
+            p.authorize(Origin::Remote, "http://127.0.0.1:9000/a")
+                .is_ok()
+        );
+        assert!(
+            p.authorize(Origin::Remote, "http://127.0.0.1:9001/a")
+                .is_err()
+        );
+        assert!(
+            p.authorize(Origin::Remote, "https://data.example.com/a")
+                .is_err()
+        );
+        let p = EndpointPolicy::default().remote_targets(RemoteTargets::Unrestricted);
+        assert!(p.authorize(Origin::Remote, "http://127.0.0.1/a").is_ok());
+        let p = EndpointPolicy::default().remote_targets(RemoteTargets::Prefixes(Vec::new()));
+        assert!(
+            p.authorize(Origin::Remote, "https://data.example.com/a")
+                .is_err()
+        );
     }
 
     #[test]
-    fn local_targets_are_confined() {
-        let cfg = VirtualStoreConfig::default();
-        assert!(authorize_endpoint(&cfg, false, "../../etc/passwd").is_err());
-        assert!(authorize_endpoint(&cfg, false, "/data/%2e%2e/etc").is_err());
-        assert!(authorize_endpoint(&cfg, false, "data/a.nc").is_ok());
-        let cfg = VirtualStoreConfig::default().with_local_target_roots(["/data/"]);
-        assert!(authorize_endpoint(&cfg, false, "/data/a.nc").is_ok());
-        assert!(authorize_endpoint(&cfg, false, "file:///data/a.nc").is_ok());
-        assert!(authorize_endpoint(&cfg, false, "/etc/passwd").is_err());
-        assert!(authorize_endpoint(&cfg, false, "file:///etc/passwd").is_err());
-        assert!(authorize_endpoint(&cfg, false, "/database/x").is_err());
+    fn local_targets_are_forbidden_by_default_and_confined_when_allowed() {
+        let p = EndpointPolicy::default();
+        assert!(p.authorize(Origin::Local, "data/a.nc").is_err());
+        let p = any_local();
+        assert!(p.authorize(Origin::Local, "../../etc/passwd").is_err());
+        assert!(p.authorize(Origin::Local, "/data/%2e%2e/etc").is_err());
+        assert!(p.authorize(Origin::Local, "data/a.nc").is_ok());
+        let p = EndpointPolicy::default().local_targets(LocalTargets::Under(vec!["/data/".into()]));
+        assert!(p.authorize(Origin::Local, "/data/a.nc").is_ok());
+        assert!(p.authorize(Origin::Local, "file:///data/a.nc").is_ok());
+        assert!(p.authorize(Origin::Local, "/etc/passwd").is_err());
+        assert!(p.authorize(Origin::Local, "file:///etc/passwd").is_err());
+        assert!(p.authorize(Origin::Local, "/database/x").is_err());
+        // `?` and `#` are filename characters, not boundaries, for local roots.
+        let p = EndpointPolicy::default().local_targets(LocalTargets::Under(vec!["/data".into()]));
+        assert!(p.authorize(Origin::Local, "/data?x/secret").is_err());
+        assert!(p.authorize(Origin::Local, "/data#x/secret").is_err());
+        assert!(p.authorize(Origin::Local, "/data/ok").is_ok());
+        // Remote allowlists never authorize local paths, and vice versa.
+        let p = EndpointPolicy::default()
+            .remote_targets(allow(&["/data"]))
+            .local_targets(LocalTargets::Forbidden);
+        assert!(p.authorize(Origin::Local, "/data/a.nc").is_err());
     }
 
     #[test]
     fn redirects_are_authorized_per_hop() {
-        let cfg = VirtualStoreConfig::default();
-        let from = "https://data.example.com/a";
-        assert!(authorize_redirect(&cfg, from, "https://cdn.example.com/a").is_ok());
-        assert!(authorize_redirect(&cfg, from, "http://cdn.example.com/a").is_err());
-        assert!(authorize_redirect(&cfg, from, "http://169.254.169.254/").is_err());
-        assert!(authorize_redirect(&cfg, from, "file:///etc/passwd").is_err());
-        let cfg = cfg.with_allowed_url_prefixes(["https://data.example.com/"]);
-        assert!(authorize_redirect(&cfg, from, "https://evil.example.net/a").is_err());
+        let p = EndpointPolicy::default();
+        let from = p
+            .authorize(Origin::Remote, "https://data.example.com/a")
+            .unwrap();
+        assert!(
+            p.authorize_redirect(&from, "https://cdn.example.com/a")
+                .is_ok()
+        );
+        assert!(
+            p.authorize_redirect(&from, "http://cdn.example.com/a")
+                .is_err()
+        );
+        assert!(
+            p.authorize_redirect(&from, "http://169.254.169.254/")
+                .is_err()
+        );
+        assert!(p.authorize_redirect(&from, "file:///etc/passwd").is_err());
+        let p = p.remote_targets(allow(&["https://data.example.com/"]));
+        assert!(
+            p.authorize_redirect(&from, "https://evil.example.net/a")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prefix_matching_enforces_boundaries_and_rejects_traversal() {
+        let m = |p: &str, u: &str| UrlPrefix::new(p).unwrap().matches(u);
+        assert!(m("s3://bucket", "s3://bucket"));
+        assert!(m("s3://bucket", "s3://bucket/a.nc"));
+        assert!(m("s3://bucket/", "s3://bucket/a.nc"));
+        assert!(m("https://h/data", "https://h/data?x=1"));
+        assert!(m("https://h/data", "https://h/data#f"));
+        assert!(!m("s3://bucket", "s3://bucket-other/a.nc"));
+        assert!(!m("s3://bucket/data", "s3://bucket/database/a.nc"));
+        assert!(!m("s3://bucket/", "s3://bucket/../other/a.nc"));
+        assert!(!m("s3://bucket/", "s3://bucket/%2e%2e/other"));
+        assert!(!m("s3://bucket/", "s3://bucket/%252e%252e/other"));
+        assert!(!m("s3://bucket/", "s3://bucket/a%2fb"));
+        assert!(!m("s3://bucket/", "s3://bucket/a\\b"));
+        assert!(!m("s3://bucket/", "s3://bucket/a\nb"));
+        assert!(m("https://h/d/", "https://h/d/a.nc?sig=%2e%2e"));
+        assert!(UrlPrefix::new("   ").is_err());
+        assert!(UrlPrefix::new("s3://b\n").is_err());
     }
 
     #[test]

@@ -1,10 +1,18 @@
 use super::*;
-use crate::config::VirtualStoreConfig;
-use crate::hierarchy::MemoryStore;
-use crate::virtual_store::fetch_chunk_payloads;
+use crate::error::ErrorKind;
+use crate::memory::MemoryStore;
+use crate::policy::{LocalTargets, RemoteTargets, UrlPrefix};
+use crate::store::GetRange;
+use crate::testutil::{Call, RecordingStore, br, get, get_many, run};
 
-fn run_async<F: std::future::Future>(fut: F) -> F::Output {
-    futures_executor::block_on(fut)
+fn parse(
+    inner: MemoryStore,
+    manifest_uri: &str,
+    json: &[u8],
+) -> Result<KerchunkStore<MemoryStore>, Error> {
+    KerchunkStore::builder(inner)
+        .manifest_uri(manifest_uri)
+        .parse(json)
 }
 
 #[test]
@@ -22,9 +30,10 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_reads_chunk_byt
     nc_blob.extend_from_slice(&c0);
     nc_blob.extend_from_slice(&c1);
 
-    let mut backing = MemoryStore::new();
-    backing.insert("https://cdn.example/data/granule.nc", nc_blob);
-    backing.insert("https://cdn.example/refs/whole.bin", c3.clone());
+    let mut mem = MemoryStore::new();
+    mem.insert("https://cdn.example/data/granule.nc", nc_blob);
+    mem.insert("https://cdn.example/refs/whole.bin", c3.clone());
+    let backing = RecordingStore::new(mem, Origin::Remote);
 
     let c2_b64 = format!(
         "base64:{}",
@@ -51,34 +60,56 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_reads_chunk_byt
     });
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
 
-    let kstore = KerchunkStore::from_json_bytes(
-        backing,
-        "https://cdn.example/refs/manifest.json?sig=abc",
-        &manifest_bytes,
-    )
-    .unwrap();
+    let kstore = KerchunkStore::builder(backing)
+        .manifest_uri("https://cdn.example/refs/manifest.json?sig=abc")
+        .endpoints(EndpointPolicy::default())
+        .parse(&manifest_bytes)
+        .unwrap();
+    assert_eq!(kstore.origin(), Origin::Remote);
+    assert_eq!(kstore.ref_count(), 7);
 
     // Both temp/0.0 and temp/0.1 resolved the same URI and share a single Arc<str>.
     assert_eq!(kstore.unique_external_uris(), 2);
-    let loc0 = run_async(kstore.resolve_chunk("temp/0.0"))
-        .unwrap()
-        .unwrap();
-    let loc1 = run_async(kstore.resolve_chunk("temp/0.1"))
-        .unwrap()
-        .unwrap();
+    let loc0 = run(kstore.resolve("temp/0.0")).unwrap().unwrap();
+    let loc1 = run(kstore.resolve("temp/0.1")).unwrap().unwrap();
     match (loc0, loc1) {
-        (ChunkLocation::ByteRange { uri: u0, .. }, ChunkLocation::ByteRange { uri: u1, .. }) => {
+        (
+            ChunkLocation::External {
+                uri: u0,
+                range: Some(r0),
+            },
+            ChunkLocation::External {
+                uri: u1,
+                range: Some(r1),
+            },
+        ) => {
             assert_eq!(u0.as_ref(), "https://cdn.example/data/granule.nc");
             assert!(Arc::ptr_eq(&u0, &u1), "external URIs must be interned");
+            assert_eq!((r0, r1), (br(0, 16), br(16, 16)));
         }
         other => panic!("unexpected locations: {other:?}"),
     }
+    // The relative whole-object target resolved against the manifest URI (query dropped).
+    assert_eq!(
+        run(kstore.resolve("temp/1.1")).unwrap(),
+        Some(ChunkLocation::External {
+            uri: Arc::from("https://cdn.example/refs/whole.bin"),
+            range: None,
+        })
+    );
+    assert_eq!(
+        run(kstore.resolve("temp/1.0")).unwrap(),
+        Some(ChunkLocation::Inline(Bytes::from(c2.clone())))
+    );
+    assert!(matches!(kstore.meta, MetaMode::InlineV2(_)));
 
-    // Open via both direct open_hierarchy() and standard ZarrHierarchy::open()!
-    let h_fast = run_async(kstore.open_hierarchy()).unwrap();
-    let h_open = run_async(ZarrHierarchy::open(&kstore)).unwrap();
+    // Open via both direct open_hierarchy() and the generic ZarrHierarchy::open(): neither touches
+    // the backend (all metadata is inline; `.zmetadata` is synthesized).
+    let h_fast = run(kstore.open_hierarchy()).unwrap();
+    let h_open = run(ZarrHierarchy::open(&kstore, kstore.limits())).unwrap();
     assert_eq!(h_fast.array("temp").unwrap().shape, vec![4, 4]);
     assert_eq!(h_open.array("temp").unwrap().shape, vec![4, 4]);
+    assert_eq!(kstore.inner().call_count(), 0);
 
     let meta = h_fast.array("temp").unwrap();
     assert_eq!(meta.chunk_key.key(&[0, 1]), "0.1");
@@ -87,105 +118,133 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_reads_chunk_byt
 
     // Every kind of reference resolves to the exact bytes: byte-range, byte-range, inline
     // base64, and whole-object (relative `./whole.bin` resolved against the manifest URI).
-    let keys: Vec<String> = ["temp/0.0", "temp/0.1", "temp/1.0", "temp/1.1"]
-        .iter()
-        .map(|k| (*k).to_string())
-        .collect();
-    let payloads = run_async(fetch_chunk_payloads(&kstore, &keys, false, 4)).unwrap();
+    let payloads = get_many(&kstore, &["temp/0.0", "temp/0.1", "temp/1.0", "temp/1.1"]).unwrap();
     assert_eq!(payloads[0].as_deref(), Some(c0.as_slice()));
     assert_eq!(payloads[1].as_deref(), Some(c1.as_slice()));
     assert_eq!(payloads[2].as_deref(), Some(c2.as_slice()));
     assert_eq!(payloads[3].as_deref(), Some(c3.as_slice()));
-    assert_eq!(run_async(kstore.get("temp/0.1")).unwrap().unwrap(), c1);
+    // The two granule ranges were coalesced into one external range read; the inline chunk cost
+    // nothing.
+    let mut calls = kstore.inner().take_calls();
+    calls.sort_by(|a, b| a.target().cmp(b.target()));
+    assert_eq!(
+        calls,
+        vec![
+            Call::ExternalRanges(
+                "https://cdn.example/data/granule.nc".into(),
+                vec![br(0, 16), br(16, 16)]
+            ),
+            Call::External("https://cdn.example/refs/whole.bin".into(), None),
+        ]
+    );
+    assert_eq!(get(&kstore, "temp/0.1").unwrap().unwrap(), c1);
+    // A key the manifest does not list is a hole.
+    assert_eq!(get(&kstore, "temp/9.9").unwrap(), None);
 }
 
 #[test]
 fn kerchunk_rejects_bad_version_unknown_template_and_preserves_local_ssrf_path() {
     let bad_ver = br#"{"version":2,"refs":{}}"#;
-    let err = KerchunkStore::from_json_bytes(
-        MemoryStore::new(),
-        "https://example.com/refs.json",
-        bad_ver,
-    )
-    .err()
-    .unwrap();
-    assert!(matches!(err, VirtualStoreError::UnsupportedVersion(2)));
+    let err = parse(MemoryStore::new(), "https://example.com/refs.json", bad_ver).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
 
     let bad_tmpl = br#"{"version":1,"refs":{"a/0.0":["{{nope}}/x.nc",0,4]}}"#;
-    let err = KerchunkStore::from_json_bytes(
+    let err = parse(
         MemoryStore::new(),
         "https://example.com/refs.json",
         bad_tmpl,
     )
-    .err()
-    .unwrap();
-    assert!(matches!(err, VirtualStoreError::BadField { .. }), "{err}");
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
 
     // Absolute local path must NOT be turned into https://example.com/etc/passwd!
     let ssrf = br#"{"version":1,"refs":{"a/0.0":["/etc/passwd",0,16]}}"#;
-    let ks = KerchunkStore::from_json_bytes(
-        MemoryStore::new(),
-        "https://example.com/dir/refs.json",
-        ssrf,
-    )
-    .unwrap();
-    let loc = run_async(ks.resolve_chunk("a/0.0")).unwrap().unwrap();
+    let mut mem = MemoryStore::new();
+    mem.insert("/etc/passwd", b"root:x:0:0:root:/root".to_vec());
+    let ks = KerchunkStore::builder(RecordingStore::new(mem, Origin::Local))
+        .manifest_uri("https://example.com/dir/refs.json")
+        .parse(ssrf)
+        .unwrap();
+    let loc = run(ks.resolve("a/0.0")).unwrap().unwrap();
     assert!(matches!(
         loc,
-        ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "/etc/passwd"
+        ChunkLocation::External { ref uri, range: Some(r) } if uri.as_ref() == "/etc/passwd" && r == br(0, 16)
     ));
+    // ...and the preserved local path is refused for this remote manifest.
+    assert_eq!(get(&ks, "a/0.0").unwrap_err().kind(), ErrorKind::Forbidden);
+    assert_eq!(ks.inner().call_count(), 0);
 }
 
 #[test]
-fn kerchunk_allowlist_comes_from_config_and_blocks_other_targets() {
-    let mut backing = MemoryStore::new();
-    backing.insert("https://ok.example/a.bin", vec![1u8, 2, 3, 4]);
-    backing.insert("https://evil.example/a.bin", vec![9u8, 9, 9, 9]);
+fn kerchunk_allowlist_comes_from_policy_and_blocks_other_targets() {
+    let mut mem = MemoryStore::new();
+    mem.insert("https://ok.example/a.bin", vec![1u8, 2, 3, 4]);
+    mem.insert("https://evil.example/a.bin", vec![9u8, 9, 9, 9]);
     let manifest = br#"{"version":1,"refs":{
         "a/0":["https://ok.example/a.bin",0,4],
         "a/1":["https://evil.example/a.bin",0,4],
         "a/2":["https://ok.example/a.bin"]}}"#;
-    let cfg = VirtualStoreConfig::default().with_allowed_url_prefixes(["https://ok.example/"]);
-    let ks = KerchunkStore::from_json_bytes_with_config(
-        backing,
-        "https://ok.example/refs.json",
-        manifest,
-        cfg,
-    )
-    .unwrap();
-    assert_eq!(run_async(ks.get("a/0")).unwrap().unwrap(), vec![1, 2, 3, 4]);
-    assert_eq!(run_async(ks.get("a/2")).unwrap().unwrap(), vec![1, 2, 3, 4]);
-    assert!(matches!(
-        run_async(ks.get("a/1")),
-        Err(VirtualStoreError::Forbidden(_))
-    ));
+    let policy = EndpointPolicy::default().remote_targets(RemoteTargets::Prefixes(vec![
+        UrlPrefix::new("https://ok.example/").unwrap(),
+    ]));
+    let ks = KerchunkStore::builder(RecordingStore::new(mem, Origin::Remote))
+        .manifest_uri("https://ok.example/refs.json")
+        .endpoints(policy.clone())
+        .parse(manifest)
+        .unwrap();
+    assert_eq!(ks.policy(), &policy);
+    assert_eq!(get(&ks, "a/0").unwrap().unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(get(&ks, "a/2").unwrap().unwrap(), vec![1, 2, 3, 4]);
+    ks.inner().take_calls();
+    assert_eq!(get(&ks, "a/1").unwrap_err().kind(), ErrorKind::Forbidden);
+    assert_eq!(
+        get_many(&ks, &["a/0", "a/1"]).unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(ks.inner().call_count(), 0, "denied reads hit the backend");
 }
 
 #[test]
-fn kerchunk_manifest_cap_and_chunk_cap_come_from_config() {
+fn kerchunk_manifest_cap_and_chunk_cap_come_from_limits() {
     let manifest = br#"{"version":1,"refs":{"a/0":["https://x.example/a.bin",0,64]}}"#;
-    let tiny = VirtualStoreConfig::default().with_max_kerchunk_manifest_bytes(8);
-    assert!(matches!(
-        KerchunkStore::from_json_bytes_with_config(
-            MemoryStore::new(),
-            "https://x.example/r.json",
-            manifest,
-            tiny
-        ),
-        Err(VirtualStoreError::CapExceeded { .. })
-    ));
-    let small_chunks = VirtualStoreConfig::default().with_max_chunk_bytes(32);
-    let ks = KerchunkStore::from_json_bytes_with_config(
-        MemoryStore::new(),
-        "https://x.example/r.json",
-        manifest,
-        small_chunks,
-    )
-    .unwrap();
-    assert!(matches!(
-        run_async(ks.get("a/0")),
-        Err(VirtualStoreError::ChunkTooLarge { cap: 32, .. })
-    ));
+    let tiny = ReadLimits::default().with_max_kerchunk_manifest_bytes(8);
+    let err = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri("https://x.example/r.json")
+        .limits(tiny)
+        .parse(manifest)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    // At the cap exactly, the manifest parses.
+    let exact = ReadLimits::default().with_max_kerchunk_manifest_bytes(manifest.len());
+    assert!(
+        KerchunkStore::builder(MemoryStore::new())
+            .limits(exact)
+            .parse(manifest)
+            .is_ok()
+    );
+
+    let mut mem = MemoryStore::new();
+    mem.insert("https://x.example/a.bin", vec![0u8; 64]);
+    let small_chunks = ReadLimits::default().with_max_chunk_bytes(32);
+    let ks = KerchunkStore::builder(RecordingStore::new(mem, Origin::Remote))
+        .manifest_uri("https://x.example/r.json")
+        .limits(small_chunks)
+        .parse(manifest)
+        .unwrap();
+    assert_eq!(ks.limits().max_chunk_bytes(), 32);
+    assert_eq!(
+        get(&ks, "a/0").unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        get_many(&ks, &["a/0"]).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        ks.inner().call_count(),
+        0,
+        "the cap is checked before reading"
+    );
 }
 
 #[test]
@@ -195,37 +254,60 @@ fn kerchunk_lists_directories_and_synthesizes_consolidated_metadata() {
         "g/.zgroup":{"zarr_format":2},
         "g/v/.zarray":"{\"zarr_format\":2,\"shape\":[1],\"chunks\":[1],\"dtype\":\"|u1\",\"compressor\":null}",
         "g/v/0":"base64:AQ=="}}"#;
-    let ks = KerchunkStore::from_json_bytes(MemoryStore::new(), "refs.json", manifest).unwrap();
+    let ks = parse(MemoryStore::new(), "refs.json", manifest).unwrap();
     assert_eq!(ks.ref_count(), 4);
     assert_eq!(ks.version(), ZarrVersion::V2);
+    assert_eq!(run(ks.list_dir("")).unwrap().unwrap(), vec![".zgroup", "g"]);
     assert_eq!(
-        run_async(ks.list_dir("")).unwrap().unwrap(),
-        vec![".zgroup", "g"]
-    );
-    assert_eq!(
-        run_async(ks.list_dir("g")).unwrap().unwrap(),
+        run(ks.list_dir("g")).unwrap().unwrap(),
         vec![".zgroup", "v"]
     );
-    let consolidated = run_async(ks.get(".zmetadata")).unwrap().unwrap();
-    let h = ZarrHierarchy::open_v2_consolidated_from_bytes(&consolidated).unwrap();
+    assert_eq!(
+        run(ks.list_dir("/g/")).unwrap().unwrap(),
+        vec![".zgroup", "v"]
+    );
+    // A manifest is a complete listing: unknown prefixes are empty, not unlistable.
+    assert_eq!(
+        run(ks.list_dir("nope")).unwrap(),
+        Some(Vec::<String>::new())
+    );
+
+    let consolidated = get(&ks, ".zmetadata").unwrap().unwrap();
+    let mut mem = MemoryStore::new();
+    mem.insert(".zmetadata", consolidated);
+    let h = run(ZarrHierarchy::open(&mem, &ReadLimits::default())).unwrap();
+    assert_eq!(h.discovery(), crate::hierarchy::Discovery::Consolidated);
     assert_eq!(h.array("g/v").unwrap().shape, vec![1]);
-    assert_eq!(run_async(ks.get("g/v/0")).unwrap().unwrap(), vec![1]);
+    assert!(h.group("g").is_some());
+    assert_eq!(
+        run(ks.open_hierarchy())
+            .unwrap()
+            .array("g/v")
+            .unwrap()
+            .shape,
+        vec![1]
+    );
+    assert_eq!(get(&ks, "g/v/0").unwrap().unwrap(), vec![1]);
 }
 
 #[test]
 fn kerchunk_rejects_malformed_references() {
-    let cases: [&[u8]; 6] = [
+    let cases: [&[u8]; 8] = [
         br#"{"refs":{}}"#,
         br#"{"version":1}"#,
         br#"{"version":1,"refs":{"a":["u",1]}}"#,
         br#"{"version":1,"refs":{"a":["u",-1,2]}}"#,
         br#"{"version":1,"refs":{"a":"base64:!!!"}}"#,
         br#"{"version":1,"refs":{"a":["{{unclosed",0,1]}}"#,
+        br#"{"version":"1","refs":{}}"#,
+        br#"{"version":1,"refs":{"a":["u",18446744073709551615,1]}}"#,
     ];
     for bytes in cases {
-        assert!(
-            KerchunkStore::from_json_bytes(MemoryStore::new(), "m.json", bytes).is_err(),
-            "{}",
+        let err = parse(MemoryStore::new(), "m.json", bytes).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidMetadata,
+            "{}: {err}",
             String::from_utf8_lossy(bytes)
         );
     }
@@ -253,8 +335,104 @@ fn relative_targets_resolve_against_manifest_location() {
         resolve_target_uri("https://h.example/m.json", "s3://b/k").unwrap(),
         "s3://b/k"
     );
-    assert!(resolve_target_uri("m.json", "  ").is_err());
+    assert_eq!(
+        resolve_target_uri("m.json", "  ").unwrap_err().kind(),
+        ErrorKind::InvalidMetadata
+    );
     assert!(is_kerchunk_json_path("https://h/refs.json?sig=1"));
     assert!(!is_kerchunk_json_path("https://h/a/zarr.json"));
     assert!(!is_kerchunk_json_path("https://h/a.zarr"));
+}
+
+#[test]
+fn local_manifest_relative_targets_need_an_explicit_local_policy() {
+    let manifest = br#"{"version":1,"refs":{
+        "a/0":["./x.bin",1,2],
+        "a/1":["x.bin"]}}"#;
+    let mut mem = MemoryStore::new();
+    mem.insert("data/x.bin", vec![1u8, 2, 3, 4]);
+
+    // Default policy: local targets are forbidden, before any backend read.
+    let ks = KerchunkStore::builder(RecordingStore::new(mem.clone(), Origin::Local))
+        .manifest_uri("data/m.json")
+        .endpoints(EndpointPolicy::default())
+        .parse(manifest)
+        .unwrap();
+    assert_eq!(ks.origin(), Origin::Local);
+    assert_eq!(
+        run(ks.resolve("a/0")).unwrap(),
+        Some(ChunkLocation::External {
+            uri: Arc::from("data/x.bin"),
+            range: Some(br(1, 2)),
+        })
+    );
+    for key in ["a/0", "a/1"] {
+        assert_eq!(get(&ks, key).unwrap_err().kind(), ErrorKind::Forbidden);
+    }
+    assert_eq!(
+        get_many(&ks, &["a/0", "a/1"]).unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(ks.inner().call_count(), 0);
+
+    // Opting in with LocalTargets::AnyPath serves them.
+    let ks = KerchunkStore::builder(RecordingStore::new(mem, Origin::Local))
+        .manifest_uri("data/m.json")
+        .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+        .parse(manifest)
+        .unwrap();
+    assert_eq!(get(&ks, "a/0").unwrap().unwrap(), vec![2, 3]);
+    assert_eq!(get(&ks, "a/1").unwrap().unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        get_many(&ks, &["a/0", "a/1"]).unwrap(),
+        vec![Some(vec![2, 3]), Some(vec![1, 2, 3, 4])]
+    );
+}
+
+#[test]
+fn get_external_reauthorizes_capabilities_minted_by_a_more_permissive_policy() {
+    let metadata = "http://169.254.169.254/latest";
+    let mut mem = MemoryStore::new();
+    mem.insert(metadata, b"secret".to_vec());
+    mem.insert("/etc/passwd", b"root".to_vec());
+
+    let permissive = EndpointPolicy::default()
+        .remote_targets(RemoteTargets::Unrestricted)
+        .local_targets(LocalTargets::AnyPath);
+    let private = permissive.authorize(Origin::Remote, metadata).unwrap();
+    let local = permissive.authorize(Origin::Local, "/etc/passwd").unwrap();
+
+    // The wrapper's own (default) policy applies, whoever minted the capability.
+    let ks = KerchunkStore::builder(RecordingStore::new(mem.clone(), Origin::Local))
+        .manifest_uri("https://cdn.example/m.json")
+        .endpoints(EndpointPolicy::default())
+        .parse(br#"{"version":1,"refs":{}}"#)
+        .unwrap();
+    for uri in [&private, &local] {
+        let err = run(ks.get_external(uri, GetOptions::default())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{uri}");
+        let err = run(ks.get_external_ranges(uri, &[br(0, 2)])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{uri}");
+    }
+    assert_eq!(ks.inner().call_count(), 0);
+
+    // A wrapper whose policy allows the endpoint serves it (and still applies its limits).
+    let ks = KerchunkStore::builder(RecordingStore::new(mem, Origin::Remote))
+        .manifest_uri("https://cdn.example/m.json")
+        .endpoints(EndpointPolicy::default().remote_targets(RemoteTargets::Unrestricted))
+        .limits(ReadLimits::default().with_max_chunk_bytes(4))
+        .parse(br#"{"version":1,"refs":{}}"#)
+        .unwrap();
+    let opts = GetOptions::default().with_range(GetRange::Bounded(br(0, 3)));
+    let got = run(ks.get_external(&private, opts)).unwrap().unwrap();
+    assert_eq!(&got.bytes[..], b"sec");
+    assert_eq!(
+        run(ks.get_external_ranges(&private, &[br(0, 2), br(4, 2)])).unwrap(),
+        Some(vec![Bytes::from_static(b"se"), Bytes::from_static(b"et")])
+    );
+    let err = run(ks.get_external(&private, GetOptions::default())).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    // Even a local-origin-minted capability stays refused: this store's manifest is remote.
+    let err = run(ks.get_external(&local, GetOptions::default())).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
 }

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::error::VirtualStoreError;
+use crate::error::{Error, ErrorKind};
+use crate::hierarchy::unsupported_version;
 
 /// Which revision of the Zarr specification a node was written to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub enum ZarrVersion {
 /// One entry of a Zarr v2/v3 codec or filter chain, preserving its name and raw JSON
 /// configuration.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct CodecSpec {
     /// Codec identifier (`"bytes"`, `"zstd"`, `"blosc"`, …).
     pub name: String,
@@ -72,16 +74,25 @@ impl ChunkKeyEncoding {
 
 /// Group metadata (attributes attached to a Zarr group node).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct GroupMeta {
     /// Group attributes (`.zattrs` in v2, `attributes` in v3).
     pub attributes: BTreeMap<String, Value>,
 }
 
+impl GroupMeta {
+    pub(crate) fn new(attributes: BTreeMap<String, Value>) -> Self {
+        Self { attributes }
+    }
+}
+
 /// Array metadata for either Zarr specification version.
 ///
 /// Data types, fill values, and codec configurations are kept as raw JSON-derived values: this
-/// crate resolves *where* chunk bytes live, and leaves decoding to the caller.
+/// crate resolves *where* chunk bytes live, and leaves decoding to the caller. `serde_json` is
+/// therefore part of the public API (it follows 1.x semver).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ArrayMeta {
     /// Specification version the metadata was written to.
     pub version: ZarrVersion,
@@ -103,11 +114,19 @@ pub struct ArrayMeta {
     pub attributes: BTreeMap<String, Value>,
 }
 
-fn bad(field: &'static str, detail: impl Into<String>) -> VirtualStoreError {
-    VirtualStoreError::BadField {
-        field,
-        detail: detail.into(),
-    }
+fn bad(field: &'static str, detail: impl Into<String>) -> Error {
+    Error::invalid_metadata(format!("field {field}: {}", detail.into()))
+}
+
+fn missing(field: &'static str) -> Error {
+    Error::invalid_metadata(format!("required field {field} is missing"))
+}
+
+fn unsupported(feature: &str, detail: String) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!("unsupported {feature}: {detail}"),
+    )
 }
 
 pub(crate) fn object_map(v: &Value) -> BTreeMap<String, Value> {
@@ -116,7 +135,7 @@ pub(crate) fn object_map(v: &Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, VirtualStoreError> {
+fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
     v.as_array()
         .ok_or_else(|| bad(field, "expected an array of non-negative integers"))?
         .iter()
@@ -127,7 +146,7 @@ fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, VirtualStoreError
         .collect()
 }
 
-fn separator(cfg: Option<&Value>, default: char) -> Result<char, VirtualStoreError> {
+fn separator(cfg: Option<&Value>, default: char) -> Result<char, Error> {
     match cfg
         .and_then(|c| c.get("configuration"))
         .and_then(|c| c.get("separator"))
@@ -142,7 +161,7 @@ fn separator(cfg: Option<&Value>, default: char) -> Result<char, VirtualStoreErr
     }
 }
 
-fn codec_from_v3(entry: &Value) -> Result<CodecSpec, VirtualStoreError> {
+fn codec_from_v3(entry: &Value) -> Result<CodecSpec, Error> {
     match entry {
         Value::String(name) => Ok(CodecSpec {
             name: name.clone(),
@@ -160,7 +179,7 @@ fn codec_from_v3(entry: &Value) -> Result<CodecSpec, VirtualStoreError> {
     }
 }
 
-fn codec_from_v2(entry: &Value, field: &'static str) -> Result<CodecSpec, VirtualStoreError> {
+fn codec_from_v2(entry: &Value, field: &'static str) -> Result<CodecSpec, Error> {
     let obj = entry
         .as_object()
         .ok_or_else(|| bad(field, "codec entry must be an object"))?;
@@ -190,26 +209,22 @@ impl ArrayMeta {
     }
 
     /// Parse a Zarr v3 `zarr.json` array document.
-    pub fn from_v3(bytes: &[u8]) -> Result<Self, VirtualStoreError> {
+    pub fn from_v3(bytes: &[u8]) -> Result<Self, Error> {
         Self::from_v3_value(&serde_json::from_slice(bytes)?)
     }
 
     /// Parse an already-decoded Zarr v3 array document.
-    pub fn from_v3_value(val: &Value) -> Result<Self, VirtualStoreError> {
+    pub fn from_v3_value(val: &Value) -> Result<Self, Error> {
         match val.get("zarr_format").and_then(Value::as_u64) {
             Some(3) | None => {}
-            Some(other) => return Err(VirtualStoreError::UnsupportedVersion(other)),
+            Some(other) => return Err(unsupported_version(other)),
         }
         if let Some(nt) = val.get("node_type").and_then(Value::as_str)
             && nt != "array"
         {
             return Err(bad("node_type", format!("expected \"array\", got {nt:?}")));
         }
-        let shape = u64_vec(
-            val.get("shape")
-                .ok_or(VirtualStoreError::MissingField { field: "shape" })?,
-            "shape",
-        )?;
+        let shape = u64_vec(val.get("shape").ok_or_else(|| missing("shape"))?, "shape")?;
         let data_type = match val.get("data_type") {
             Some(Value::String(s)) => s.clone(),
             Some(other @ Value::Object(_)) => other
@@ -217,26 +232,20 @@ impl ArrayMeta {
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("data_type", "extension data type is missing \"name\""))?
                 .to_string(),
-            _ => return Err(VirtualStoreError::MissingField { field: "data_type" }),
+            _ => return Err(missing("data_type")),
         };
-        let grid = val
-            .get("chunk_grid")
-            .ok_or(VirtualStoreError::MissingField {
-                field: "chunk_grid",
-            })?;
+        let grid = val.get("chunk_grid").ok_or_else(|| missing("chunk_grid"))?;
         let grid_name = grid.get("name").and_then(Value::as_str).unwrap_or("");
         if grid_name != "regular" {
-            return Err(VirtualStoreError::Unsupported {
-                feature: "chunk_grid",
-                detail: format!("only the regular chunk grid is supported, got {grid_name:?}"),
-            });
+            return Err(unsupported(
+                "chunk_grid",
+                format!("only the regular chunk grid is supported, got {grid_name:?}"),
+            ));
         }
         let chunk_shape = u64_vec(
             grid.get("configuration")
                 .and_then(|c| c.get("chunk_shape"))
-                .ok_or(VirtualStoreError::MissingField {
-                    field: "chunk_grid.configuration.chunk_shape",
-                })?,
+                .ok_or_else(|| missing("chunk_grid.configuration.chunk_shape"))?,
             "chunk_grid",
         )?;
         if chunk_shape.len() != shape.len() {
@@ -258,10 +267,10 @@ impl ArrayMeta {
                 separator: separator(enc, '.')?,
             },
             Some(other) => {
-                return Err(VirtualStoreError::Unsupported {
-                    feature: "chunk_key_encoding",
-                    detail: format!("unknown encoding {other:?}"),
-                });
+                return Err(unsupported(
+                    "chunk_key_encoding",
+                    format!("unknown encoding {other:?}"),
+                ));
             }
         };
         let codecs = match val.get("codecs") {
@@ -299,31 +308,24 @@ impl ArrayMeta {
     }
 
     /// Parse a Zarr v2 `.zarray` document with optional `.zattrs` bytes.
-    pub fn from_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, VirtualStoreError> {
+    pub fn from_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, Error> {
         let zarray: Value = serde_json::from_slice(zarray)?;
         let zattrs: Option<Value> = zattrs.map(serde_json::from_slice).transpose()?;
         Self::from_v2_value(&zarray, zattrs.as_ref())
     }
 
     /// Parse already-decoded Zarr v2 `.zarray` / `.zattrs` documents.
-    pub fn from_v2_value(
-        zarray: &Value,
-        zattrs: Option<&Value>,
-    ) -> Result<Self, VirtualStoreError> {
+    pub fn from_v2_value(zarray: &Value, zattrs: Option<&Value>) -> Result<Self, Error> {
         match zarray.get("zarr_format").and_then(Value::as_u64) {
             Some(2) | None => {}
-            Some(other) => return Err(VirtualStoreError::UnsupportedVersion(other)),
+            Some(other) => return Err(unsupported_version(other)),
         }
         let shape = u64_vec(
-            zarray
-                .get("shape")
-                .ok_or(VirtualStoreError::MissingField { field: "shape" })?,
+            zarray.get("shape").ok_or_else(|| missing("shape"))?,
             "shape",
         )?;
         let chunk_shape = u64_vec(
-            zarray
-                .get("chunks")
-                .ok_or(VirtualStoreError::MissingField { field: "chunks" })?,
+            zarray.get("chunks").ok_or_else(|| missing("chunks"))?,
             "chunks",
         )?;
         if chunk_shape.len() != shape.len() {
@@ -339,7 +341,7 @@ impl ArrayMeta {
         let data_type = match zarray.get("dtype") {
             Some(Value::String(s)) => s.clone(),
             Some(other) if !other.is_null() => other.to_string(),
-            _ => return Err(VirtualStoreError::MissingField { field: "dtype" }),
+            _ => return Err(missing("dtype")),
         };
         let mut codecs = Vec::new();
         if let Some(Value::Array(filters)) = zarray.get("filters") {
@@ -421,13 +423,21 @@ mod tests {
 
         let mut rect = doc.clone();
         rect["chunk_grid"] = serde_json::json!({"name": "rectilinear"});
-        assert!(matches!(
-            ArrayMeta::from_v3_value(&rect),
-            Err(VirtualStoreError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            ArrayMeta::from_v3(br#"{"zarr_format":2}"#),
-            Err(VirtualStoreError::UnsupportedVersion(2))
-        ));
+        assert_eq!(
+            ArrayMeta::from_v3_value(&rect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            ArrayMeta::from_v3(br#"{"zarr_format":2}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            ArrayMeta::from_v3(br#"{"zarr_format":3,"shape":[1]}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
     }
 }

@@ -1,672 +1,92 @@
 use super::*;
-use crate::config::DEFAULT_MAX_CHUNK_BYTES;
 use crate::fixture::{
-    IcechunkArraySpec as TestArraySpec, IcechunkTestChunk as TestChunk, build_icechunk_manifest,
-    build_icechunk_repo_v2, build_icechunk_snapshot as build_test_snapshot, wrap_icechunk_binary,
+    FbBuilder, FbField, IcechunkArraySpec as TestArraySpec, IcechunkTestChunk as TestChunk,
+    build_icechunk_manifest, build_icechunk_repo_v2,
+    build_icechunk_snapshot as build_test_snapshot, wrap_icechunk_binary,
 };
-use crate::hierarchy::MemoryStore;
-use crate::store::RangeWithValidator;
-use crate::virtual_store::uri_prefix_matches;
-use futures_executor::block_on;
-use std::collections::HashMap;
+use crate::hierarchy::Discovery;
+use crate::memory::MemoryStore;
+use crate::meta::ZarrVersion;
+use crate::policy::{LocalTargets, RemoteTargets};
+use crate::store::GetRange;
+use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// ============================================================================
+// Helpers
+// ============================================================================
 
 fn build_test_manifest(id: [u8; 12], node_id: [u8; 8], chunks: &[TestChunk]) -> Vec<u8> {
     build_icechunk_manifest(id, &[(node_id, chunks)])
 }
 
-#[test]
-fn crockford_base32_matches_icechunk_initial_snapshot_id() {
-    let initial = [
-        0x0b, 0x1c, 0xc8, 0xd6, 0x78, 0x75, 0x80, 0xf0, 0xe3, 0x3a, 0x65, 0x34,
-    ];
-    assert_eq!(encode_crockford(&initial), "1CECHNKREP0F1RSTCMT0");
+fn snapshot_ref(id: &[u8; 12]) -> IcechunkRef {
+    IcechunkRef::Snapshot(SnapshotId::new(encode_crockford(id)).unwrap())
 }
 
-#[test]
-fn validates_ref_tokens_and_mutual_exclusion() {
-    assert!(IcechunkRef::from_parts(Some("ABC"), Some("main"), None).is_err());
-    assert!(IcechunkRef::from_parts(None, Some("a"), Some("b")).is_err());
-    assert!(IcechunkRef::from_parts(None, Some("../../etc"), None).is_err());
-    assert!(IcechunkRef::from_parts(None, None, Some("v1/foo")).is_err());
-    assert!(IcechunkRef::from_parts(Some("snap%201"), None, None).is_err());
-    assert_eq!(
-        IcechunkRef::from_parts(None, Some("dev"), None).unwrap(),
-        IcechunkRef::Branch("dev".into())
-    );
+fn recording(mem: MemoryStore) -> Arc<RecordingStore> {
+    Arc::new(RecordingStore::new(mem, Origin::Local))
 }
 
-#[test]
-fn array_zarr_json_round_trips_through_the_store() {
-    block_on(async {
-        let snap_id = [1; 12];
-        let snapshot = build_test_snapshot(
-            snap_id,
-            br#"{"attributes":{}}"#,
-            &[TestArraySpec {
-                node_id: [1; 8],
-                path: "/temp".into(),
-                zarr_json: serde_json::to_vec(&serde_json::json!({
-                    "data_type": "int16",
-                    "codecs": [
-                        {"name": "bytes", "configuration": {"endian": "little"}},
-                        {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
-                    ],
-                    "fill_value": -9,
-                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "."}}
-                }))
-                .unwrap(),
-                shape: vec![(4, 2), (6, 2)],
-                dim_names: vec!["lat".into(), "lon".into()],
-                manifests: vec![],
-            }],
-        );
-        let snap_id = encode_crockford(&snap_id);
-        let mut backing = MemoryStore::new();
-        backing.insert(format!("snapshots/{snap_id}"), snapshot);
-        let store = IcechunkStore::open(Arc::new(backing), &IcechunkRef::Snapshot(snap_id))
-            .await
-            .unwrap();
-
-        let bytes = store.get("temp/zarr.json").await.unwrap().unwrap();
-        let actual = ArrayMeta::from_v3(&bytes).unwrap();
-        let hierarchy = store.hierarchy();
-        let expected = hierarchy.array("temp").unwrap();
-        assert_eq!(actual.codecs, expected.codecs);
-        assert_eq!(actual.fill_value, expected.fill_value);
-        assert_eq!(actual.chunk_key, expected.chunk_key);
-        assert_eq!(actual.shape, expected.shape);
-        assert_eq!(actual.chunk_shape, expected.chunk_shape);
-        assert_eq!(actual.data_type, expected.data_type);
-        assert_eq!(actual.dimension_names, expected.dimension_names);
-
-        let document: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(document["zarr_format"], 3);
-        assert_eq!(document["node_type"], "array");
-    });
+fn builder(backing: &Arc<RecordingStore>) -> IcechunkBuilder {
+    IcechunkStore::builder(Arc::clone(backing) as Arc<dyn Store>)
 }
 
-#[test]
-fn icechunk_time_travel_lazy_manifests_and_vcc_security() {
-    block_on(async {
-        let snap_t0 = [1u8; 12];
-        let snap_t1 = [2u8; 12];
-        let snap_t0_id = encode_crockford(&snap_t0);
-        let snap_t1_id = encode_crockford(&snap_t1);
-
-        let man_t0 = [10u8; 12];
-        let man_t1_left = [11u8; 12];
-        let man_t1_right = [12u8; 12];
-        let man_t0_id = encode_crockford(&man_t0);
-        let man_t1_left_id = encode_crockford(&man_t1_left);
-        let man_t1_right_id = encode_crockford(&man_t1_right);
-
-        let native_chunk = [20u8; 12];
-        let native_chunk_id = encode_crockford(&native_chunk);
-
-        let node_temp = [0xA1u8; 8];
-        let arr_meta = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4, 4],
-            "data_type": "float32",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["lat", "lon"],
-            "fill_value": "NaN"
-        });
-        let arr_meta_bytes = serde_json::to_vec(&arr_meta).unwrap();
-
-        let s0_bytes = build_test_snapshot(
-            snap_t0,
-            br#"{"attributes":{}}"#,
-            &[TestArraySpec {
-                node_id: node_temp,
-                path: "/temp".into(),
-                zarr_json: arr_meta_bytes.clone(),
-                shape: vec![(4, 2), (4, 2)],
-                dim_names: vec!["lat".into(), "lon".into()],
-                manifests: vec![(man_t0, vec![(0, 2), (0, 2)])],
-            }],
-        );
-        let s1_bytes = build_test_snapshot(
-            snap_t1,
-            br#"{"attributes":{}}"#,
-            &[TestArraySpec {
-                node_id: node_temp,
-                path: "/temp".into(),
-                zarr_json: arr_meta_bytes,
-                shape: vec![(4, 2), (4, 2)],
-                dim_names: vec!["lat".into(), "lon".into()],
-                manifests: vec![
-                    (man_t1_left, vec![(0, 2), (0, 1)]),
-                    (man_t1_right, vec![(0, 2), (1, 2)]),
-                ],
-            }],
-        );
-
-        let inline_t0: Vec<u8> = [10.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let native_t1: Vec<u8> = [99.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            "config.yaml",
-            b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
-        );
-        // t0 snapshot pinned by tag v1.0; branch.main has old seq & newer lex-first seq!
-        mem.insert(format!("snapshots/{snap_t0_id}"), s0_bytes);
-        mem.insert(format!("snapshots/{snap_t1_id}"), s1_bytes);
-        mem.insert(
-            format!("manifests/{man_t0_id}"),
-            build_test_manifest(
-                man_t0,
-                node_temp,
-                &[TestChunk::Inline(vec![0, 0], inline_t0.clone())],
-            ),
-        );
-        mem.insert(
-            format!("manifests/{man_t1_left_id}"),
-            build_test_manifest(
-                man_t1_left,
-                node_temp,
-                &[TestChunk::Native(vec![0, 0], native_chunk, 128, 16)],
-            ),
-        );
-        mem.insert(
-            format!("manifests/{man_t1_right_id}"),
-            build_test_manifest(
-                man_t1_right,
-                node_temp,
-                &[TestChunk::Virtual(
-                    vec![0, 1],
-                    "https://evil.example/secret.bin".into(),
-                    0,
-                    16,
-                )],
-            ),
-        );
-        let mut blob = vec![0u8; 200];
-        blob[128..144].copy_from_slice(&native_t1);
-        mem.insert(format!("chunks/{native_chunk_id}"), blob);
-
-        // Icechunk inverted sequence keys: lex-first wins!
-        mem.insert(
-            "refs/branch.main/00000001.json",
-            format!(r#"{{"snapshot":"{snap_t1_id}"}}"#).into_bytes(),
-        );
-        mem.insert(
-            "refs/branch.main/00000002.json",
-            format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes(),
-        );
-        mem.insert(
-            "refs/tag.v1.0/ref.json",
-            format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes(),
-        );
-
-        let backing = Arc::new(mem);
-
-        // Open tag=v1.0 -> reads inline t0 value (10.0)
-        let store_tag = IcechunkStore::open(
-            Arc::clone(&backing) as Arc<dyn ZarrStore>,
-            &IcechunkRef::Tag("v1.0".into()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(store_tag.snapshot_id(), snap_t0_id);
-        let c0 = store_tag.get("temp/c/0/0").await.unwrap().unwrap();
-        assert_eq!(c0, inline_t0);
-
-        // Open default (branch=main) -> picks lex-first 00000001.json = t1!
-        let before = backing.get_count();
-        let store_main = IcechunkStore::open(
-            Arc::clone(&backing) as Arc<dyn ZarrStore>,
-            &IcechunkRef::Default,
-        )
-        .await
-        .unwrap();
-        assert_eq!(store_main.snapshot_id(), snap_t1_id);
-        // Only man_t1_left must be fetched when querying [0, 0] (man_t1_right pruned by extents!)
-        let c1 = store_main.get("temp/c/0/0").await.unwrap().unwrap();
-        assert_eq!(c1, native_t1);
-        let gets_used = backing.get_count() - before;
-        // Must NOT fetch man_t1_right!
-        assert!(
-            gets_used <= 6,
-            "unexpectedly eager manifest reads: {gets_used}"
-        );
-
-        // Querying [0, 1] hits unauthorized virtual chunk container -> Forbidden!
-        let err = store_main.get("temp/c/0/1").await.unwrap_err();
-        assert!(matches!(err, VirtualStoreError::Forbidden(_)));
-    });
+fn open(b: IcechunkBuilder) -> Result<IcechunkStore, Error> {
+    run(b.open())
 }
 
-#[test]
-fn vcc_prefix_matching_enforces_boundaries_and_rejects_traversal() {
-    // Boundary matching
-    assert!(uri_prefix_matches("s3://bucket", "s3://bucket/a.tif"));
-    assert!(uri_prefix_matches("s3://bucket/", "s3://bucket/a.tif"));
-    assert!(uri_prefix_matches("s3://bucket", "s3://bucket"));
-    assert!(uri_prefix_matches(
-        "https://cdn.example/data",
-        "https://cdn.example/data?sig=abc%2Fdef"
-    ));
-    assert!(uri_prefix_matches(
-        "https://cdn.example/data",
-        "https://cdn.example/data#frag"
-    ));
-
-    // Sibling bucket / host confusion must be rejected
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket-other/a.tif"
-    ));
-    assert!(!uri_prefix_matches(
-        "https://cdn.example",
-        "https://cdn.example.evil.test/a.tif"
-    ));
-
-    // Dot-segment and percent-encoded traversal must be rejected
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket/../other/a.tif"
-    ));
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket/sub/../../other/a.tif"
-    ));
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket/%2e%2e/other/a.tif"
-    ));
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket/%252e%252e/other/a.tif"
-    ));
-    assert!(!uri_prefix_matches(
-        "s3://bucket",
-        "s3://bucket/..\\other\\a.tif"
-    ));
+fn prefixes(list: &[&str]) -> EndpointPolicy {
+    EndpointPolicy::default().remote_targets(RemoteTargets::Prefixes(
+        list.iter().map(|p| UrlPrefix::new(*p).unwrap()).collect(),
+    ))
 }
 
-#[test]
-fn icechunk_rejects_oversized_native_and_virtual_chunk_lengths() {
-    block_on(async {
-        let node_temp: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
-        let man_id: [u8; 12] = [0x21; 12];
-        let snap_id: [u8; 12] = [0x31; 12];
-        let native_cid: [u8; 12] = [0x41; 12];
-        let snap_id_str = encode_crockford(&snap_id);
-        let man_id_str = encode_crockford(&man_id);
-        let native_cid_str = encode_crockford(&native_cid);
-        let huge_len = (DEFAULT_MAX_CHUNK_BYTES as u64) + 1;
-
-        let arr_meta = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4, 4],
-            "data_type": "float32",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["lat", "lon"],
-            "fill_value": "NaN"
-        });
-        let arr_meta_bytes = serde_json::to_vec(&arr_meta).unwrap();
-
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            "config.yaml",
-            b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
-        );
-        mem.insert(
-            format!("snapshots/{snap_id_str}"),
-            build_test_snapshot(
-                snap_id,
-                br#"{"attributes":{}}"#,
-                &[TestArraySpec {
-                    node_id: node_temp,
-                    path: "/temp".into(),
-                    zarr_json: arr_meta_bytes,
-                    shape: vec![(4, 2), (4, 2)],
-                    dim_names: vec!["lat".into(), "lon".into()],
-                    manifests: vec![(man_id, vec![(0, 2), (0, 2)])],
-                }],
-            ),
-        );
-        mem.insert(
-            format!("manifests/{man_id_str}"),
-            build_test_manifest(
-                man_id,
-                node_temp,
-                &[
-                    TestChunk::Native(vec![0, 0], native_cid, 0, huge_len),
-                    TestChunk::Virtual(
-                        vec![0, 1],
-                        "https://allowed.example/blob.bin".into(),
-                        0,
-                        huge_len,
-                    ),
-                ],
-            ),
-        );
-        mem.insert(
-            "refs/branch.main/00000001.json",
-            format!(r#"{{"snapshot":"{snap_id_str}"}}"#).into_bytes(),
-        );
-
-        let backing = Arc::new(mem);
-        let store = IcechunkStore::open(
-            Arc::clone(&backing) as Arc<dyn ZarrStore>,
-            &IcechunkRef::Default,
-        )
-        .await
-        .unwrap();
-
-        // Native get + get_range + synthetic __icechunk_native__ key must reject oversized length.
-        let err = store.get("temp/c/0/0").await.unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-        let err = store
-            .get_range("temp/c/0/0", 0, huge_len)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-        // The resolver-minted StoreKey redeems through the snapshot and obeys the same cap.
-        let Some(ChunkLocation::StoreKey(minted)) =
-            store.resolve_chunk("temp/c/0/0").await.unwrap()
-        else {
-            panic!("native chunk should resolve to a StoreKey");
-        };
-        let err = store.get_resolved_store_key(&minted).await.unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-        // Caller-forged sentinel keys are not a way to address raw `chunks/<id>` slices.
-        assert_eq!(
-            store
-                .get(&format!(
-                    "__icechunk_native__/{native_cid_str}/0/{huge_len}"
-                ))
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Virtual get + get_range + get_external_ranges must reject oversized length.
-        let err = store.get("temp/c/0/1").await.unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-        let err = store
-            .get_range("temp/c/0/1", 0, huge_len)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-        let err = store
-            .get_external_ranges("https://allowed.example/blob.bin", &[(0, huge_len)])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::ChunkTooLarge { .. }),
-            "{err:?}"
-        );
-    });
+fn resolve_key(store: &IcechunkStore, key: &str) -> Result<Option<ChunkLocation>, Error> {
+    run(ChunkResolver::resolve(store, key))
 }
 
-#[test]
-fn icechunk_sharded_array_caches_shard_index_via_get_range() {
-    block_on(async {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+fn get_ranges(
+    store: &dyn Store,
+    key: &str,
+    ranges: &[ByteRange],
+) -> Result<Option<Vec<Vec<u8>>>, Error> {
+    run(store.get_ranges(key, ranges, GetOptions::default()))
+        .map(|v| v.map(|v| v.into_iter().map(|b| b.to_vec()).collect()))
+}
 
-        struct CachingCountingBacking {
-            inner: MemoryStore,
-            range_cache: Mutex<HashMap<(String, u64, u64), Vec<u8>>>,
-            index_range: (u64, u64),
-            index_range_misses: AtomicUsize,
-            range_misses: AtomicUsize,
-            range_with_validator_calls: AtomicUsize,
-        }
+fn get_with(
+    store: &dyn Store,
+    key: &str,
+    opts: GetOptions<'_>,
+) -> Result<Option<GetResult>, Error> {
+    run(store.get(key, opts))
+}
 
-        impl ZarrStore for CachingCountingBacking {
-            fn get<'a>(
-                &'a self,
-                key: &'a str,
-            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-                self.inner.get(key)
-            }
-            fn get_range<'a>(
-                &'a self,
-                key: &'a str,
-                start: u64,
-                end: u64,
-            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, VirtualStoreError>> {
-                let cache_key = (key.to_string(), start, end);
-                if let Some(hit) = self.range_cache.lock().unwrap().get(&cache_key).cloned() {
-                    return Box::pin(async move { Ok(Some(hit)) });
-                }
-                self.range_misses.fetch_add(1, Ordering::Relaxed);
-                if (start, end) == self.index_range {
-                    self.index_range_misses.fetch_add(1, Ordering::Relaxed);
-                }
-                Box::pin(async move {
-                    let fetched = self.inner.get_range(key, start, end).await?;
-                    if let Some(ref bytes) = fetched {
-                        self.range_cache
-                            .lock()
-                            .unwrap()
-                            .insert(cache_key, bytes.clone());
-                    }
-                    Ok(fetched)
-                })
-            }
-            fn get_range_with_validator<'a>(
-                &'a self,
-                key: &'a str,
-                start: u64,
-                end: u64,
-            ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, VirtualStoreError>> {
-                self.range_with_validator_calls
-                    .fetch_add(1, Ordering::Relaxed);
-                Box::pin(async move {
-                    Ok(self
-                        .inner
-                        .get_range(key, start, end)
-                        .await?
-                        .map(|b| (b, Some("etag-1".to_string()))))
-                })
-            }
-            fn list_dir<'a>(
-                &'a self,
-                prefix: &'a str,
-            ) -> BoxFuture<'a, Result<Option<Vec<String>>, VirtualStoreError>> {
-                self.inner.list_dir(prefix)
-            }
-            fn list_prefix_objects<'a>(
-                &'a self,
-                prefix: &'a str,
-                max_keys: usize,
-            ) -> BoxFuture<'a, Result<Option<Vec<String>>, VirtualStoreError>> {
-                self.inner.list_prefix_objects(prefix, max_keys)
-            }
-        }
+fn is_external(call: &Call) -> bool {
+    matches!(call, Call::External(..) | Call::ExternalRanges(..))
+}
 
-        let node_temp: [u8; 8] = [0x12; 8];
-        let snap_id: [u8; 12] = [0x22; 12];
-        let man_id: [u8; 12] = [0x32; 12];
-        let native_cid: [u8; 12] = [0x42; 12];
-        let snap_id_str = encode_crockford(&snap_id);
-        let man_id_str = encode_crockford(&man_id);
-        let native_cid_str = encode_crockford(&native_cid);
+fn touches(calls: &[Call], prefix: &str) -> bool {
+    calls.iter().any(|c| c.target().starts_with(prefix))
+}
 
-        let arr_meta = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [1, 4],
-            "data_type": "float32",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{
-                "name": "sharding_indexed",
-                "configuration": {
-                    "chunk_shape": [1, 2],
-                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                    "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                    "index_location": "end"
-                }
-            }],
-            "dimension_names": ["y", "x"]
-        });
-        let arr_meta_bytes = serde_json::to_vec(&arr_meta).unwrap();
+fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
 
-        let mut shard_bytes = Vec::new();
-        for v in [10.0f32, 20.0, 30.0, 40.0] {
-            shard_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        // Shard index at end: two 8-byte inner chunks at offsets 0 and 8.
-        shard_bytes.extend_from_slice(&0u64.to_le_bytes());
-        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
-        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
-        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
-
-        let prefix_pad = 32u64;
-        let mut blob = vec![0xAAu8; prefix_pad as usize];
-        blob.extend_from_slice(&shard_bytes);
-        blob.extend_from_slice(&[0xBBu8; 16]);
-
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            format!("snapshots/{snap_id_str}"),
-            build_test_snapshot(
-                snap_id,
-                br#"{"attributes":{}}"#,
-                &[TestArraySpec {
-                    node_id: node_temp,
-                    path: "/temp".into(),
-                    zarr_json: arr_meta_bytes.clone(),
-                    shape: vec![(1, 1), (4, 4)],
-                    dim_names: vec!["y".into(), "x".into()],
-                    manifests: vec![(man_id, vec![(0, 1), (0, 1)])],
-                }],
-            ),
-        );
-        mem.insert(
-            format!("manifests/{man_id_str}"),
-            build_test_manifest(
-                man_id,
-                node_temp,
-                &[TestChunk::Native(
-                    vec![0, 0],
-                    native_cid,
-                    prefix_pad,
-                    shard_bytes.len() as u64,
-                )],
-            ),
-        );
-        mem.insert(format!("chunks/{native_cid_str}"), blob);
-        mem.insert(
-            "refs/branch.main/00000001.json",
-            format!(r#"{{"snapshot":"{snap_id_str}"}}"#).into_bytes(),
-        );
-
-        let index_range = (prefix_pad + 16, prefix_pad + shard_bytes.len() as u64);
-        let backing = Arc::new(CachingCountingBacking {
-            inner: mem,
-            range_cache: Mutex::new(HashMap::new()),
-            index_range,
-            index_range_misses: AtomicUsize::new(0),
-            range_misses: AtomicUsize::new(0),
-            range_with_validator_calls: AtomicUsize::new(0),
-        });
-        let store = IcechunkStore::open(
-            Arc::clone(&backing) as Arc<dyn ZarrStore>,
-            &IcechunkRef::Default,
-        )
-        .await
-        .unwrap();
-
-        // Shard index tail (last 2 * 16 bytes) of the native chunk, then the first inner chunk.
-        let tail = store
-            .get_shard_index_tail("temp/c/0/0", 32, 1, 2, 16)
-            .await
-            .unwrap()
-            .expect("shard index tail");
-        assert_eq!(tail.total_size, shard_bytes.len() as u64);
-        assert_eq!(tail.start, shard_bytes.len() as u64 - 32);
-        assert_eq!(tail.raw, shard_bytes[shard_bytes.len() - 32..]);
-        assert_eq!(tail.validator, None);
-        let c0 = store
-            .get_range("temp/c/0/0", 0, 8)
-            .await
-            .unwrap()
-            .expect("first inner chunk");
-        assert_eq!(
-            c0,
-            [10.0f32, 20.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>()
-        );
-        assert_eq!(
-            backing.range_with_validator_calls.load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
-        let misses_after_first = backing.range_misses.load(Ordering::Relaxed);
-        assert_eq!(misses_after_first, 2); // 1 shard index tail + 1 inner chunk
-
-        // Repeating both reads hits the backing range cache (0 new misses).
-        let tail_again = store
-            .get_shard_index_tail("temp/c/0/0", 32, 1, 2, 16)
-            .await
-            .unwrap()
-            .expect("second tail");
-        assert_eq!(tail_again.raw, tail.raw);
-        let c0_again = store.get_range("temp/c/0/0", 0, 8).await.unwrap().unwrap();
-        assert_eq!(c0_again, c0);
-        assert_eq!(
-            backing.range_misses.load(Ordering::Relaxed),
-            misses_after_first
-        );
-        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
-
-        // Concurrent batched reads also reuse the cache without get_range_with_validator.
-        let (w1, w2) = futures_util::future::join(
-            store.get_ranges_for_key("temp/c/0/0", &[(0, 8), (8, 8)]),
-            store.get_ranges_for_key("temp/c/0/0", &[(0, 8), (8, 8)]),
-        )
-        .await;
-        let (w1, w2) = (w1.unwrap(), w2.unwrap());
-        assert_eq!(w1[0].as_deref(), Some(c0.as_slice()));
-        assert_eq!(
-            w2[1].as_deref(),
-            Some(
-                [30.0f32, 40.0]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>()
-                    .as_slice()
-            )
-        );
-        assert_eq!(
-            backing.range_with_validator_calls.load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
-        // Only the not-yet-cached (8, 8) range can miss (at most once per concurrent caller).
-        let final_misses = backing.range_misses.load(Ordering::Relaxed);
-        assert!((misses_after_first + 1..=misses_after_first + 2).contains(&final_misses));
-    });
+fn float_array_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [4, 4],
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "dimension_names": ["lat", "lon"],
+        "fill_value": "NaN"
+    }))
+    .unwrap()
 }
 
 fn simple_array_json() -> Vec<u8> {
@@ -698,77 +118,913 @@ fn simple_snapshot(snap_id: [u8; 12], man_id: [u8; 12], node_id: [u8; 8]) -> Vec
     )
 }
 
+/// A repository with `simple_snapshot` and one manifest holding `chunks` for `grp/a`.
+fn simple_repo(snap: [u8; 12], man: [u8; 12], node: [u8; 8], chunks: &[TestChunk]) -> MemoryStore {
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        simple_snapshot(snap, man, node),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man)),
+        build_icechunk_manifest(man, &[(node, chunks)]),
+    );
+    mem
+}
+
+/// Like `build_icechunk_snapshot`, but with explicit group nodes (`(path, user_data)`) so the
+/// snapshot's hierarchy is walkable through `list_dir`.
+fn build_snapshot_with_groups(
+    snap_id: [u8; 12],
+    groups: &[(&str, &[u8])],
+    arrays: &[TestArraySpec],
+) -> Vec<u8> {
+    let mut fb = FbBuilder::new();
+    let mut node_tabs = Vec::new();
+    for (i, (path, user_data)) in groups.iter().enumerate() {
+        let (p, ud, gt) = (
+            fb.push_str(path),
+            fb.push_bytes(user_data),
+            fb.push_table(1, &[]),
+        );
+        let node_id = [0xF0, i as u8, 0, 0, 0, 0, 0, 0];
+        node_tabs.push(fb.push_table(
+            5,
+            &[
+                (0, FbField::Inline(&node_id)),
+                (1, FbField::Offset(p)),
+                (2, FbField::Offset(ud)),
+                (3, FbField::U8(2)), // Group
+                (4, FbField::Offset(gt)),
+            ],
+        ));
+    }
+    for arr in arrays {
+        let dim_bytes: Vec<[u8; 16]> = arr
+            .shape
+            .iter()
+            .map(|&(len, nc)| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&len.to_le_bytes());
+                b[8..12].copy_from_slice(&nc.to_le_bytes());
+                b
+            })
+            .collect();
+        let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
+        let shape_vec = fb.push_struct_vec(&dim_slices);
+        let dn_tabs: Vec<usize> = arr
+            .dim_names
+            .iter()
+            .map(|name| {
+                let np = fb.push_str(name);
+                fb.push_table(1, &[(0, FbField::Offset(np))])
+            })
+            .collect();
+        let dn_vec = fb.push_offset_vec(&dn_tabs);
+        let mr_vec = fb.push_offset_vec(&[]);
+        let arr_data = fb.push_table(
+            3,
+            &[
+                (0, FbField::Offset(shape_vec)),
+                (1, FbField::Offset(dn_vec)),
+                (2, FbField::Offset(mr_vec)),
+            ],
+        );
+        let (p, ud) = (fb.push_str(&arr.path), fb.push_bytes(&arr.zarr_json));
+        node_tabs.push(fb.push_table(
+            5,
+            &[
+                (0, FbField::Inline(&arr.node_id)),
+                (1, FbField::Offset(p)),
+                (2, FbField::Offset(ud)),
+                (3, FbField::U8(1)), // Array
+                (4, FbField::Offset(arr_data)),
+            ],
+        ));
+    }
+    let nodes_vec = fb.push_offset_vec(&node_tabs);
+    let root = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
+    wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(root))
+}
+
+// ============================================================================
+// Identifiers
+// ============================================================================
+
+#[test]
+fn crockford_base32_matches_icechunk_initial_snapshot_id() {
+    let initial = [
+        0x0b, 0x1c, 0xc8, 0xd6, 0x78, 0x75, 0x80, 0xf0, 0xe3, 0x3a, 0x65, 0x34,
+    ];
+    assert_eq!(encode_crockford(&initial), "1CECHNKREP0F1RSTCMT0");
+    assert_eq!(
+        SnapshotId::new(encode_crockford(&initial))
+            .unwrap()
+            .as_str(),
+        "1CECHNKREP0F1RSTCMT0"
+    );
+    assert_eq!(encode_crockford(&[]), "");
+    assert_eq!(encode_crockford(&[0xFF]), "ZW");
+}
+
+#[test]
+fn ref_names_snapshot_ids_and_refs_are_validated_at_construction() {
+    for bad in [
+        "",
+        "../../etc",
+        "..",
+        "a..b",
+        "v1/foo",
+        "a\\b",
+        "a?b",
+        "a#b",
+        "snap%201",
+        "a b",
+        "tab\there",
+        "nl\n",
+    ] {
+        let err = RefName::new(bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+    }
+    assert_eq!(
+        RefName::new("x".repeat(257)).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(RefName::new("x".repeat(256)).is_ok());
+    for good in ["main", "dev", "v1.0", "feature-x_y"] {
+        assert_eq!(RefName::new(good).unwrap().as_str(), good);
+        assert_eq!(good.parse::<RefName>().unwrap().to_string(), good);
+    }
+
+    for bad in [
+        "",
+        "ABC",
+        "snap%201",
+        "a/b",
+        "1cechnkrep0f1rstcmt0",  // lowercase
+        "1CECHNKREP0F1RSTCMT",   // 19 chars
+        "1CECHNKREP0F1RSTCMT00", // 21 chars
+        "ICECHNKREP0F1RSTCMT0",  // `I` is not Crockford
+        "1CECHNKREP0F1RSTCMU0",  // `U` is not Crockford
+        "../CHNKREP0F1RSTCMT0",
+    ] {
+        let err = SnapshotId::new(bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+    }
+    let id = SnapshotId::new("1CECHNKREP0F1RSTCMT0").unwrap();
+    assert_eq!(id.to_string(), "1CECHNKREP0F1RSTCMT0");
+
+    // Parse / Display round trip, one variant at a time (mutually exclusive by construction).
+    let dev = IcechunkRef::Branch(RefName::new("dev").unwrap());
+    let tag = IcechunkRef::Tag(RefName::new("v1.0").unwrap());
+    let snap = IcechunkRef::Snapshot(id.clone());
+    for (text, expected) in [
+        ("branch:dev", &dev),
+        ("tag:v1.0", &tag),
+        ("snapshot:1CECHNKREP0F1RSTCMT0", &snap),
+    ] {
+        let parsed: IcechunkRef = text.parse().unwrap();
+        assert_eq!(&parsed, expected);
+        assert_eq!(parsed.to_string(), text);
+        assert_eq!(parsed.to_string().parse::<IcechunkRef>().unwrap(), parsed);
+    }
+    assert!(snap.is_immutable());
+    assert!(!dev.is_immutable() && !tag.is_immutable());
+    assert_eq!(IcechunkRef::main(), "branch:main".parse().unwrap());
+    assert_eq!(IcechunkRef::default(), IcechunkRef::main());
+
+    for bad in [
+        "dev",
+        "",
+        "branch:",
+        "commit:dev",
+        "Branch:dev",
+        "branch:../../etc",
+        "branch:a/b",
+        "tag:v1/foo",
+        "tag:a?b",
+        "snapshot:snap%201",
+        "snapshot:ABC",
+        "snapshot:a/b",
+    ] {
+        let err = bad.parse::<IcechunkRef>().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+    }
+}
+
+// ============================================================================
+// Opening and reading
+// ============================================================================
+
+#[test]
+fn array_zarr_json_round_trips_through_the_store() {
+    let snap_id = [1; 12];
+    let snapshot = build_test_snapshot(
+        snap_id,
+        br#"{"attributes":{}}"#,
+        &[TestArraySpec {
+            node_id: [1; 8],
+            path: "/temp".into(),
+            zarr_json: serde_json::to_vec(&serde_json::json!({
+                "data_type": "int16",
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
+                ],
+                "fill_value": -9,
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "."}}
+            }))
+            .unwrap(),
+            shape: vec![(4, 2), (6, 2)],
+            dim_names: vec!["lat".into(), "lon".into()],
+            manifests: vec![],
+        }],
+    );
+    let mut backing = MemoryStore::new();
+    backing.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        snapshot,
+    );
+    let store =
+        open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&snap_id))).unwrap();
+    assert_eq!(store.snapshot_id().as_str(), encode_crockford(&snap_id));
+
+    let bytes = get(&store, "temp/zarr.json").unwrap().unwrap();
+    let actual = ArrayMeta::from_v3(&bytes).unwrap();
+    let hierarchy = store.hierarchy();
+    let expected = hierarchy.array("temp").unwrap();
+    assert_eq!(&actual, expected);
+    assert_eq!(actual.shape, vec![4, 6]);
+    assert_eq!(actual.chunk_shape, vec![2, 3]);
+    assert_eq!(
+        actual.dimension_names,
+        Some(vec![Some("lat".into()), Some("lon".into())])
+    );
+
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(document["zarr_format"], 3);
+    assert_eq!(document["node_type"], "array");
+    // Leading / trailing slashes are normalized; unknown nodes are holes.
+    assert_eq!(get(&store, "/temp/zarr.json").unwrap().unwrap(), bytes);
+    assert_eq!(get(&store, "nope/zarr.json").unwrap(), None);
+}
+
+#[test]
+fn icechunk_time_travel_lazy_manifests_and_vcc_security() {
+    let snap_t0 = [1u8; 12];
+    let snap_t1 = [2u8; 12];
+    let snap_t0_id = encode_crockford(&snap_t0);
+    let snap_t1_id = encode_crockford(&snap_t1);
+
+    let man_t0 = [10u8; 12];
+    let man_t1_left = [11u8; 12];
+    let man_t1_right = [12u8; 12];
+    let man_t1_left_id = encode_crockford(&man_t1_left);
+    let man_t1_right_id = encode_crockford(&man_t1_right);
+
+    let native_chunk = [20u8; 12];
+    let native_chunk_id = encode_crockford(&native_chunk);
+    let node_temp = [0xA1u8; 8];
+
+    let spec = |manifests| TestArraySpec {
+        node_id: node_temp,
+        path: "/temp".into(),
+        zarr_json: float_array_json(),
+        shape: vec![(4, 2), (4, 2)],
+        dim_names: vec!["lat".into(), "lon".into()],
+        manifests,
+    };
+    let s0_bytes = build_test_snapshot(
+        snap_t0,
+        br#"{"attributes":{}}"#,
+        &[spec(vec![(man_t0, vec![(0, 2), (0, 2)])])],
+    );
+    let s1_bytes = build_test_snapshot(
+        snap_t1,
+        br#"{"attributes":{}}"#,
+        &[spec(vec![
+            (man_t1_left, vec![(0, 2), (0, 1)]),
+            (man_t1_right, vec![(0, 2), (1, 2)]),
+        ])],
+    );
+
+    let inline_t0 = f32_bytes(&[10.0; 4]);
+    let native_t1 = f32_bytes(&[99.0; 4]);
+
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
+    );
+    mem.insert(format!("snapshots/{snap_t0_id}"), s0_bytes);
+    mem.insert(format!("snapshots/{snap_t1_id}"), s1_bytes);
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_t0)),
+        build_test_manifest(
+            man_t0,
+            node_temp,
+            &[TestChunk::Inline(vec![0, 0], inline_t0.clone())],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{man_t1_left_id}"),
+        build_test_manifest(
+            man_t1_left,
+            node_temp,
+            &[TestChunk::Native(vec![0, 0], native_chunk, 128, 16)],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{man_t1_right_id}"),
+        build_test_manifest(
+            man_t1_right,
+            node_temp,
+            &[TestChunk::Virtual(
+                vec![0, 1],
+                "https://evil.example/secret.bin".into(),
+                0,
+                16,
+            )],
+        ),
+    );
+    mem.insert("https://evil.example/secret.bin", vec![0xEE; 16]);
+    let mut blob = vec![0u8; 200];
+    blob[128..144].copy_from_slice(&native_t1);
+    mem.insert(format!("chunks/{native_chunk_id}"), blob);
+
+    // Icechunk inverted sequence keys: the lexicographically first file is the tip.
+    mem.insert(
+        "refs/branch.main/00000001.json",
+        format!(r#"{{"snapshot":"{snap_t1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/branch.main/00000002.json",
+        format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/tag.v1.0/ref.json",
+        format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes(),
+    );
+    let backing = recording(mem);
+
+    // tag v1.0 -> t0, whose only chunk is inline (10.0).
+    let store_tag = open(builder(&backing).version("tag:v1.0".parse().unwrap())).unwrap();
+    assert_eq!(store_tag.snapshot_id().as_str(), snap_t0_id);
+    assert_eq!(get(&store_tag, "temp/c/0/0").unwrap().unwrap(), inline_t0);
+
+    // main -> lexicographically first sequence file 00000001.json = t1. Opening reads no manifest.
+    backing.take_calls();
+    let store_main = open(builder(&backing).version(IcechunkRef::main())).unwrap();
+    assert_eq!(store_main.snapshot_id().as_str(), snap_t1_id);
+    let open_calls = backing.take_calls();
+    assert!(!touches(&open_calls, "manifests/"), "{open_calls:?}");
+    assert!(
+        open_calls.contains(&Call::List("refs/branch.main".into())),
+        "{open_calls:?}"
+    );
+
+    // Reading [0, 0] fetches only man_t1_left (man_t1_right is pruned by its extents), then the
+    // native slice.
+    assert_eq!(get(&store_main, "temp/c/0/0").unwrap().unwrap(), native_t1);
+    assert_eq!(
+        backing.take_calls(),
+        vec![
+            Call::Get(format!("manifests/{man_t1_left_id}"), None),
+            Call::Get(
+                format!("chunks/{native_chunk_id}"),
+                Some(GetRange::Bounded(br(128, 16)))
+            ),
+        ]
+    );
+    // The manifest is cached: a second read only touches the chunk object.
+    assert_eq!(get(&store_main, "temp/c/0/0").unwrap().unwrap(), native_t1);
+    assert_eq!(
+        backing.take_calls(),
+        vec![Call::Get(
+            format!("chunks/{native_chunk_id}"),
+            Some(GetRange::Bounded(br(128, 16)))
+        )]
+    );
+
+    // [0, 1] is a virtual chunk outside the declared containers: Forbidden, and the target is
+    // never read (even though the endpoint policy alone would allow it).
+    let err = get(&store_main, "temp/c/0/1").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+    assert_eq!(err.key(), Some("https://evil.example/secret.bin"));
+    assert_eq!(
+        resolve_key(&store_main, "temp/c/0/1").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    let calls = backing.take_calls();
+    assert!(!calls.iter().any(is_external), "{calls:?}");
+    assert_eq!(
+        calls,
+        vec![Call::Get(format!("manifests/{man_t1_right_id}"), None)]
+    );
+}
+
+#[test]
+fn url_prefix_matching_enforces_boundaries_and_rejects_traversal() {
+    let m = |prefix: &str, uri: &str| UrlPrefix::new(prefix).unwrap().matches(uri);
+    // Boundary matching
+    assert!(m("s3://bucket", "s3://bucket/a.tif"));
+    assert!(m("s3://bucket/", "s3://bucket/a.tif"));
+    assert!(m("s3://bucket", "s3://bucket"));
+    assert!(m(
+        "https://cdn.example/data",
+        "https://cdn.example/data?sig=abc%2Fdef"
+    ));
+    assert!(m(
+        "https://cdn.example/data",
+        "https://cdn.example/data#frag"
+    ));
+
+    // Sibling bucket / host confusion must be rejected
+    assert!(!m("s3://bucket", "s3://bucket-other/a.tif"));
+    assert!(!m(
+        "https://cdn.example",
+        "https://cdn.example.evil.test/a.tif"
+    ));
+    assert!(!m("s3://bucket/sub", "s3://bucket/subway/a.tif"));
+
+    // Dot-segment and percent-encoded traversal must be rejected
+    assert!(!m("s3://bucket", "s3://bucket/../other/a.tif"));
+    assert!(!m("s3://bucket", "s3://bucket/sub/../../other/a.tif"));
+    assert!(!m("s3://bucket", "s3://bucket/%2e%2e/other/a.tif"));
+    assert!(!m("s3://bucket", "s3://bucket/%252e%252e/other/a.tif"));
+    assert!(!m("s3://bucket", "s3://bucket/..\\other\\a.tif"));
+    // Control characters never match.
+    assert!(!m("s3://bucket", "s3://bucket/a\n.tif"));
+
+    // Invalid prefixes are refused at construction.
+    for bad in ["", "   ", "s3://bucket\n", "s3://\u{7f}"] {
+        assert_eq!(
+            UrlPrefix::new(bad).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn oversized_chunk_lengths_are_capped_on_materialised_bytes() {
+    let node_temp: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let man_id: [u8; 12] = [0x21; 12];
+    let snap_id: [u8; 12] = [0x31; 12];
+    let huge_cid: [u8; 12] = [0x41; 12];
+    let small_cid: [u8; 12] = [0x51; 12];
+    let huge_key = format!("chunks/{}", encode_crockford(&huge_cid));
+    let small_key = format!("chunks/{}", encode_crockford(&small_cid));
+    let huge_uri = "https://allowed.example/blob.bin";
+    let small_uri = "https://allowed.example/small.bin";
+    let huge_len = ReadLimits::default().max_chunk_bytes() as u64 + 1;
+    let small: Vec<u8> = (0u8..32).collect();
+
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
+    );
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        build_test_snapshot(
+            snap_id,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node_temp,
+                path: "/temp".into(),
+                zarr_json: float_array_json(),
+                shape: vec![(4, 2), (4, 2)],
+                dim_names: vec!["lat".into(), "lon".into()],
+                manifests: vec![(man_id, vec![(0, 2), (0, 2)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_id)),
+        build_test_manifest(
+            man_id,
+            node_temp,
+            &[
+                TestChunk::Native(vec![0, 0], huge_cid, 0, huge_len),
+                TestChunk::Virtual(vec![0, 1], huge_uri.into(), 0, huge_len),
+                TestChunk::Native(vec![1, 0], small_cid, 0, 32),
+                TestChunk::Virtual(vec![1, 1], small_uri.into(), 0, 32),
+            ],
+        ),
+    );
+    // Real objects are far smaller than the manifest claims; only the prefix is ever read.
+    mem.insert(huge_key.clone(), vec![7u8; 64]);
+    mem.insert(huge_uri, vec![8u8; 64]);
+    mem.insert(small_key.clone(), small.clone());
+    mem.insert(small_uri, small.clone());
+    mem.insert(
+        "refs/branch.main/00000001.json",
+        format!(r#"{{"snapshot":"{}"}}"#, encode_crockford(&snap_id)).into_bytes(),
+    );
+    let backing = recording(mem);
+    let store = open(builder(&backing)).unwrap();
+
+    // The resolver hands out the manifest's slice verbatim: no cap at resolution.
+    assert_eq!(
+        resolve_key(&store, "temp/c/0/0").unwrap(),
+        Some(ChunkLocation::Store {
+            key: huge_key.clone(),
+            range: Some(br(0, huge_len)),
+        })
+    );
+    assert_eq!(
+        resolve_key(&store, "temp/c/0/1").unwrap(),
+        Some(ChunkLocation::External {
+            uri: Arc::from(huge_uri),
+            range: Some(br(0, huge_len)),
+        })
+    );
+
+    // Whole-chunk reads over the cap fail before any chunk read, on every read path.
+    for key in ["temp/c/0/0", "temp/c/0/1"] {
+        backing.take_calls();
+        let kind = |r: Result<(), Error>| r.unwrap_err().kind();
+        assert_eq!(
+            kind(get(&store, key).map(drop)),
+            ErrorKind::LimitExceeded,
+            "{key}"
+        );
+        assert_eq!(
+            kind(get_range(&store, key, 0, huge_len).map(drop)),
+            ErrorKind::LimitExceeded,
+            "{key}"
+        );
+        assert_eq!(
+            kind(get_ranges(&store, key, &[br(0, 4), br(0, huge_len)]).map(drop)),
+            ErrorKind::LimitExceeded,
+            "{key}"
+        );
+        assert_eq!(
+            kind(get_many(&store, &[key]).map(drop)),
+            ErrorKind::LimitExceeded,
+            "{key}"
+        );
+        let calls = backing.take_calls();
+        assert!(
+            !touches(&calls, "chunks/") && !calls.iter().any(is_external),
+            "{key}: {calls:?}"
+        );
+        // A sub-range within the cap succeeds.
+        assert_eq!(get_range(&store, key, 0, 4).unwrap().unwrap().len(), 4);
+    }
+    assert_eq!(
+        get_range(&store, "temp/c/0/0", 0, 4).unwrap().unwrap(),
+        vec![7u8; 4]
+    );
+    assert_eq!(
+        get_range(&store, "temp/c/0/1", 2, 6).unwrap().unwrap(),
+        vec![8u8; 4]
+    );
+
+    // The store's own external entry points obey the same cap (and the declared containers).
+    let auth = EndpointPolicy::default()
+        .authorize(Origin::Local, huge_uri)
+        .unwrap();
+    backing.take_calls();
+    let err = run(store.get_external_ranges(&auth, &[br(0, huge_len)])).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    let opts = GetOptions::default().with_range(GetRange::Bounded(br(0, huge_len)));
+    let err = run(store.get_external(&auth, opts)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    assert!(backing.take_calls().is_empty());
+
+    // A lowered cap: 32-byte chunks, 16-byte limit.
+    let capped =
+        open(builder(&backing).limits(ReadLimits::default().with_max_chunk_bytes(16))).unwrap();
+    for key in ["temp/c/1/0", "temp/c/1/1"] {
+        backing.take_calls();
+        assert_eq!(
+            get(&capped, key).unwrap_err().kind(),
+            ErrorKind::LimitExceeded,
+            "{key}"
+        );
+        assert_eq!(
+            get_many(&capped, &[key]).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            get_range(&capped, key, 0, 17).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            get_ranges(&capped, key, &[br(0, 17)]).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        // `GetOptions::max_bytes` lowers the cap further.
+        let opts = GetOptions::default()
+            .with_range(GetRange::Bounded(br(0, 4)))
+            .with_max_bytes(2);
+        assert_eq!(
+            get_with(&capped, key, opts).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        let calls = backing.take_calls();
+        assert!(
+            !touches(&calls, "chunks/") && !calls.iter().any(is_external),
+            "{key}: {calls:?}"
+        );
+
+        // Reads within the cap succeed: a suffix, a sub-range, a range list.
+        let tail = get_with(
+            &capped,
+            key,
+            GetOptions::default().with_range(GetRange::Suffix(4)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(&tail.bytes[..], &small[28..]);
+        assert_eq!(tail.total_size, Some(32));
+        assert_eq!(
+            get_range(&capped, key, 0, 16).unwrap().unwrap(),
+            &small[..16]
+        );
+        assert_eq!(
+            get_ranges(&capped, key, &[br(24, 8), br(0, 8)])
+                .unwrap()
+                .unwrap(),
+            vec![small[24..].to_vec(), small[..8].to_vec()]
+        );
+    }
+}
+
+/// A backing store that caches bounded reads (like a range-caching HTTP layer), counts cache
+/// misses, stamps every response with a validator and enforces `if_match`.
+struct CachingCountingBacking {
+    inner: MemoryStore,
+    range_cache: Mutex<HashMap<(String, ByteRange), Bytes>>,
+    index_range: ByteRange,
+    index_range_misses: AtomicUsize,
+    range_misses: AtomicUsize,
+    if_match_requests: AtomicUsize,
+}
+
+const ETAG: &str = "\"etag-1\"";
+
+impl Store for CachingCountingBacking {
+    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+        Box::pin(async move {
+            if let Some(v) = opts.if_match {
+                self.if_match_requests.fetch_add(1, Ordering::Relaxed);
+                if v != ETAG {
+                    return Err(Error::new(ErrorKind::SourceChanged, "etag mismatch").with_key(key));
+                }
+            }
+            let Some(GetRange::Bounded(r)) = opts.range else {
+                return Ok(self
+                    .inner
+                    .get(key, opts)
+                    .await?
+                    .map(|res| res.with_validator(ETAG)));
+            };
+            let cache_key = (key.to_string(), r);
+            let hit = self.range_cache.lock().unwrap().get(&cache_key).cloned();
+            if let Some(bytes) = hit {
+                return Ok(Some(GetResult::new(bytes).with_validator(ETAG)));
+            }
+            self.range_misses.fetch_add(1, Ordering::Relaxed);
+            if r == self.index_range {
+                self.index_range_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            let fetched = self.inner.get(key, opts).await?;
+            if let Some(res) = &fetched {
+                self.range_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, res.bytes.clone());
+            }
+            Ok(fetched.map(|res| res.with_validator(ETAG)))
+        })
+    }
+
+    fn origin(&self) -> Origin {
+        Origin::Local
+    }
+
+    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+        self.inner.list_dir(prefix)
+    }
+}
+
+#[test]
+fn sharded_array_shard_index_reads_are_ranged_and_cacheable() {
+    let node_temp: [u8; 8] = [0x12; 8];
+    let snap_id: [u8; 12] = [0x22; 12];
+    let man_id: [u8; 12] = [0x32; 12];
+    let native_cid: [u8; 12] = [0x42; 12];
+    let native_key = format!("chunks/{}", encode_crockford(&native_cid));
+
+    let arr_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, 4],
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [1, 2],
+                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                "index_location": "end"
+            }
+        }],
+        "dimension_names": ["y", "x"]
+    });
+
+    let mut shard_bytes = f32_bytes(&[10.0, 20.0, 30.0, 40.0]);
+    // Shard index at end: two 8-byte inner chunks at offsets 0 and 8.
+    for v in [0u64, 8, 8, 8] {
+        shard_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let shard_len = shard_bytes.len() as u64;
+
+    let prefix_pad = 32u64;
+    let mut blob = vec![0xAAu8; prefix_pad as usize];
+    blob.extend_from_slice(&shard_bytes);
+    blob.extend_from_slice(&[0xBBu8; 16]);
+
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        build_test_snapshot(
+            snap_id,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node_temp,
+                path: "/temp".into(),
+                zarr_json: serde_json::to_vec(&arr_meta).unwrap(),
+                shape: vec![(1, 1), (4, 4)],
+                dim_names: vec!["y".into(), "x".into()],
+                manifests: vec![(man_id, vec![(0, 1), (0, 1)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_id)),
+        build_test_manifest(
+            man_id,
+            node_temp,
+            &[TestChunk::Native(
+                vec![0, 0],
+                native_cid,
+                prefix_pad,
+                shard_len,
+            )],
+        ),
+    );
+    mem.insert(native_key.clone(), blob);
+    mem.insert(
+        "refs/branch.main/00000001.json",
+        format!(r#"{{"snapshot":"{}"}}"#, encode_crockford(&snap_id)).into_bytes(),
+    );
+
+    // The last 32 bytes of the shard, in absolute coordinates of `chunks/<id>`.
+    let index_range = ByteRange::from_bounds(prefix_pad + 16, prefix_pad + shard_len).unwrap();
+    let backing = Arc::new(CachingCountingBacking {
+        inner: mem,
+        range_cache: Mutex::new(HashMap::new()),
+        index_range,
+        index_range_misses: AtomicUsize::new(0),
+        range_misses: AtomicUsize::new(0),
+        if_match_requests: AtomicUsize::new(0),
+    });
+    let store = open(IcechunkStore::builder(
+        Arc::clone(&backing) as Arc<dyn Store>
+    ))
+    .unwrap();
+
+    // Shard index tail (last 2 * 16 bytes) of the native chunk, then the first inner chunk.
+    let suffix = GetOptions::default().with_range(GetRange::Suffix(32));
+    let tail = get_with(&store, "temp/c/0/0", suffix).unwrap().unwrap();
+    assert_eq!(tail.total_size, Some(shard_len));
+    assert_eq!(shard_len - tail.bytes.len() as u64, shard_len - 32);
+    assert_eq!(&tail.bytes[..], &shard_bytes[shard_bytes.len() - 32..]);
+    // The validator from the ranged store slice is passed through.
+    assert_eq!(tail.validator.as_deref(), Some(ETAG));
+    let c0 = get_range(&store, "temp/c/0/0", 0, 8).unwrap().unwrap();
+    assert_eq!(c0, f32_bytes(&[10.0, 20.0]));
+    assert_eq!(backing.if_match_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
+    let misses_after_first = backing.range_misses.load(Ordering::Relaxed);
+    assert_eq!(misses_after_first, 2); // 1 shard index tail + 1 inner chunk
+
+    // Repeating both reads hits the backing range cache (0 new misses).
+    let tail_again = get_with(&store, "temp/c/0/0", suffix).unwrap().unwrap();
+    assert_eq!(tail_again.bytes, tail.bytes);
+    assert_eq!(get_range(&store, "temp/c/0/0", 0, 8).unwrap().unwrap(), c0);
+    assert_eq!(
+        backing.range_misses.load(Ordering::Relaxed),
+        misses_after_first
+    );
+    assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
+
+    // Concurrent range lists also go through the cacheable bounded reads.
+    let ranges = [br(0, 8), br(8, 8)];
+    let (w1, w2) = run(futures_util::future::join(
+        store.get_ranges("temp/c/0/0", &ranges, GetOptions::default()),
+        store.get_ranges("temp/c/0/0", &ranges, GetOptions::default()),
+    ));
+    let (w1, w2) = (w1.unwrap().unwrap(), w2.unwrap().unwrap());
+    assert_eq!(&w1[0][..], c0.as_slice());
+    assert_eq!(&w2[1][..], f32_bytes(&[30.0, 40.0]).as_slice());
+    assert_eq!(w1, w2);
+    assert_eq!(backing.if_match_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
+    // Only the not-yet-cached (8, 8) range can miss (at most once per concurrent caller).
+    let final_misses = backing.range_misses.load(Ordering::Relaxed);
+    assert!((misses_after_first + 1..=misses_after_first + 2).contains(&final_misses));
+
+    // `if_match` is forwarded to the backing read; a stale validator is `SourceChanged`.
+    let opts = GetOptions::default()
+        .with_range(GetRange::Bounded(br(8, 8)))
+        .with_if_match(ETAG);
+    let got = get_with(&store, "temp/c/0/0", opts).unwrap().unwrap();
+    assert_eq!(&got.bytes[..], f32_bytes(&[30.0, 40.0]).as_slice());
+    let stale = opts.with_if_match("\"etag-0\"");
+    assert_eq!(
+        get_with(&store, "temp/c/0/0", stale).unwrap_err().kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(backing.if_match_requests.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn v2_repo_file_resolves_branches_without_ref_objects() {
-    block_on(async {
-        let snaps = [[1u8; 12], [2u8; 12]];
-        let ids: Vec<String> = snaps.iter().map(|s| encode_crockford(s)).collect();
-        let man = [9u8; 12];
-        let node = [7u8; 8];
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            "repo",
-            build_icechunk_repo_v2(&snaps, &[("main", 1), ("dev", 0)]),
-        );
-        for (snap, id) in snaps.iter().zip(&ids) {
-            mem.insert(format!("snapshots/{id}"), simple_snapshot(*snap, man, node));
-        }
-        mem.insert(
-            format!("manifests/{}", encode_crockford(&man)),
-            build_icechunk_manifest(
-                man,
-                &[(node, &[TestChunk::Inline(vec![0, 0], vec![1, 2, 3, 4])])],
-            ),
-        );
-        let backing: Arc<dyn ZarrStore> = Arc::new(mem);
+    let snaps = [[1u8; 12], [2u8; 12]];
+    let ids: Vec<String> = snaps.iter().map(|s| encode_crockford(s)).collect();
+    let man = [9u8; 12];
+    let node = [7u8; 8];
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        "repo",
+        build_icechunk_repo_v2(&snaps, &[("main", 1), ("dev", 0)]),
+    );
+    for (snap, id) in snaps.iter().zip(&ids) {
+        mem.insert(format!("snapshots/{id}"), simple_snapshot(*snap, man, node));
+    }
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man)),
+        build_icechunk_manifest(
+            man,
+            &[(node, &[TestChunk::Inline(vec![0, 0], vec![1, 2, 3, 4])])],
+        ),
+    );
+    let backing: Arc<dyn Store> = Arc::new(mem);
+    let limits = ReadLimits::default();
+    let resolve =
+        |r: &IcechunkRef| run(IcechunkStore::resolve(&*backing, r, &limits)).map(|s| s.to_string());
 
-        assert!(looks_like_icechunk(&*backing, &IcechunkRef::Default).await);
-        assert_eq!(
-            resolve_snapshot_id(&*backing, &IcechunkRef::Default)
-                .await
-                .unwrap(),
-            ids[1]
-        );
-        assert_eq!(
-            resolve_snapshot_id(&*backing, &IcechunkRef::Branch("dev".into()))
-                .await
-                .unwrap(),
-            ids[0]
-        );
-        let err = resolve_snapshot_id(&*backing, &IcechunkRef::Branch("nope".into()))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, VirtualStoreError::NotFound { .. }), "{err:?}");
+    assert_eq!(resolve(&IcechunkRef::main()).unwrap(), ids[1]);
+    assert_eq!(resolve(&"branch:dev".parse().unwrap()).unwrap(), ids[0]);
+    let err = resolve(&"branch:nope".parse().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+    let err = resolve(&"tag:nope".parse().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
 
-        let store = IcechunkStore::open(Arc::clone(&backing), &IcechunkRef::Default)
-            .await
-            .unwrap();
-        assert_eq!(store.snapshot_id(), ids[1]);
-        let h = store.hierarchy();
-        assert_eq!(h.group("").unwrap().attributes["title"], "root");
-        let meta = h.array("grp/a").unwrap();
-        assert_eq!(meta.shape, vec![2, 2]);
-        assert_eq!(meta.chunk_shape, vec![2, 2]);
-        assert_eq!(
-            meta.dimension_names,
-            Some(vec![Some("y".into()), Some("x".into())])
-        );
-        assert_eq!(
-            store.get("grp/a/c/0/0").await.unwrap().unwrap(),
-            vec![1, 2, 3, 4]
-        );
-        // A hole inside the chunk grid and a key outside any array are both absent.
-        assert_eq!(store.get("grp/a/c/1/1").await.unwrap(), None);
-        assert_eq!(store.get("grp/b/c/0/0").await.unwrap(), None);
-        assert_eq!(store.get("grp/a/c/x/y").await.unwrap(), None);
-        // Group metadata is synthesized as v3 JSON.
-        let group_json: Value =
-            serde_json::from_slice(&store.get("zarr.json").await.unwrap().unwrap()).unwrap();
-        assert_eq!(group_json["node_type"], "group");
-        assert_eq!(group_json["attributes"]["title"], "root");
-        assert_eq!(store.size("grp/a/c/0/0").await.unwrap(), Some(4));
-    });
+    let store = open(IcechunkStore::builder(Arc::clone(&backing))).unwrap();
+    assert_eq!(store.snapshot_id().as_str(), ids[1]);
+    let h = store.hierarchy();
+    assert_eq!(h.group("").unwrap().attributes["title"], "root");
+    let meta = h.array("grp/a").unwrap();
+    assert_eq!(meta.shape, vec![2, 2]);
+    assert_eq!(meta.chunk_shape, vec![2, 2]);
+    assert_eq!(
+        meta.dimension_names,
+        Some(vec![Some("y".into()), Some("x".into())])
+    );
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    // A hole inside the chunk grid and a key outside any array are both absent.
+    assert_eq!(get(&store, "grp/a/c/1/1").unwrap(), None);
+    assert_eq!(get(&store, "grp/b/c/0/0").unwrap(), None);
+    assert_eq!(get(&store, "grp/a/c/x/y").unwrap(), None);
+    // Group metadata is synthesized as v3 JSON.
+    let group_json: Value =
+        serde_json::from_slice(&get(&store, "zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(group_json["node_type"], "group");
+    assert_eq!(group_json["attributes"]["title"], "root");
+    assert_eq!(size(&store, "grp/a/c/0/0").unwrap(), Some(4));
 }
+
+// ============================================================================
+// Binary envelope and FlatBuffers
+// ============================================================================
 
 #[test]
 fn icechunk_file_header_is_validated_and_decompression_is_capped() {
@@ -778,325 +1034,1178 @@ fn icechunk_file_header_is_validated_and_decompression_is_capped() {
         let (ver, out) = unwrap_icechunk_file(&wrapped, FILE_TYPE_MANIFEST, 1 << 20).unwrap();
         assert_eq!(ver, 1);
         assert_eq!(out, payload);
-        let err = unwrap_icechunk_file(&wrapped, FILE_TYPE_MANIFEST, 1024).unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::CapExceeded { .. }),
-            "zstd={zstd}: {err:?}"
-        );
+        // Exactly at the cap is fine; one byte under is not.
+        assert!(unwrap_icechunk_file(&wrapped, FILE_TYPE_MANIFEST, payload.len()).is_ok());
+        for cap in [1024, payload.len() - 1] {
+            let err = unwrap_icechunk_file(&wrapped, FILE_TYPE_MANIFEST, cap).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::LimitExceeded, "zstd={zstd}: {err:?}");
+        }
         let err = unwrap_icechunk_file(&wrapped, FILE_TYPE_SNAPSHOT, 1 << 20).unwrap_err();
-        assert!(matches!(err, VirtualStoreError::BadField { .. }));
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
     }
-    let mut v9 = wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &payload);
-    v9[ICECHUNK_MAGIC.len() + IMPL_NAME_LEN] = 9;
-    assert!(matches!(
-        unwrap_icechunk_file(&v9, FILE_TYPE_MANIFEST, 1 << 20),
-        Err(VirtualStoreError::UnsupportedVersion(9))
-    ));
+    let version_at = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN;
+    let mut v2 = wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &payload);
+    v2[version_at] = 2;
+    assert_eq!(
+        unwrap_icechunk_file(&v2, FILE_TYPE_MANIFEST, 1 << 20)
+            .unwrap()
+            .0,
+        2
+    );
+    for bad_version in [0u8, 3, 9] {
+        let mut bad = wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &payload);
+        bad[version_at] = bad_version;
+        assert_eq!(
+            unwrap_icechunk_file(&bad, FILE_TYPE_MANIFEST, 1 << 20)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported,
+            "version {bad_version}"
+        );
+    }
     let mut bad_comp = wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &payload);
-    bad_comp[ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 2] = 7;
-    assert!(matches!(
-        unwrap_icechunk_file(&bad_comp, FILE_TYPE_MANIFEST, 1 << 20),
-        Err(VirtualStoreError::Unsupported { .. })
-    ));
-    assert!(unwrap_icechunk_file(b"not an icechunk file", FILE_TYPE_MANIFEST, 1 << 20).is_err());
+    bad_comp[version_at + 2] = 7;
+    assert_eq!(
+        unwrap_icechunk_file(&bad_comp, FILE_TYPE_MANIFEST, 1 << 20)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    let header_only = &wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &[])[..HEADER_LEN - 1];
+    for not_icechunk in [&b"not an icechunk file"[..], b"", header_only] {
+        assert_eq!(
+            unwrap_icechunk_file(not_icechunk, FILE_TYPE_MANIFEST, 1 << 20)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
     // Corrupt zstd payloads fail cleanly instead of panicking.
     let mut corrupt = wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &payload);
     let n = corrupt.len();
     corrupt[HEADER_LEN + 6..n].fill(0xFF);
-    assert!(unwrap_icechunk_file(&corrupt, FILE_TYPE_MANIFEST, 1 << 20).is_err());
+    assert_eq!(
+        unwrap_icechunk_file(&corrupt, FILE_TYPE_MANIFEST, 1 << 20)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidMetadata
+    );
+
+    // The raw-object bound used for fetching is overflow-safe and never below the decoded cap.
+    assert_eq!(max_raw_object_bytes(usize::MAX), usize::MAX);
+    assert!(max_raw_object_bytes(0) >= HEADER_LEN);
+    assert!(max_raw_object_bytes(1 << 20) > (1 << 20) + HEADER_LEN);
 }
 
 #[test]
 fn truncated_flatbuffers_are_rejected_without_panicking() {
     let snap = simple_snapshot([3; 12], [4; 12], [5; 8]);
-    let (_, fb) = unwrap_icechunk_file(&snap, FILE_TYPE_SNAPSHOT, 1 << 20).unwrap();
-    for cut in [0, 4, 8, fb.len() / 4, fb.len() / 2] {
-        let wrapped = wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, false, &fb[..cut]);
-        assert!(
-            parse_snapshot_bytes(&wrapped, 1 << 20).is_err(),
-            "cut={cut}"
-        );
-    }
-}
-
-#[test]
-fn config_allowlist_and_remote_ssrf_guard_apply_to_virtual_chunks() {
-    block_on(async {
-        let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
-        let snap_id = encode_crockford(&snap);
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            format!("snapshots/{snap_id}"),
-            simple_snapshot(snap, man, node),
-        );
-        mem.insert(
-            format!("manifests/{}", encode_crockford(&man)),
-            build_icechunk_manifest(
-                man,
-                &[(
-                    node,
-                    &[
-                        TestChunk::Virtual(
-                            vec![0, 0],
-                            "https://ok.example/data/a.bin".into(),
-                            0,
-                            4,
-                        ),
-                        TestChunk::Virtual(vec![0, 1], "https://other.example/a.bin".into(), 0, 4),
-                        TestChunk::Virtual(vec![1, 0], "/etc/passwd".into(), 0, 4),
-                    ],
-                )],
-            ),
-        );
-        mem.insert("https://ok.example/data/a.bin", vec![1, 2, 3, 4]);
-        mem.insert("https://other.example/a.bin", vec![5, 6, 7, 8]);
-        let backing: Arc<dyn ZarrStore> = Arc::new(mem);
-
-        // No allowlist: any URL is fetched from a non-remote backing store.
-        let open = IcechunkStore::open_snapshot(Arc::clone(&backing), &snap_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            open.get("grp/a/c/0/1").await.unwrap().unwrap(),
-            vec![5, 6, 7, 8]
-        );
-
-        // Explicit allowlist from config (no environment variables involved).
-        let cfg =
-            VirtualStoreConfig::default().with_allowed_url_prefixes(["https://ok.example/data/"]);
-        let store = IcechunkStore::open_snapshot_with_config(Arc::clone(&backing), &snap_id, cfg)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.get("grp/a/c/0/0").await.unwrap().unwrap(),
-            vec![1, 2, 3, 4]
-        );
-        for key in ["grp/a/c/0/1", "grp/a/c/1/0"] {
-            let err = store.get(key).await.unwrap_err();
-            assert!(
-                matches!(err, VirtualStoreError::Forbidden(_)),
-                "{key}: {err:?}"
-            );
-        }
-        assert!(matches!(
-            store.resolve_chunk("grp/a/c/0/1").await,
-            Err(VirtualStoreError::Forbidden(_))
-        ));
-    });
-}
-
-#[test]
-fn config_manifest_cap_is_enforced_when_opening_snapshots() {
-    block_on(async {
-        let (snap, man, node) = ([1u8; 12], [2u8; 12], [3u8; 8]);
-        let snap_id = encode_crockford(&snap);
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            format!("snapshots/{snap_id}"),
-            simple_snapshot(snap, man, node),
-        );
-        let backing: Arc<dyn ZarrStore> = Arc::new(mem);
-        let cfg = VirtualStoreConfig::default().with_max_manifest_bytes(16);
-        let err = IcechunkStore::open_snapshot_with_config(backing, &snap_id, cfg)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, VirtualStoreError::CapExceeded { .. }),
-            "{err:?}"
-        );
-    });
-}
-
-#[test]
-fn config_yaml_virtual_chunk_containers_are_parsed() {
-    let yaml = "virtual_chunk_containers:\n  - url_prefix: \"s3://a/\"\n  - url_prefix: 'https://b.example'\nother: 1\n";
-    assert_eq!(
-        parse_vcc_policy_from_config_yaml(yaml),
-        VccPolicy::Restricted(vec!["s3://a/".to_string(), "https://b.example".to_string()])
+    let man = build_icechunk_manifest(
+        [4; 12],
+        &[([5; 8], &[TestChunk::Inline(vec![0, 0], vec![1, 2, 3])])],
     );
-    for empty in [
-        "virtual_chunk_containers: []\n",
-        "virtual_chunk_containers: {}\n",
-        "virtual_chunk_containers:\nother: 1\n",
+    let repo = build_icechunk_repo_v2(&[[3; 12]], &[("main", 0)]);
+    let max = 1 << 20;
+    for (raw, ty) in [
+        (&snap, FILE_TYPE_SNAPSHOT),
+        (&man, FILE_TYPE_MANIFEST),
+        (&repo, FILE_TYPE_REPO),
     ] {
-        assert_eq!(
-            parse_vcc_policy_from_config_yaml(empty),
-            VccPolicy::Restricted(vec![]),
-            "{empty:?}"
-        );
-    }
-    assert_eq!(
-        parse_vcc_policy_from_config_yaml("other: 1\n"),
-        VccPolicy::Unconfigured
-    );
-    assert_ne!(
-        IcechunkStore::config_yaml_fingerprint(Some(b"a")),
-        IcechunkStore::config_yaml_fingerprint(None)
-    );
-}
-
-#[test]
-fn empty_virtual_chunk_containers_deny_all_virtual_targets() {
-    block_on(async {
-        let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
-        let snap_id = encode_crockford(&snap);
-        for yaml in [
-            "virtual_chunk_containers: []\n",
-            "virtual_chunk_containers: {}\n",
-        ] {
-            let mut mem = MemoryStore::new();
-            mem.insert("config.yaml", yaml.as_bytes().to_vec());
-            mem.insert(
-                format!("snapshots/{snap_id}"),
-                simple_snapshot(snap, man, node),
-            );
-            mem.insert(
-                format!("manifests/{}", encode_crockford(&man)),
-                build_icechunk_manifest(
-                    man,
-                    &[(
-                        node,
-                        &[TestChunk::Virtual(
-                            vec![0, 0],
-                            "https://any.example/a.bin".into(),
-                            0,
-                            4,
-                        )],
-                    )],
-                ),
-            );
-            mem.insert("https://any.example/a.bin", vec![1, 2, 3, 4]);
-            let backing: Arc<dyn ZarrStore> = Arc::new(mem);
-            let store = IcechunkStore::open_snapshot(backing, &snap_id)
-                .await
-                .unwrap();
-            assert!(store.virtual_chunk_container_prefixes().is_empty());
-            assert!(matches!(
-                store.get("grp/a/c/0/0").await,
-                Err(VirtualStoreError::Forbidden(_))
-            ));
-            assert!(matches!(
-                store.resolve_chunk("grp/a/c/0/0").await,
-                Err(VirtualStoreError::Forbidden(_))
-            ));
-            assert!(matches!(
-                store
-                    .get_external_ranges("https://any.example/a.bin", &[(0, 4)])
-                    .await,
-                Err(VirtualStoreError::Forbidden(_))
-            ));
-        }
-    });
-}
-
-#[test]
-fn forged_native_sentinel_keys_cannot_read_raw_chunk_objects() {
-    block_on(async {
-        let (snap, man, node, cid) = ([6u8; 12], [8u8; 12], [9u8; 8], [0x55u8; 12]);
-        let snap_id = encode_crockford(&snap);
-        let chunk_key = format!("chunks/{}", encode_crockford(&cid));
-        let mut mem = MemoryStore::new();
-        mem.insert(
-            format!("snapshots/{snap_id}"),
-            simple_snapshot(snap, man, node),
-        );
-        mem.insert(
-            format!("manifests/{}", encode_crockford(&man)),
-            build_icechunk_manifest(man, &[(node, &[TestChunk::Native(vec![0, 0], cid, 2, 3)])]),
-        );
-        // A raw object (e.g. another array's chunk) that no manifest entry points at in full.
-        mem.insert(chunk_key, b"abSECRETcd".to_vec());
-        let backing: Arc<dyn ZarrStore> = Arc::new(mem);
-        let store = IcechunkStore::open_snapshot(backing, &snap_id)
-            .await
-            .unwrap();
-        let cid_s = encode_crockford(&cid);
-
-        // Legitimate native read.
-        assert_eq!(store.get("grp/a/c/0/0").await.unwrap().unwrap(), b"SEC");
-        // Forged sentinels (old `{id}/{off}/{len}` shape or any other) resolve to nothing.
-        for forged in [
-            format!("__icechunk_native__/{cid_s}/0/10"),
-            format!("__icechunk_native__/{cid_s}"),
-            "__icechunk_native__/grp/a/c/1/1".to_string(),
-        ] {
-            assert_eq!(store.get(&forged).await.unwrap(), None, "{forged}");
-            assert_eq!(store.get_range(&forged, 0, 2).await.unwrap(), None);
-            assert_eq!(store.size(&forged).await.unwrap(), None);
-            assert_eq!(store.get_resolved_store_key(&forged).await.unwrap(), None);
-        }
-        // The key minted by the resolver still works through the batch path.
-        let keys = vec!["grp/a/c/0/0".to_string()];
-        let got = crate::virtual_store::fetch_chunk_payloads(&*store, &keys, false, 1)
-            .await
-            .unwrap();
-        assert_eq!(got, vec![Some(b"SEC".to_vec())]);
-    });
-}
-
-#[test]
-fn directly_constructed_refs_are_revalidated_on_resolution() {
-    block_on(async {
-        let backing = MemoryStore::new();
-        for bad in [
-            IcechunkRef::Branch("../../etc".into()),
-            IcechunkRef::Branch(String::new()),
-            IcechunkRef::Tag("v1/foo".into()),
-            IcechunkRef::Tag("a?b".into()),
-            IcechunkRef::Snapshot("snap%201".into()),
-            IcechunkRef::Snapshot("a/b".into()),
-        ] {
-            let err = resolve_snapshot_id(&backing, &bad).await.unwrap_err();
-            assert!(
-                matches!(err, VirtualStoreError::InvalidRef { .. }),
-                "{bad:?}: {err:?}"
-            );
-            let backing: Arc<dyn ZarrStore> = Arc::new(MemoryStore::new());
-            assert!(matches!(
-                IcechunkStore::open(backing, &bad).await,
-                Err(VirtualStoreError::InvalidRef { .. })
-            ));
-        }
-        assert_eq!(
-            resolve_snapshot_id(&backing, &IcechunkRef::Snapshot("ABC".into()))
-                .await
-                .unwrap(),
-            "ABC"
-        );
-    });
-}
-
-#[test]
-fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
-    block_on(async {
-        // v2 `repo` file with only a "dev" branch: `main` cannot be resolved anywhere.
-        let snaps = [[1u8; 12]];
-        let mut mem = MemoryStore::new();
-        mem.insert("repo", build_icechunk_repo_v2(&snaps, &[("dev", 0)]));
-        let before = mem.get_count();
-        let err = resolve_snapshot_id(&mem, &IcechunkRef::Default)
-            .await
+        let (_, fb) = unwrap_icechunk_file(raw, ty, max).unwrap();
+        for cut in [0, 4, 8, fb.len() / 4, fb.len() / 2] {
+            let wrapped = wrap_icechunk_binary(ty, false, &fb[..cut]);
+            let err = match ty {
+                FILE_TYPE_SNAPSHOT => parse_snapshot_bytes(&wrapped, max).map(|_| ()),
+                FILE_TYPE_MANIFEST => parse_manifest_bytes(&wrapped, max).map(|_| ()),
+                _ => parse_repo_info_ref(&wrapped, &IcechunkRef::main(), max).map(|_| ()),
+            }
             .unwrap_err();
-        assert!(matches!(err, VirtualStoreError::NotFound { .. }), "{err:?}");
-        // One probe of refs/branch.main/ref.json plus exactly one `repo` read.
-        assert_eq!(mem.get_count() - before, 2);
-    });
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidMetadata,
+                "type={ty} cut={cut}"
+            );
+        }
+    }
+    // The untruncated objects parse.
+    assert!(parse_snapshot_bytes(&snap, max).is_ok());
+    assert!(parse_manifest_bytes(&man, max).is_ok());
+    assert_eq!(
+        parse_repo_info_ref(&repo, &IcechunkRef::main(), max)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        encode_crockford(&[3; 12])
+    );
 }
 
 #[test]
 fn snapshots_with_duplicate_node_paths_are_rejected() {
-    let spec = |node: u8| TestArraySpec {
+    let spec = |node: u8, path: &str| TestArraySpec {
         node_id: [node; 8],
-        path: "/grp/a".into(),
+        path: path.into(),
         zarr_json: simple_array_json(),
         shape: vec![(2, 2), (2, 2)],
         dim_names: vec!["y".into(), "x".into()],
         manifests: vec![],
     };
-    let raw = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1), spec(2)]);
-    let err = parse_snapshot_bytes(&raw, DEFAULT_MAX_CHUNK_BYTES).unwrap_err();
-    assert!(err.to_string().contains("duplicate node path"), "{err}");
+    let max = ReadLimits::default().max_manifest_bytes();
+    for (a, b) in [
+        ("/grp/a", "/grp/a"),
+        ("/grp/a", "/grp/a/"),
+        ("/grp/a", "grp/a"),
+    ] {
+        let raw = build_test_snapshot(
+            [3u8; 12],
+            br#"{"attributes":{}}"#,
+            &[spec(1, a), spec(2, b)],
+        );
+        let err = parse_snapshot_bytes(&raw, max).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{a:?} {b:?}");
+    }
+    // An array may not shadow the root group either.
+    let raw = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1, "/")]);
+    assert_eq!(
+        parse_snapshot_bytes(&raw, max).unwrap_err().kind(),
+        ErrorKind::InvalidMetadata
+    );
     // A single node still parses.
-    let ok = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1)]);
-    assert!(parse_snapshot_bytes(&ok, DEFAULT_MAX_CHUNK_BYTES).is_ok());
+    let ok = build_test_snapshot([3u8; 12], br#"{"attributes":{}}"#, &[spec(1, "/grp/a")]);
+    assert!(parse_snapshot_bytes(&ok, max).is_ok());
+
+    // And the store refuses to open such a snapshot.
+    let raw = build_test_snapshot(
+        [3u8; 12],
+        br#"{"attributes":{}}"#,
+        &[spec(1, "/grp/a"), spec(2, "/grp/a")],
+    );
+    let mut mem = MemoryStore::new();
+    mem.insert(format!("snapshots/{}", encode_crockford(&[3u8; 12])), raw);
+    let err =
+        open(IcechunkStore::builder(Arc::new(mem)).version(snapshot_ref(&[3u8; 12]))).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+}
+
+// ============================================================================
+// Virtual chunk security
+// ============================================================================
+
+#[test]
+fn endpoint_allowlist_and_ssrf_guard_apply_to_virtual_chunks() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[
+            TestChunk::Virtual(vec![0, 0], "https://ok.example/data/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![0, 1], "https://other.example/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![1, 0], "/etc/passwd".into(), 0, 4),
+            TestChunk::Virtual(
+                vec![1, 1],
+                "http://169.254.169.254/latest/meta-data".into(),
+                0,
+                4,
+            ),
+        ],
+    );
+    mem.insert("https://ok.example/data/a.bin", vec![1, 2, 3, 4]);
+    mem.insert("https://other.example/a.bin", vec![5, 6, 7, 8]);
+    mem.insert("etc/passwd", vec![0xEE; 4]);
+    mem.insert("http://169.254.169.254/latest/meta-data", vec![0xEE; 4]);
+    let snap_ref = snapshot_ref(&snap);
+
+    // No config.yaml + EndpointPolicyOnly + default policy: public URLs are read; local paths and
+    // private-network endpoints are not.
+    let backing = recording(mem.clone());
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/1").unwrap().unwrap(),
+        vec![5, 6, 7, 8]
+    );
+    backing.take_calls();
+    for key in ["grp/a/c/1/0", "grp/a/c/1/1"] {
+        let err = get(&store, key).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{key}: {err:?}");
+    }
+    assert!(!backing.take_calls().iter().any(is_external));
+
+    // Explicit allowlist (no environment variables involved).
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+            .endpoints(prefixes(&["https://ok.example/data/"])),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    backing.take_calls();
+    for key in ["grp/a/c/0/1", "grp/a/c/1/0", "grp/a/c/1/1"] {
+        let err = get(&store, key).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{key}: {err:?}");
+        let err = get_range(&store, key, 0, 2).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{key}: {err:?}");
+        let err = get_ranges(&store, key, &[br(0, 2)]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{key}: {err:?}");
+    }
+    // In a batch, the refusal happens before any target is read (including the allowed one).
+    let err = get_many(&store, &["grp/a/c/0/0", "grp/a/c/0/1"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+    assert!(!backing.take_calls().iter().any(is_external));
+    // The endpoint policy is applied when reading, not when resolving: the resolver only
+    // enforces the repository's containers.
+    assert_eq!(
+        resolve_key(&store, "grp/a/c/0/1").unwrap(),
+        Some(ChunkLocation::External {
+            uri: Arc::from("https://other.example/a.bin"),
+            range: Some(br(0, 4)),
+        })
+    );
+
+    // Remote-origin backing: local paths are refused even with LocalTargets::AnyPath, and
+    // private-network endpoints are refused by the default remote rule.
+    let remote = Arc::new(RecordingStore::new(mem, Origin::Remote));
+    let store = open(
+        builder(&remote)
+            .version(snap_ref)
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath)),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    remote.take_calls();
+    for key in ["grp/a/c/1/0", "grp/a/c/1/1"] {
+        let err = get(&store, key).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{key}: {err:?}");
+    }
+    assert!(!remote.take_calls().iter().any(is_external));
+}
+
+#[test]
+fn undeclared_containers_deny_by_default_and_endpoint_policy_only_is_an_opt_in() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[
+            TestChunk::Virtual(vec![0, 0], "https://data.example/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![0, 1], "http://127.0.0.1/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![1, 0], "https://other.example/b.bin".into(), 0, 4),
+            TestChunk::Inline(vec![1, 1], vec![9, 9, 9, 9]),
+        ],
+    );
+    mem.insert("https://data.example/a.bin", vec![1, 2, 3, 4]);
+    mem.insert("http://127.0.0.1/a.bin", vec![5, 6, 7, 8]);
+    mem.insert("https://other.example/b.bin", vec![4, 3, 2, 1]);
+    let backing = recording(mem.clone());
+    let snap_ref = snapshot_ref(&snap);
+
+    // Default: the repository has no config.yaml, so every virtual chunk is refused, even with
+    // a wide-open endpoint policy. Non-virtual chunks still read.
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .endpoints(EndpointPolicy::default().remote_targets(RemoteTargets::Unrestricted)),
+    )
+    .unwrap();
+    backing.take_calls();
+    for key in ["grp/a/c/0/0", "grp/a/c/0/1", "grp/a/c/1/0"] {
+        assert_eq!(
+            get(&store, key).unwrap_err().kind(),
+            ErrorKind::Forbidden,
+            "{key}"
+        );
+        assert_eq!(
+            resolve_key(&store, key).unwrap_err().kind(),
+            ErrorKind::Forbidden,
+            "{key}"
+        );
+    }
+    assert_eq!(
+        get_many(&store, &["grp/a/c/1/1", "grp/a/c/0/0"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Forbidden
+    );
+    let auth = EndpointPolicy::default()
+        .authorize(Origin::Local, "https://data.example/a.bin")
+        .unwrap();
+    assert_eq!(
+        run(store.get_external(&auth, GetOptions::default()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Forbidden
+    );
+    assert!(!backing.take_calls().iter().any(is_external));
+    assert_eq!(get(&store, "grp/a/c/1/1").unwrap().unwrap(), vec![9; 4]);
+
+    // EndpointPolicyOnly: virtual chunks pass iff the EndpointPolicy allows them.
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        get(&store, "grp/a/c/1/0").unwrap().unwrap(),
+        vec![4, 3, 2, 1]
+    );
+    assert_eq!(
+        get(&store, "grp/a/c/0/1").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        run(store.get_external(&auth, GetOptions::default()))
+            .unwrap()
+            .unwrap()
+            .bytes,
+        Bytes::from_static(&[1, 2, 3, 4])
+    );
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+            .endpoints(prefixes(&["https://data.example/"])),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        get(&store, "grp/a/c/1/0").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+
+    // A declared container list wins over EndpointPolicyOnly: it does not widen it.
+    let mut declared = mem;
+    declared.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://other.example/\n".to_vec(),
+    );
+    let store = open(
+        IcechunkStore::builder(Arc::new(declared))
+            .version(snap_ref)
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/1/0").unwrap().unwrap(),
+        vec![4, 3, 2, 1]
+    );
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+}
+
+#[test]
+fn config_yaml_source_can_be_fetched_supplied_or_absent() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[TestChunk::Virtual(
+            vec![0, 0],
+            "https://data.example/a.bin".into(),
+            0,
+            4,
+        )],
+    );
+    mem.insert("https://data.example/a.bin", vec![1, 2, 3, 4]);
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://data.example/\n".to_vec(),
+    );
+    let backing = recording(mem);
+    let snap_ref = snapshot_ref(&snap);
+    let key = "grp/a/c/0/0";
+    let fetched_config = |calls: &[Call]| calls.iter().any(|c| c.target() == "config.yaml");
+
+    // Fetch (the default) reads the repository's file.
+    backing.take_calls();
+    let store = open(builder(&backing).version(snap_ref.clone())).unwrap();
+    assert!(fetched_config(&backing.take_calls()));
+    assert_eq!(get(&store, key).unwrap().unwrap(), vec![1, 2, 3, 4]);
+
+    // Bytes replace the stored file without reading it.
+    for (yaml, allowed) in [
+        (
+            &b"virtual_chunk_containers:\n  - url_prefix: https://data.example/\n"[..],
+            true,
+        ),
+        (
+            b"virtual_chunk_containers:\n  - url_prefix: https://other.example/\n",
+            false,
+        ),
+        (b"virtual_chunk_containers: []\n", false),
+        (b"", false), // undeclared -> Deny
+    ] {
+        let store = open(
+            builder(&backing)
+                .version(snap_ref.clone())
+                .config_yaml(ConfigYaml::Bytes(yaml)),
+        )
+        .unwrap();
+        assert!(!fetched_config(&backing.take_calls()));
+        match get(&store, key) {
+            Ok(got) => assert!(allowed && got == Some(vec![1, 2, 3, 4])),
+            Err(e) => assert!(!allowed && e.kind() == ErrorKind::Forbidden, "{e:?}"),
+        }
+    }
+    // Empty bytes are "undeclared", so EndpointPolicyOnly applies.
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .config_yaml(ConfigYaml::Bytes(b"# nothing here\n"))
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly),
+    )
+    .unwrap();
+    assert_eq!(get(&store, key).unwrap().unwrap(), vec![1, 2, 3, 4]);
+
+    // Unreadable supplied bytes fail the open, attributed to config.yaml.
+    for (yaml, kind) in [
+        (
+            &b"virtual_chunk_containers: [{url_prefix: https://data.example/}]\n"[..],
+            ErrorKind::Unsupported,
+        ),
+        (b"\xff\xfe", ErrorKind::InvalidMetadata),
+    ] {
+        let err = open(
+            builder(&backing)
+                .version(snap_ref.clone())
+                .config_yaml(ConfigYaml::Bytes(yaml)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(err.key(), Some("config.yaml"));
+    }
+
+    // Absent ignores the stored file: undeclared, so Deny unless opted in.
+    backing.take_calls();
+    let store = open(
+        builder(&backing)
+            .version(snap_ref.clone())
+            .config_yaml(ConfigYaml::Absent),
+    )
+    .unwrap();
+    assert!(!fetched_config(&backing.take_calls()));
+    assert_eq!(get(&store, key).unwrap_err().kind(), ErrorKind::Forbidden);
+    let store = open(
+        builder(&backing)
+            .version(snap_ref)
+            .config_yaml(ConfigYaml::Absent)
+            .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly),
+    )
+    .unwrap();
+    assert_eq!(get(&store, key).unwrap().unwrap(), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn config_manifest_cap_is_enforced_for_snapshots_and_manifests() {
+    let (snap, man, node) = ([1u8; 12], [2u8; 12], [3u8; 8]);
+    let mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[TestChunk::Inline(vec![0, 0], vec![0x5A; 8192])],
+    );
+    let backing: Arc<dyn Store> = Arc::new(mem);
+    let open_with = |max: usize| {
+        open(
+            IcechunkStore::builder(Arc::clone(&backing))
+                .version(snapshot_ref(&snap))
+                .limits(ReadLimits::default().with_max_manifest_bytes(max)),
+        )
+    };
+    let err = open_with(16).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+    // A cap large enough for the snapshot but not for the (lazily loaded) manifest.
+    let store = open_with(4096).unwrap();
+    let err = get(&store, "grp/a/c/0/0").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    let store = open_with(1 << 20).unwrap();
+    assert_eq!(get(&store, "grp/a/c/0/0").unwrap().unwrap().len(), 8192);
+}
+
+#[test]
+fn config_yaml_virtual_chunk_containers_are_parsed() {
+    let declared = |list: &[&str]| {
+        VccPolicy::Declared(list.iter().map(|p| UrlPrefix::new(*p).unwrap()).collect())
+    };
+    let ok = [
+        (
+            "virtual_chunk_containers:\n  - url_prefix: \"s3://a/\"\n  - url_prefix: 'https://b.example'\nother: 1\n",
+            declared(&["s3://a/", "https://b.example"]),
+        ),
+        // Icechunk's mapping form (`name: {url_prefix, store}` in block style).
+        (
+            "virtual_chunk_containers:\n  s3:\n    name: s3\n    url_prefix: s3://bucket/\n    store: !s3_compatible\n      region: us-east-1\n  web:\n    url_prefix: https://web.example/data\n",
+            declared(&["s3://bucket/", "https://web.example/data"]),
+        ),
+        // Comments, trailing comments, and `#` inside a quoted value.
+        (
+            "# repo config\nvirtual_chunk_containers: # containers\n  - url_prefix: s3://a/ # note\n  # inner comment\n  - url_prefix: \"s3://b/#x\" # trailing\n",
+            declared(&["s3://a/", "s3://b/#x"]),
+        ),
+        // `prefix:` is accepted as an alias.
+        (
+            "virtual_chunk_containers:\n  - prefix: gs://c/\n",
+            declared(&["gs://c/"]),
+        ),
+        // `url_prefix` keys outside the containers block are ignored.
+        (
+            "virtual_chunk_containers:\n  - url_prefix: s3://a/\nother:\n  - url_prefix: s3://evil/\n",
+            declared(&["s3://a/"]),
+        ),
+        // Empty declarations deny every virtual target.
+        ("virtual_chunk_containers: []\n", declared(&[])),
+        ("virtual_chunk_containers: {}\n", declared(&[])),
+        ("virtual_chunk_containers: [] # none\n", declared(&[])),
+        ("virtual_chunk_containers: [ ]\n", declared(&[])),
+        ("virtual_chunk_containers: {  }\n", declared(&[])),
+        ("virtual_chunk_containers: ~\n", declared(&[])),
+        ("virtual_chunk_containers: null\n", declared(&[])),
+        ("virtual_chunk_containers:\nother: 1\n", declared(&[])),
+        ("virtual_chunk_containers:\n", declared(&[])),
+        // Nothing declared.
+        ("other: 1\n", VccPolicy::Undeclared),
+        ("", VccPolicy::Undeclared),
+        (
+            "# virtual_chunk_containers:\n#  - url_prefix: s3://a/\n",
+            VccPolicy::Undeclared,
+        ),
+    ];
+    for (yaml, expected) in ok {
+        assert_eq!(parse_vcc_policy(yaml).unwrap(), expected, "{yaml:?}");
+    }
+
+    let errors = [
+        // Flow-style non-empty collections cannot be read: fail closed, never "empty".
+        (
+            "virtual_chunk_containers: [{url_prefix: s3://a/}]\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers: {s3: {url_prefix: s3://a/}}\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers: [s3://a/]\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers:\n  - {url_prefix: s3://a/}\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers:\n  - url_prefix: [s3://a/]\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers:\n  - url_prefix: *anchor\n",
+            ErrorKind::Unsupported,
+        ),
+        // Quoting this scanner cannot interpret.
+        (
+            "virtual_chunk_containers:\n  - url_prefix: \"s3://a\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers:\n  - url_prefix: \"s3://a\\\"b\"\n",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "virtual_chunk_containers:\n  - url_prefix: \"s3://a\" trailing\n",
+            ErrorKind::Unsupported,
+        ),
+        // An empty prefix would match nothing useful and is malformed.
+        (
+            "virtual_chunk_containers:\n  - url_prefix: \"\"\n",
+            ErrorKind::InvalidMetadata,
+        ),
+        // Declaring the key twice is ambiguous.
+        (
+            "virtual_chunk_containers:\n  - url_prefix: s3://a/\nvirtual_chunk_containers: []\n",
+            ErrorKind::InvalidMetadata,
+        ),
+    ];
+    for (yaml, kind) in errors {
+        let err = parse_vcc_policy(yaml).unwrap_err();
+        assert_eq!(err.kind(), kind, "{yaml:?}: {err:?}");
+    }
+
+    // Declared prefixes match at clean boundaries end to end.
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[
+            TestChunk::Virtual(vec![0, 0], "s3://bucket/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![0, 1], "s3://bucket-other/a.bin".into(), 0, 4),
+            TestChunk::Virtual(vec![1, 0], "s3://bucket/%2e%2e/x.bin".into(), 0, 4),
+        ],
+    );
+    mem.insert("s3://bucket/a.bin", vec![1, 2, 3, 4]);
+    mem.insert("s3://bucket-other/a.bin", vec![5, 6, 7, 8]);
+    mem.insert("s3://bucket/%2e%2e/x.bin", vec![5, 6, 7, 8]);
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: s3://bucket\n".to_vec(),
+    );
+    let store = open(IcechunkStore::builder(Arc::new(mem)).version(snapshot_ref(&snap))).unwrap();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    for key in ["grp/a/c/0/1", "grp/a/c/1/0"] {
+        assert_eq!(
+            get(&store, key).unwrap_err().kind(),
+            ErrorKind::Forbidden,
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn empty_virtual_chunk_containers_deny_all_virtual_targets() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let uri = "https://any.example/a.bin";
+    for yaml in [
+        "virtual_chunk_containers: []\n",
+        "virtual_chunk_containers: {}\n",
+        "virtual_chunk_containers:\n",
+    ] {
+        let mut mem = simple_repo(
+            snap,
+            man,
+            node,
+            &[TestChunk::Virtual(vec![0, 0], uri.into(), 0, 4)],
+        );
+        mem.insert("config.yaml", yaml.as_bytes().to_vec());
+        mem.insert(uri, vec![1, 2, 3, 4]);
+        let backing = recording(mem);
+        // Even the most permissive builder settings cannot widen an explicit empty declaration.
+        let store = open(
+            builder(&backing)
+                .version(snapshot_ref(&snap))
+                .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+                .endpoints(EndpointPolicy::default().remote_targets(RemoteTargets::Unrestricted)),
+        )
+        .unwrap();
+        backing.take_calls();
+        let forbidden = |r: Result<(), Error>| r.unwrap_err().kind() == ErrorKind::Forbidden;
+        assert!(
+            forbidden(get(&store, "grp/a/c/0/0").map(|_| ())),
+            "{yaml:?}"
+        );
+        assert!(forbidden(get_many(&store, &["grp/a/c/0/0"]).map(|_| ())));
+        assert!(forbidden(resolve_key(&store, "grp/a/c/0/0").map(|_| ())));
+        let auth = EndpointPolicy::default()
+            .authorize(Origin::Local, uri)
+            .unwrap();
+        assert!(forbidden(
+            run(store.get_external_ranges(&auth, &[br(0, 4)])).map(|_| ())
+        ));
+        assert!(forbidden(
+            run(store.get_external(&auth, GetOptions::default())).map(|_| ())
+        ));
+        let calls = backing.take_calls();
+        assert!(!calls.iter().any(is_external), "{yaml:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn caller_keys_naming_backing_objects_are_unknown_keys() {
+    let (snap, man, node, cid) = ([6u8; 12], [8u8; 12], [9u8; 8], [0x55u8; 12]);
+    let cid_s = encode_crockford(&cid);
+    let chunk_key = format!("chunks/{cid_s}");
+    let mut mem = simple_repo(snap, man, node, &[TestChunk::Native(vec![0, 0], cid, 2, 3)]);
+    // A raw object (e.g. another array's chunk) that no manifest entry points at in full.
+    mem.insert(chunk_key.clone(), b"abSECRETcd".to_vec());
+    mem.insert("config.yaml", b"virtual_chunk_containers: []\n".to_vec());
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+
+    // Legitimate native read: exactly the manifest's slice.
+    assert_eq!(get(&store, "grp/a/c/0/0").unwrap().unwrap(), b"SEC");
+    assert_eq!(
+        resolve_key(&store, "grp/a/c/0/0").unwrap(),
+        Some(ChunkLocation::Store {
+            key: chunk_key.clone(),
+            range: Some(br(2, 3)),
+        })
+    );
+    backing.take_calls();
+
+    // Keys naming backing objects, or the old sentinel shape, are holes and never reach the
+    // backing store.
+    for forged in [
+        format!("__icechunk_native__/{cid_s}/0/10"),
+        format!("__icechunk_native__/{cid_s}"),
+        "__icechunk_native__/grp/a/c/1/1".to_string(),
+        chunk_key.clone(),
+        format!("/{chunk_key}"),
+        format!("chunks/{cid_s}/c/0/0"),
+        format!("grp/a/c/../../{chunk_key}"),
+        format!("manifests/{}", encode_crockford(&man)),
+        format!("snapshots/{}", encode_crockford(&snap)),
+        "config.yaml".to_string(),
+        "grp/a/c/1/1".to_string(),
+    ] {
+        assert_eq!(get(&store, &forged).unwrap(), None, "{forged}");
+        assert_eq!(get_range(&store, &forged, 0, 2).unwrap(), None, "{forged}");
+        assert_eq!(size(&store, &forged).unwrap(), None, "{forged}");
+        assert_eq!(get_ranges(&store, &forged, &[br(0, 2)]).unwrap(), None);
+        assert_eq!(get_many(&store, &[forged.as_str()]).unwrap(), vec![None]);
+        assert_eq!(resolve_key(&store, &forged).unwrap(), None, "{forged}");
+        let calls = backing.take_calls();
+        assert!(!touches(&calls, "chunks/"), "{forged}: {calls:?}");
+        assert!(!calls.iter().any(is_external), "{forged}: {calls:?}");
+    }
+
+    // The batch path reads the legitimate chunk as one ranged request.
+    assert_eq!(
+        get_many(&store, &["grp/a/c/0/0"]).unwrap(),
+        vec![Some(b"SEC".to_vec())]
+    );
+    assert_eq!(
+        backing.take_calls(),
+        vec![Call::Ranges(chunk_key, vec![br(2, 3)])]
+    );
+}
+
+// ============================================================================
+// Ref resolution
+// ============================================================================
+
+#[test]
+fn invalid_refs_are_rejected_at_construction_and_bad_ref_json_is_invalid_metadata() {
+    // Path-traversing names cannot even be constructed.
+    for bad in [
+        "branch:../../etc",
+        "branch:",
+        "tag:v1/foo",
+        "tag:a?b",
+        "snapshot:snap%201",
+        "snapshot:a/b",
+    ] {
+        assert_eq!(
+            bad.parse::<IcechunkRef>().unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "{bad}"
+        );
+    }
+
+    // An explicit snapshot id resolves without I/O.
+    let id = SnapshotId::new("1CECHNKREP0F1RSTCMT0").unwrap();
+    let backing = recording(MemoryStore::new());
+    let limits = ReadLimits::default();
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &*backing,
+            &IcechunkRef::Snapshot(id.clone()),
+            &limits
+        ))
+        .unwrap(),
+        id
+    );
+    assert_eq!(backing.call_count(), 0);
+
+    // A ref object naming an invalid snapshot id is malformed repository metadata.
+    for (key, version) in [
+        ("refs/branch.main/ref.json", IcechunkRef::main()),
+        (
+            "refs/branch.dev/00000001.json",
+            "branch:dev".parse().unwrap(),
+        ),
+        ("refs/tag.v1/ref.json", "tag:v1".parse().unwrap()),
+    ] {
+        for body in [
+            r#"{"snapshot":"snap%201"}"#,
+            r#"{"snapshot":"../../etc/passwd"}"#,
+            r#"{"snapshot":"1cechnkrep0f1rstcmt0"}"#,
+            r#"{"snapshot":42}"#,
+            r#"{}"#,
+            "not json",
+        ] {
+            let mut mem = MemoryStore::new();
+            mem.insert(key, body.as_bytes().to_vec());
+            let mem = Arc::new(mem);
+            let err = run(IcechunkStore::resolve(&*mem, &version, &limits)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{key} {body}");
+            assert_eq!(err.key(), Some(key), "{key} {body}");
+            let err = open(IcechunkStore::builder(mem).version(version.clone())).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{key} {body}");
+        }
+    }
+
+    // A deleted tag is not found, even if its ref.json is still there.
+    let snap_id = encode_crockford(&[1; 12]);
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        "refs/tag.v1/ref.json",
+        format!(r#"{{"snapshot":"{snap_id}"}}"#).into_bytes(),
+    );
+    mem.insert("refs/tag.v1/ref.json.deleted", b"{}".to_vec());
+    let err = run(IcechunkStore::resolve(
+        &mem,
+        &"tag:v1".parse().unwrap(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+
+    // A snapshot object whose embedded id differs from the requested one is refused.
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{snap_id}"),
+        simple_snapshot([2; 12], [3; 12], [4; 8]),
+    );
+    let err =
+        open(IcechunkStore::builder(Arc::new(mem)).version(snapshot_ref(&[1; 12]))).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+    // A missing snapshot object is NotFound.
+    let err =
+        open(IcechunkStore::builder(Arc::new(MemoryStore::new())).version(snapshot_ref(&[1; 12])))
+            .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+}
+
+/// A remote store that cannot list (or whose listing is unsupported), recording every `get`.
+struct NoListStore {
+    mem: MemoryStore,
+    list_error: Option<ErrorKind>,
+    gets: Mutex<Vec<String>>,
+}
+
+impl NoListStore {
+    fn new(mem: MemoryStore, list_error: Option<ErrorKind>) -> Self {
+        Self {
+            mem,
+            list_error,
+            gets: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn gets(&self) -> Vec<String> {
+        self.gets.lock().unwrap().clone()
+    }
+}
+
+impl Store for NoListStore {
+    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
+        self.gets.lock().unwrap().push(key.to_string());
+        self.mem.get(key, opts)
+    }
+
+    fn origin(&self) -> Origin {
+        Origin::Remote
+    }
+
+    fn list_dir<'a>(&'a self, _prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
+        let res = match self.list_error {
+            None => Ok(None),
+            Some(kind) => Err(Error::new(kind, "listing failed")),
+        };
+        Box::pin(async move { res })
+    }
+}
+
+#[test]
+fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
+    let limits = ReadLimits::default();
+    // v2 `repo` file with only a "dev" branch: `main` cannot be resolved anywhere.
+    let mut mem = MemoryStore::new();
+    mem.insert("repo", build_icechunk_repo_v2(&[[1u8; 12]], &[("dev", 0)]));
+
+    // A store that cannot list: Unsupported, after one ref.json probe and exactly one `repo` read.
+    for list_error in [None, Some(ErrorKind::Unsupported)] {
+        let store = NoListStore::new(mem.clone(), list_error);
+        let err = run(IcechunkStore::resolve(
+            &store,
+            &IcechunkRef::main(),
+            &limits,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            store.gets(),
+            vec!["refs/branch.main/ref.json".to_string(), "repo".to_string()]
+        );
+    }
+    // Other listing failures propagate instead of silently falling back.
+    let store = NoListStore::new(mem.clone(), Some(ErrorKind::Backend));
+    let err = run(IcechunkStore::resolve(
+        &store,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Backend);
+    assert!(!store.gets().contains(&"repo".to_string()));
+
+    // A store that can list: NotFound, with exactly one `repo` read.
+    let listing = recording(mem.clone());
+    let err = run(IcechunkStore::resolve(
+        &*listing,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+    let calls = listing.take_calls();
+    assert_eq!(calls.iter().filter(|c| c.target() == "repo").count(), 1);
+    assert_eq!(
+        calls,
+        vec![
+            Call::Get("refs/branch.main/ref.json".into(), None),
+            Call::List("refs/branch.main".into()),
+            Call::Get("repo".into(), None),
+        ]
+    );
+
+    // When the repo object does name the branch, the unlistable store resolves through it.
+    let store = NoListStore::new(mem, None);
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &store,
+            &"branch:dev".parse().unwrap(),
+            &limits
+        ))
+        .unwrap()
+        .as_str(),
+        encode_crockford(&[1u8; 12])
+    );
+    assert_eq!(store.gets().iter().filter(|k| *k == "repo").count(), 1);
+}
+
+// ============================================================================
+// Listing, hierarchy discovery and batches
+// ============================================================================
+
+#[test]
+fn list_dir_and_hierarchy_open_agree_with_the_snapshot_hierarchy() {
+    let snap = [7u8; 12];
+    let array = |id: u8, path: &str| TestArraySpec {
+        node_id: [id; 8],
+        path: path.into(),
+        zarr_json: simple_array_json(),
+        shape: vec![(2, 2), (2, 2)],
+        dim_names: vec!["y".into(), "x".into()],
+        manifests: vec![],
+    };
+    let raw = build_snapshot_with_groups(
+        snap,
+        &[
+            ("/", br#"{"attributes":{"title":"root"}}"#),
+            ("/grp", br#"{"attributes":{"kind":"group"}}"#),
+            ("/grp/sub", b""),
+        ],
+        &[
+            array(1, "/grp/a"),
+            array(2, "/grp/sub/b"),
+            array(3, "/temp"),
+        ],
+    );
+    let mut mem = MemoryStore::new();
+    mem.insert(format!("snapshots/{}", encode_crockford(&snap)), raw);
+    let store = open(IcechunkStore::builder(Arc::new(mem)).version(snapshot_ref(&snap))).unwrap();
+
+    let list = |prefix: &str| run(store.list_dir(prefix)).unwrap().unwrap();
+    assert_eq!(list(""), vec!["grp", "temp", "zarr.json"]);
+    assert_eq!(list("/"), list(""));
+    assert_eq!(list("grp"), vec!["a", "sub", "zarr.json"]);
+    assert_eq!(list("/grp/"), list("grp"));
+    assert_eq!(list("grp/sub"), vec!["b", "zarr.json"]);
+    assert_eq!(list("grp/a"), vec!["zarr.json"]);
+    assert_eq!(list("temp"), vec!["zarr.json"]);
+    assert!(list("nope").is_empty());
+    assert!(list("gr").is_empty());
+
+    let own = store.hierarchy();
+    assert_eq!(own.version(), ZarrVersion::V3);
+    assert_eq!(own.discovery(), Discovery::Consolidated);
+    let keys: Vec<&str> = own.nodes().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        vec!["", "grp", "grp/a", "grp/sub", "grp/sub/b", "temp"]
+    );
+    assert_eq!(own.group("grp").unwrap().attributes["kind"], "group");
+
+    // Walking the store's synthesized metadata finds the same nodes.
+    let walked = run(ZarrHierarchy::open(&store, &ReadLimits::default())).unwrap();
+    assert_eq!(walked.version(), ZarrVersion::V3);
+    assert_eq!(walked.discovery(), Discovery::Listed);
+    assert!(walked.unlistable_groups().is_empty());
+    assert_eq!(walked.nodes(), own.nodes());
+}
+
+#[test]
+fn get_many_agrees_with_get_and_coalesces_reads_per_object() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let (cid_a, cid_b) = ([0xA0u8; 12], [0xB0u8; 12]);
+    let key_a = format!("chunks/{}", encode_crockford(&cid_a));
+    let key_b = format!("chunks/{}", encode_crockford(&cid_b));
+    let (v1, v2) = ("https://data.example/v1.bin", "https://data.example/v2.bin");
+    let zarr_json = serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [3, 3],
+        "data_type": "uint8",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 1] } },
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap();
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/grp/a".into(),
+                zarr_json,
+                shape: vec![(3, 3), (3, 3)],
+                dim_names: vec!["y".into(), "x".into()],
+                manifests: vec![(man, vec![(0, 3), (0, 3)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man)),
+        build_icechunk_manifest(
+            man,
+            &[(
+                node,
+                &[
+                    TestChunk::Inline(vec![0, 0], vec![1, 2, 3]),
+                    TestChunk::Native(vec![0, 1], cid_a, 0, 3),
+                    TestChunk::Native(vec![0, 2], cid_a, 5, 3),
+                    TestChunk::Native(vec![1, 0], cid_b, 2, 2),
+                    TestChunk::Virtual(vec![1, 1], v1.into(), 1, 4),
+                    TestChunk::Virtual(vec![1, 2], v1.into(), 6, 2),
+                    TestChunk::Virtual(vec![2, 0], v2.into(), 0, 3),
+                    // [2, 1] is a hole.
+                    TestChunk::Native(vec![2, 2], cid_a, 3, 0),
+                ],
+            )],
+        ),
+    );
+    mem.insert(key_a.clone(), b"abcdefghij".to_vec());
+    mem.insert(key_b.clone(), b"0123".to_vec());
+    mem.insert(v1, b"VWXYZvwxyz".to_vec());
+    mem.insert(v2, b"pqr".to_vec());
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://data.example/\n".to_vec(),
+    );
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+
+    let keys = [
+        "grp/a/c/0/0",
+        "grp/a/c/0/1",
+        "grp/a/c/0/2",
+        "grp/a/c/1/0",
+        "grp/a/c/1/1",
+        "grp/a/c/1/2",
+        "grp/a/c/2/0",
+        "grp/a/c/2/1",
+        "grp/a/c/2/2",
+        "grp/a/zarr.json",
+        "grp/a/c/9/9",
+        "nope/c/0/0",
+    ];
+    // A fresh store: one manifest read for the whole batch, one `get_ranges` per chunk object,
+    // one `get_external_ranges` per virtual target, nothing for inline chunks, holes or empty
+    // slices.
+    backing.take_calls();
+    let batch = get_many(&store, &keys).unwrap();
+    let mut calls = backing.take_calls();
+    calls.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    let mut expected = vec![
+        Call::Get(format!("manifests/{}", encode_crockford(&man)), None),
+        Call::Ranges(key_a.clone(), vec![br(0, 3), br(5, 3)]),
+        Call::Ranges(key_b.clone(), vec![br(2, 2)]),
+        Call::ExternalRanges(v1.into(), vec![br(1, 4), br(6, 2)]),
+        Call::ExternalRanges(v2.into(), vec![br(0, 3)]),
+    ];
+    expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(calls, expected);
+
+    let expected_bytes: Vec<Option<&[u8]>> = vec![
+        Some(&[1, 2, 3]),
+        Some(b"abc"),
+        Some(b"fgh"),
+        Some(b"23"),
+        Some(b"WXYZ"),
+        Some(b"wx"),
+        Some(b"pqr"),
+        None,
+        Some(b""),
+    ];
+    for (i, want) in expected_bytes.iter().enumerate() {
+        assert_eq!(batch[i].as_deref(), *want, "{}", keys[i]);
+    }
+    assert_eq!(batch[10], None);
+    assert_eq!(batch[11], None);
+    // get_many agrees with get, key by key.
+    for (key, got) in keys.iter().zip(&batch) {
+        assert_eq!(&get(&store, key).unwrap(), got, "{key}");
+    }
+    // ... and with itself on a warm cache.
+    assert_eq!(get_many(&store, &keys).unwrap(), batch);
+    assert!(get_many(&store, &[]).unwrap().is_empty());
+
+    // Every authorization and cap check precedes the first chunk read.
+    let narrow = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .endpoints(prefixes(&["https://data.example/v1.bin"])),
+    )
+    .unwrap();
+    backing.take_calls();
+    let err = get_many(&narrow, &["grp/a/c/0/1", "grp/a/c/1/1", "grp/a/c/2/0"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+    let calls = backing.take_calls();
+    assert!(
+        !touches(&calls, "chunks/") && !calls.iter().any(is_external),
+        "{calls:?}"
+    );
+    let capped = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .limits(ReadLimits::default().with_max_chunk_bytes(3)),
+    )
+    .unwrap();
+    backing.take_calls();
+    let err = get_many(&capped, &["grp/a/c/0/1", "grp/a/c/1/1"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    let calls = backing.take_calls();
+    assert!(
+        !touches(&calls, "chunks/") && !calls.iter().any(is_external),
+        "{calls:?}"
+    );
 }

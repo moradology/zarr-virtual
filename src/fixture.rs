@@ -3,10 +3,32 @@
 //! Used by the unit tests and the `fuzz/` harness (via the private `__fixtures` feature). Not part
 //! of the public API: no stability guarantees.
 
+use crate::error::Error;
 use crate::icechunk::{
     COMP_NONE, COMP_ZSTD, FILE_TYPE_MANIFEST, FILE_TYPE_REPO, FILE_TYPE_SNAPSHOT, HEADER_LEN,
     ICECHUNK_MAGIC, IMPL_NAME_LEN,
 };
+
+/// Icechunk file type of a snapshot object.
+pub const SNAPSHOT_FILE_TYPE: u8 = FILE_TYPE_SNAPSHOT;
+/// Icechunk file type of a manifest object.
+pub const MANIFEST_FILE_TYPE: u8 = FILE_TYPE_MANIFEST;
+/// Icechunk file type of a v2 repo object.
+pub const REPO_FILE_TYPE: u8 = FILE_TYPE_REPO;
+
+/// Unpadded uppercase Crockford Base32, as Icechunk encodes object ids.
+pub fn encode_crockford(bytes: &[u8]) -> String {
+    crate::icechunk::encode_crockford(bytes)
+}
+
+/// Unwrap an Icechunk binary envelope: `(spec_version, decoded payload)`.
+pub fn unwrap_icechunk_file(
+    raw: &[u8],
+    expected_file_type: u8,
+    max_bytes: usize,
+) -> Result<(u8, Vec<u8>), Error> {
+    crate::icechunk::unwrap_icechunk_file(raw, expected_file_type, max_bytes)
+}
 
 /// Field value for [`FbBuilder::push_table`].
 #[derive(Debug, Clone, Copy)]

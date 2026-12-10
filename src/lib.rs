@@ -4,16 +4,20 @@
 //! Pure-Rust, sans-IO, WASM-ready **read-only** virtual Zarr stores:
 //! [Icechunk](https://icechunk.io) v1/v2 repositories and Kerchunk v1 reference JSON.
 //!
-//! The crate never opens a socket or a file. You implement (or reuse) [`ZarrStore`] over whatever
-//! transport you have — `fetch` in the browser, `reqwest`, an object-store SDK, the filesystem —
-//! and this crate turns a manifest into *where the bytes of each chunk live*:
+//! The crate never opens a socket or a file. You implement the small [`Store`] trait over
+//! whatever transport you have (`fetch` in the browser, `reqwest`, an object-store SDK, the
+//! filesystem), and this crate turns a manifest into *where the bytes of each chunk live*, then
+//! reads them through your store:
 //!
 //! | You have | Use | What you get |
 //! |---|---|---|
-//! | A Kerchunk v1 JSON reference file | [`KerchunkStore`] | A [`ZarrStore`] + [`VirtualChunkResolver`] over inline / base64 / byte-range / whole-object references |
-//! | An Icechunk v1 or v2 repository | [`IcechunkStore`] | A pinned-snapshot [`ZarrStore`] with lazy, extent-pruned manifest loading |
-//! | Any store plus your own resolver | [`VirtualZarrStore`] | Adapter that routes keys through a [`VirtualChunkResolver`] |
-//! | A list of chunk keys | [`fetch_chunk_payloads`] | Coalesced, concurrency-bounded raw chunk fetch |
+//! | A Kerchunk v1 JSON reference file | [`KerchunkStore`] | A [`Store`] over inline, base64, byte-range and whole-object references |
+//! | An Icechunk v1 or v2 repository | [`IcechunkStore`] | A [`Store`] over one pinned snapshot, with lazy, extent-pruned manifest loading |
+//! | Any store plus your own [`ChunkResolver`] | [`VirtualStore`] | The same read pipeline over your resolver |
+//!
+//! All three share one read pipeline: single reads ([`Store::get`]), range lists
+//! ([`Store::get_ranges`]) and coalesced batches ([`Store::get_many`]) agree on holes, on
+//! [`ReadLimits`], and on the [`EndpointPolicy`].
 //!
 //! There are no `tokio`, `object_store`, AWS SDK, or Arrow dependencies, and the crate is
 //! `#![forbid(unsafe_code)]`. It checks cleanly for `wasm32-unknown-unknown`.
@@ -23,10 +27,12 @@
 //! ```
 //! # #[cfg(feature = "kerchunk")]
 //! # fn main() {
-//! use zarr_virtual::{KerchunkStore, MemoryStore, ZarrHierarchy, ZarrStore};
+//! use zarr_virtual::{
+//!     EndpointPolicy, GetOptions, KerchunkStore, LocalTargets, MemoryStore, Store,
+//! };
 //!
 //! # futures_executor::block_on(async {
-//! // The "remote" object that the manifest points into.
+//! // The object the manifest points into, served locally for this example.
 //! let mut backing = MemoryStore::new();
 //! backing.insert("data/granule.bin", vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
 //!
@@ -40,18 +46,19 @@
 //!         "temp/1.0": "base64:CQo="                  // inline payload
 //!     }
 //! });
-//! let store = KerchunkStore::from_json_bytes(
-//!     backing,
-//!     "manifest.json",
-//!     &serde_json::to_vec(&manifest)?,
-//! )?;
+//! let store = KerchunkStore::builder(backing)
+//!     .manifest_uri("manifest.json")
+//!     // Local targets are refused unless you opt in.
+//!     .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+//!     .parse(&serde_json::to_vec(&manifest)?)?;
 //!
-//! let hierarchy: ZarrHierarchy = store.open_hierarchy().await?;
+//! let hierarchy = store.open_hierarchy().await?;
 //! assert_eq!(hierarchy.array("temp").unwrap().shape, vec![2, 2]);
 //!
-//! assert_eq!(store.get("temp/0.0").await?, Some(vec![1, 2]));
-//! assert_eq!(store.get("temp/1.0").await?, Some(vec![9, 10]));
-//! assert_eq!(store.get("temp/9.9").await?, None); // hole: use the fill value
+//! let read = |key| store.get(key, GetOptions::default());
+//! assert_eq!(&read("temp/0.0").await?.unwrap().bytes[..], &[1, 2]);
+//! assert_eq!(&read("temp/1.0").await?.unwrap().bytes[..], &[9, 10]);
+//! assert!(read("temp/9.9").await?.is_none()); // hole: use the fill value
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! # }).unwrap();
 //! # }
@@ -65,19 +72,22 @@
 //! # #[cfg(feature = "icechunk")]
 //! # mod demo {
 //! use std::sync::Arc;
-//! use zarr_virtual::{IcechunkRef, IcechunkStore, VirtualStoreConfig, ZarrStore};
+//! use zarr_virtual::{
+//!     EndpointPolicy, GetOptions, IcechunkRef, IcechunkStore, RemoteTargets, Store, UrlPrefix,
+//! };
 //!
-//! # async fn demo(backing: Arc<dyn ZarrStore>) -> Result<(), zarr_virtual::VirtualStoreError> {
+//! # async fn demo(backing: Arc<dyn Store>) -> Result<(), zarr_virtual::Error> {
 //! // `backing` addresses the repository root (`refs/`, `snapshots/`, `manifests/`, `chunks/`).
-//! let config = VirtualStoreConfig::default().with_allowed_url_prefixes(["s3://my-bucket/"]);
-//! let repo = IcechunkStore::open_with_config(
-//!     backing,
-//!     &IcechunkRef::from_parts(None, Some("main"), None)?,
-//!     config,
-//! )
-//! .await?;
+//! let policy = EndpointPolicy::default()
+//!     .remote_targets(RemoteTargets::Prefixes(vec![UrlPrefix::new("s3://my-bucket/")?]));
+//! let repo = IcechunkStore::builder(backing)
+//!     .version("tag:v1".parse::<IcechunkRef>()?)
+//!     .endpoints(policy)
+//!     .open()
+//!     .await?;
 //! let hierarchy = repo.hierarchy();
-//! let chunk = repo.get("temp/c/0/0").await?; // inline, native, or virtual: resolved for you
+//! // Inline, native or virtual: resolved for you.
+//! let chunk = repo.get("temp/c/0/0", GetOptions::default()).await?;
 //! # let _ = (hierarchy, chunk);
 //! # Ok(()) }
 //! # }
@@ -86,60 +96,67 @@
 //!
 //! # Security
 //!
-//! Manifests are untrusted input. A store whose [`ZarrStore::is_remote_store`] is `true` refuses
-//! manifest targets that resolve to local paths (`file://`, `/etc/passwd`, relative paths);
-//! [`VirtualStoreConfig::allowed_url_prefixes`] additionally restricts external URIs to an
-//! allowlist matched at clean boundaries with percent-encoded traversal rejected; Icechunk
-//! `virtual_chunk_containers` from `config.yaml` are enforced; and all manifest sizes and
-//! per-chunk lengths are capped.
-//! See [`policy`] for the endpoint rules applied to every external target.
+//! Manifests are untrusted input. Every external target passes one [`EndpointPolicy`] before
+//! any backend read, and [`Store::get_external`] only accepts the [`AuthorizedUri`] that policy
+//! issues. By default a remote-origin store never reaches local paths, private-network endpoints
+//! are refused, local targets are refused, and an Icechunk repository must declare its
+//! `virtual_chunk_containers` before any virtual chunk is served. All manifest sizes and
+//! per-read lengths are capped by [`ReadLimits`]. See [`policy`] for the full rule set and what
+//! network adapters must still check themselves.
 //!
 //! # Cargo features
 //!
 //! - `kerchunk` (default): [`KerchunkStore`] (pulls in `base64`).
 //! - `icechunk` (default): [`IcechunkStore`] (pulls in `ruzstd`).
 //!
-//! With `default-features = false` the store traits, [`VirtualZarrStore`],
-//! [`fetch_chunk_payloads`], hierarchy and metadata parsing remain available.
+//! With `default-features = false` the [`Store`] and [`ChunkResolver`] traits,
+//! [`VirtualStore`], [`MemoryStore`], hierarchy discovery and metadata parsing remain available.
 
-pub mod config;
-pub mod error;
+mod error;
 #[cfg(feature = "icechunk")]
 mod flatbuffers;
-pub mod hierarchy;
+mod hierarchy;
 #[cfg(feature = "icechunk")]
-#[cfg_attr(docsrs, doc(cfg(feature = "icechunk")))]
-pub mod icechunk;
+mod icechunk;
 #[cfg(feature = "kerchunk")]
-#[cfg_attr(docsrs, doc(cfg(feature = "kerchunk")))]
-pub mod kerchunk;
-pub mod meta;
+mod kerchunk;
+mod limits;
+mod memory;
+mod meta;
 pub mod policy;
-pub mod store;
+mod read;
+mod store;
+mod text;
 // Relative-reference resolution helpers are only consumed by the Kerchunk reader.
 #[cfg_attr(not(feature = "kerchunk"), allow(dead_code))]
-mod text;
-#[cfg_attr(not(feature = "kerchunk"), allow(dead_code))]
 mod uri;
-pub mod virtual_store;
 
 #[cfg(all(feature = "icechunk", any(test, feature = "__fixtures")))]
 #[doc(hidden)]
 pub mod fixture;
 #[cfg(all(test, feature = "kerchunk", feature = "icechunk"))]
 mod security_tests;
+#[cfg(test)]
+mod testutil;
 
-pub use config::VirtualStoreConfig;
-pub use error::VirtualStoreError;
-pub use hierarchy::{MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
+pub use bytes::Bytes;
+pub use error::{Error, ErrorKind};
+pub use hierarchy::{Discovery, ZarrHierarchy, ZarrNode};
 #[cfg(feature = "icechunk")]
-pub use icechunk::{IcechunkRef, IcechunkStore};
-#[cfg(feature = "kerchunk")]
-pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
-pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};
-pub use store::{
-    BoxFuture, ChunkLocation, MaybeSend, MaybeSync, RangeWithValidator, ShardIndexTail,
-    SuffixWithSize, SuffixWithSizeAndValidator, VirtualChunkResolver, ZarrStore,
-    is_local_or_non_remote_uri,
+#[cfg_attr(docsrs, doc(cfg(feature = "icechunk")))]
+pub use icechunk::{
+    ConfigYaml, IcechunkBuilder, IcechunkRef, IcechunkStore, RefName, SnapshotId,
+    UndeclaredContainers,
 };
-pub use virtual_store::{ChunkTarget, VirtualZarrStore, fetch_chunk_payloads};
+#[cfg(feature = "kerchunk")]
+#[cfg_attr(docsrs, doc(cfg(feature = "kerchunk")))]
+pub use kerchunk::{KerchunkBuilder, KerchunkStore, is_kerchunk_json_path};
+pub use limits::ReadLimits;
+pub use memory::MemoryStore;
+pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};
+pub use policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
+pub use read::{Unresolved, VirtualStore};
+pub use store::{
+    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, MaybeSend, MaybeSync,
+    Origin, Store, StoreFuture,
+};

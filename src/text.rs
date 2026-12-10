@@ -55,6 +55,7 @@ pub(crate) fn has_encoded_traversal_or_control(inspect: &str, reject_backslash: 
 /// When `clamp_at_root` is `true`, `..` segments above the root are dropped (URI paths and
 /// absolute filesystem paths); when `false`, leading `..` segments are preserved (relative
 /// filesystem paths).
+#[cfg_attr(not(feature = "kerchunk"), allow(dead_code))]
 pub(crate) fn normalize_path_segments(
     base_dir: &str,
     rel_path: &str,
