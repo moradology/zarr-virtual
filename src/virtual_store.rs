@@ -1329,6 +1329,37 @@ macro_rules! impl_resolved_reads {
     };
 }
 
+/// Resolution as seen through the wrapper: keys the inner resolver does not know fall back to the
+/// same key in `inner`, exactly as single-key reads do, so batch reads
+/// ([`fetch_chunk_payloads`]) and single-key reads agree on `Ok(None)`.
+impl<S: ZarrStore, R: VirtualChunkResolver> VirtualChunkResolver for VirtualZarrStore<S, R> {
+    fn resolve_chunk<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ChunkLocation>, VirtualStoreError>> {
+        Box::pin(async move {
+            Ok(Some(match self.resolver.resolve_chunk(key).await? {
+                Some(loc) => loc,
+                None => ChunkLocation::StoreKey(key.to_string()),
+            }))
+        })
+    }
+
+    fn resolve_chunks<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, VirtualStoreError>> {
+        Box::pin(async move {
+            let resolved = self.resolver.resolve_chunks(keys).await?;
+            Ok(resolved
+                .into_iter()
+                .zip(keys)
+                .map(|(loc, key)| Some(loc.unwrap_or_else(|| ChunkLocation::StoreKey(key.clone()))))
+                .collect())
+        })
+    }
+}
+
 impl<S: ZarrStore, R: VirtualChunkResolver> VirtualZarrStore<S, R> {
     fn prepare_read<'a>(
         &'a self,
@@ -1404,7 +1435,7 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
     crate::impl_resolved_reads!();
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
-        Some(&self.resolver)
+        Some(self)
     }
 
     fn is_remote_store(&self) -> bool {

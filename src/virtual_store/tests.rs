@@ -963,3 +963,30 @@ fn sixty_four_chunk_window_fetches_in_four_coalesced_batches() {
     }
     assert_eq!(store.inner.external_calls.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn batch_reads_fall_back_to_inner_for_unresolved_keys_like_single_key_reads() {
+    let mut inner = MemoryStore::new();
+    inner.insert("plain/0", vec![9, 9]);
+    let mut map = HashMap::new();
+    map.insert("virt/0".to_string(), ChunkLocation::Inline(vec![1, 2]));
+    let store = VirtualZarrStore::new(inner, MapResolver { map }, false);
+
+    // Single-key reads: resolver miss falls back to `inner`.
+    assert_eq!(run_async(store.get("plain/0")).unwrap(), Some(vec![9, 9]));
+    assert_eq!(run_async(store.get("virt/0")).unwrap(), Some(vec![1, 2]));
+    assert_eq!(run_async(store.get("nowhere/0")).unwrap(), None);
+
+    // Batch reads must agree, with and without a fill value.
+    let keys: Vec<String> = ["plain/0", "virt/0", "nowhere/0"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let got = run_async(fetch_chunk_payloads(&store, &keys, true, 4)).unwrap();
+    assert_eq!(got, vec![Some(vec![9, 9]), Some(vec![1, 2]), None]);
+    let err = run_async(fetch_chunk_payloads(&store, &keys, false, 4)).unwrap_err();
+    assert!(
+        matches!(&err, VirtualStoreError::MissingChunk { chunk_key } if chunk_key == "nowhere/0"),
+        "{err:?}"
+    );
+}
