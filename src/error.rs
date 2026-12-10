@@ -63,6 +63,7 @@ struct Inner {
     kind: ErrorKind,
     key: Option<String>,
     message: String,
+    limit: Option<(u64, u64)>,
     source: Option<Source>,
 }
 
@@ -90,9 +91,25 @@ impl Error {
                 kind,
                 key: None,
                 message: message.into(),
+                limit: None,
                 source: None,
             }),
         }
+    }
+
+    /// A [`ErrorKind::LimitExceeded`] error recording structured `(observed, cap)` figures
+    /// retrievable via [`Self::limit_exceeded`].
+    ///
+    /// Transport implementations can use this when a response or object exceeds
+    /// [`GetOptions::max_bytes`](crate::GetOptions::max_bytes) so callers do not have to parse
+    /// numeric limits out of [`Self::message`].
+    pub fn new_limit(what: &str, observed: u64, cap: u64) -> Self {
+        let mut err = Self::new(
+            ErrorKind::LimitExceeded,
+            format!("{what} ({observed}) exceeds the configured limit ({cap})"),
+        );
+        err.inner.limit = Some((observed, cap));
+        err
     }
 
     /// Wrap a transport error raised while reading `key` (kind [`ErrorKind::Backend`]).
@@ -151,6 +168,13 @@ impl Error {
         &self.inner.message
     }
 
+    /// Structured `(observed, cap)` figures for an [`ErrorKind::LimitExceeded`] error constructed
+    /// with [`Self::new_limit`], or `None` otherwise.
+    #[inline]
+    pub fn limit_exceeded(&self) -> Option<(u64, u64)> {
+        self.inner.limit
+    }
+
     /// Attach `key` only when no key has been recorded yet.
     pub(crate) fn or_key(mut self, key: &str) -> Self {
         if self.inner.key.is_none() {
@@ -177,15 +201,12 @@ impl Error {
         Self::new(ErrorKind::NotFound, "object not found").with_key(key)
     }
 
-    pub(crate) fn forbidden(target: &str) -> Self {
-        Self::new(ErrorKind::Forbidden, "target refused by endpoint policy").with_key(target)
+    pub(crate) fn forbidden(target: &str, reason: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Forbidden, reason).with_key(target)
     }
 
     pub(crate) fn limit(what: &str, observed: u64, cap: u64) -> Self {
-        Self::new(
-            ErrorKind::LimitExceeded,
-            format!("{what} ({observed}) exceeds the configured limit ({cap})"),
-        )
+        Self::new_limit(what, observed, cap)
     }
 }
 
@@ -197,6 +218,9 @@ impl fmt::Debug for Error {
             d.field("key", key);
         }
         d.field("message", &self.inner.message);
+        if let Some((observed, cap)) = self.inner.limit {
+            d.field("observed", &observed).field("cap", &cap);
+        }
         if let Some(src) = &self.inner.source {
             d.field("source", src);
         }
@@ -251,7 +275,16 @@ mod tests {
         assert!(!shown.contains("403"), "{shown}");
         let src = std::error::Error::source(&err).expect("backend source");
         assert_eq!(src.downcast_ref::<Custom>().map(|c| c.0), Some(403));
-        assert!(std::error::Error::source(&Error::forbidden("x")).is_none());
+        assert!(std::error::Error::source(&Error::forbidden("x", "denied")).is_none());
+    }
+
+    #[test]
+    fn limit_error_exposes_structured_figures() {
+        let err = Error::new_limit("chunk bytes", 2048, 1024).with_key("a/0");
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(err.key(), Some("a/0"));
+        assert_eq!(err.limit_exceeded(), Some((2048, 1024)));
+        assert_eq!(Error::invalid_input("bad").limit_exceeded(), None);
     }
 
     #[test]

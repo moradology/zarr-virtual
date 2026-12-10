@@ -73,16 +73,16 @@ const CONFIGS: &[&str] = &[
 #[derive(Debug, Clone)]
 enum Containers {
     Undeclared,
-    Declared(Vec<UrlPrefix>),
+    Declared(Vec<&'static str>),
     /// Flow-style non-empty: the store must refuse to open.
     Unreadable,
 }
 
 fn containers_of(vcc: u8) -> Containers {
     match usize::from(vcc) % CONFIGS.len() {
-        0 => Containers::Declared(vec![UrlPrefix::new("https://cdn.example/").unwrap()]),
-        1 => Containers::Declared(vec![UrlPrefix::new("s3://bucket/").unwrap()]),
-        2 => Containers::Declared(vec![UrlPrefix::new("/").unwrap()]),
+        0 => Containers::Declared(vec!["https://cdn.example/"]),
+        1 => Containers::Declared(vec!["s3://bucket/"]),
+        2 => Containers::Declared(vec!["/"]),
         3 => Containers::Declared(Vec::new()),
         _ => Containers::Unreadable,
     }
@@ -320,7 +320,13 @@ struct Rules {
 impl Rules {
     fn container_allows(&self, uri: &str) -> bool {
         match &self.containers {
-            Containers::Declared(prefixes) => prefixes.iter().any(|p| p.matches(uri)),
+            Containers::Declared(prefixes) => prefixes.iter().any(|p| {
+                if let Ok(up) = UrlPrefix::new(*p) {
+                    up.matches(uri)
+                } else {
+                    uri.starts_with(*p) && !uri.contains("..")
+                }
+            }),
             Containers::Undeclared => self.undeclared == UndeclaredContainers::EndpointPolicyOnly,
             Containers::Unreadable => false,
         }

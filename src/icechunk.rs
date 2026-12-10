@@ -30,7 +30,7 @@ use crate::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
 use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, GroupMeta};
-use crate::policy::{AuthorizedUri, EndpointPolicy, UrlPrefix, matches_any};
+use crate::policy::{AuthorizedUri, EndpointPolicy, uri_prefix_matches};
 use crate::read::{
     ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
     get_via,
@@ -723,12 +723,16 @@ fn parse_ref_json_snapshot(bytes: &[u8], key: &str) -> Result<SnapshotId, Error>
 // ============================================================================
 
 /// Virtual-chunk-container declaration from a repository's `config.yaml`.
+///
+/// Unlike [`UrlPrefix`](crate::UrlPrefix) (which is strictly for remote allowlists), Icechunk
+/// container prefixes in `config.yaml` may also name `file:///` or local roots, so they are
+/// stored as validated non-empty control-free strings and matched via [`uri_prefix_matches`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum VccPolicy {
     /// No `config.yaml`, or no `virtual_chunk_containers` key.
     Undeclared,
     /// An explicit allowlist; an empty list denies every virtual target.
-    Declared(Vec<UrlPrefix>),
+    Declared(Vec<String>),
 }
 
 /// How an Icechunk store treats virtual chunks when the repository declares no
@@ -832,11 +836,12 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
             .or_else(|| after_dash.strip_prefix("prefix:"))
         {
             let value = yaml_scalar(val)?;
-            prefixes.push(
-                UrlPrefix::new(value).map_err(|e| {
-                    Error::invalid_metadata(format!("config.yaml: {}", e.message()))
-                })?,
-            );
+            if value.trim().is_empty() || value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+                return Err(Error::invalid_metadata(format!(
+                    "config.yaml: invalid URL prefix {value:?}: must be non-empty without control characters"
+                )));
+            }
+            prefixes.push(value);
         }
     }
     Ok(if declared {
@@ -1281,19 +1286,27 @@ impl<S: Store> IcechunkStore<S> {
 
     /// The repository's virtual chunk containers, combined with [`UndeclaredContainers`].
     fn check_container(&self, uri: &str) -> Result<(), Error> {
-        let allowed = match (&self.vcc, self.undeclared) {
-            (VccPolicy::Declared(prefixes), _) => matches_any(prefixes, uri),
-            (VccPolicy::Undeclared, UndeclaredContainers::Deny) => false,
-            (VccPolicy::Undeclared, UndeclaredContainers::EndpointPolicyOnly) => true,
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(Error::new(
-                ErrorKind::Forbidden,
-                "virtual chunk target is outside the repository's declared virtual chunk containers",
-            )
-            .with_key(uri))
+        match (&self.vcc, self.undeclared) {
+            (VccPolicy::Declared(prefixes), _) => {
+                if prefixes.iter().any(|p| uri_prefix_matches(p, uri)) {
+                    Ok(())
+                } else if prefixes.is_empty() {
+                    Err(Error::forbidden(
+                        uri,
+                        "virtual chunk target refused: repository explicitly declares an empty virtual_chunk_containers list",
+                    ))
+                } else {
+                    Err(Error::forbidden(
+                        uri,
+                        "virtual chunk target is outside the repository's declared virtual_chunk_containers",
+                    ))
+                }
+            }
+            (VccPolicy::Undeclared, UndeclaredContainers::Deny) => Err(Error::forbidden(
+                uri,
+                "virtual chunk target refused: repository declares no virtual_chunk_containers (opt in with UndeclaredContainers::EndpointPolicyOnly)",
+            )),
+            (VccPolicy::Undeclared, UndeclaredContainers::EndpointPolicyOnly) => Ok(()),
         }
     }
 

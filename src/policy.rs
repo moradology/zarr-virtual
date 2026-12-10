@@ -36,7 +36,11 @@ fn has_control(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x1f || b == 0x7f)
 }
 
-/// A validated URL (or path) prefix for allowlists.
+/// A validated remote URL prefix for [`RemoteTargets::Prefixes`] allowlists.
+///
+/// Must start with a recognized remote scheme (`http://`, `https://`, `s3://`, `gs://`, `az://`,
+/// `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`). For local
+/// filesystem paths, use [`LocalTargets::Under`] instead.
 ///
 /// Matching is boundary-aware: `s3://bucket` matches `s3://bucket/a.nc` but never
 /// `s3://bucket-other/a.nc`, and targets with control characters, `..` segments, backslashes, or
@@ -50,17 +54,29 @@ fn has_control(s: &str) -> bool {
 /// assert!(!p.matches("s3://bucket-other/a.nc"));
 /// assert!(!p.matches("s3://bucket/%2e%2e/secret"));
 /// assert!(UrlPrefix::new("").is_err());
+/// assert!(UrlPrefix::new("/data").is_err()); // local paths belong in LocalTargets::Under
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UrlPrefix(String);
 
 impl UrlPrefix {
-    /// Validate `prefix`: non-empty after trimming, with no control characters.
+    /// Validate `prefix`: non-empty after trimming, no control characters, and starting with a
+    /// remote URI scheme (`http(s)://`, `s3://`, `gs://`, `az://`, `abfs(s)://`, or `/vsi*`).
+    ///
+    /// Local filesystem paths and `file://` URIs are rejected with
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) because
+    /// [`RemoteTargets::Prefixes`] only matches remote targets; configure local paths via
+    /// [`LocalTargets::Under`].
     pub fn new(prefix: impl Into<String>) -> Result<Self, Error> {
         let prefix = prefix.into();
         if prefix.trim().is_empty() || has_control(&prefix) {
             return Err(Error::invalid_input(format!(
                 "invalid URL prefix {prefix:?}: must be non-empty without control characters"
+            )));
+        }
+        if !is_remote_uri(&prefix) {
+            return Err(Error::invalid_input(format!(
+                "invalid remote URL prefix {prefix:?}: must start with a remote scheme (http://, https://, s3://, gs://, az://, abfs(s)://, or /vsi*); use LocalTargets::Under for local paths"
             )));
         }
         Ok(Self(prefix))
@@ -93,7 +109,7 @@ impl std::str::FromStr for UrlPrefix {
 }
 
 /// Boundary-aware allowlist prefix match (see [`UrlPrefix::matches`]).
-fn uri_prefix_matches(prefix: &str, uri: &str) -> bool {
+pub(crate) fn uri_prefix_matches(prefix: &str, uri: &str) -> bool {
     if prefix.is_empty() || has_control(uri) {
         return false;
     }
@@ -131,8 +147,12 @@ pub enum RemoteTargets {
     PublicOnly,
     /// Any remote target, including private-network endpoints.
     Unrestricted,
-    /// Only targets under one of these prefixes. A match authorizes the endpoint even when it is
-    /// private; an empty list refuses every remote target.
+    /// Only targets under one of these prefixes.
+    ///
+    /// **Security note:** a matching prefix is treated as explicit operator authorization, so it
+    /// bypasses [`PublicOnly`](Self::PublicOnly) private-network checks and permits plain `http://`
+    /// prefixes if you include them. An empty list refuses every remote target. Local paths and
+    /// `file://` URIs are controlled separately by [`LocalTargets`].
     Prefixes(Vec<UrlPrefix>),
 }
 
@@ -228,27 +248,78 @@ impl EndpointPolicy {
         &self.local
     }
 
-    fn is_allowed(&self, origin: Origin, uri: &str) -> bool {
+    fn check_allowed(&self, origin: Origin, uri: &str) -> Result<(), Error> {
         if uri.trim().is_empty() || has_control(uri) {
-            return false;
+            return Err(Error::forbidden(
+                uri,
+                "target URI is empty or contains control characters",
+            ));
         }
         if is_remote_uri(uri) {
             match &self.remote {
-                RemoteTargets::Prefixes(prefixes) => matches_any(prefixes, uri),
-                RemoteTargets::PublicOnly => !targets_private_network(uri),
-                RemoteTargets::Unrestricted => true,
-            }
-        } else {
-            origin == Origin::Local
-                && !has_encoded_traversal_or_control(uri, false)
-                && match &self.local {
-                    LocalTargets::Forbidden => false,
-                    LocalTargets::AnyPath => true,
-                    LocalTargets::Under(roots) => {
-                        let path = strip_file_scheme(uri);
-                        roots.iter().any(|root| local_root_contains(root, path))
+                RemoteTargets::Prefixes(prefixes) => {
+                    if matches_any(prefixes, uri) {
+                        Ok(())
+                    } else if prefixes.is_empty() {
+                        Err(Error::forbidden(
+                            uri,
+                            "remote target refused: RemoteTargets::Prefixes allowlist is empty",
+                        ))
+                    } else {
+                        Err(Error::forbidden(
+                            uri,
+                            "remote target does not match any allowed prefix in RemoteTargets::Prefixes",
+                        ))
                     }
                 }
+                RemoteTargets::PublicOnly => {
+                    if targets_private_network(uri) {
+                        Err(Error::forbidden(
+                            uri,
+                            "remote target refused: private, loopback, or metadata network host is blocked by RemoteTargets::PublicOnly",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                RemoteTargets::Unrestricted => Ok(()),
+            }
+        } else {
+            if origin != Origin::Local {
+                return Err(Error::forbidden(
+                    uri,
+                    "local target refused: remote-origin stores cannot access local paths or file:// URIs",
+                ));
+            }
+            if has_encoded_traversal_or_control(uri, false) {
+                return Err(Error::forbidden(
+                    uri,
+                    "local target refused: path contains traversal segments or encoded path separators",
+                ));
+            }
+            match &self.local {
+                LocalTargets::Forbidden => Err(Error::forbidden(
+                    uri,
+                    "local target refused: local targets are disabled by LocalTargets::Forbidden",
+                )),
+                LocalTargets::AnyPath => Ok(()),
+                LocalTargets::Under(roots) => {
+                    let path = strip_file_scheme(uri);
+                    if roots.iter().any(|root| local_root_contains(root, path)) {
+                        Ok(())
+                    } else if roots.is_empty() {
+                        Err(Error::forbidden(
+                            uri,
+                            "local target refused: LocalTargets::Under root list is empty",
+                        ))
+                    } else {
+                        Err(Error::forbidden(
+                            uri,
+                            "local target refused: path is outside the roots allowed by LocalTargets::Under",
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -256,11 +327,8 @@ impl EndpointPolicy {
     /// Returns [`ErrorKind::Forbidden`](crate::ErrorKind::Forbidden) on refusal; never performs
     /// I/O.
     pub fn authorize(&self, origin: Origin, uri: &str) -> Result<AuthorizedUri, Error> {
-        if self.is_allowed(origin, uri) {
-            Ok(AuthorizedUri(Arc::from(uri)))
-        } else {
-            Err(Error::forbidden(uri))
-        }
+        self.check_allowed(origin, uri)?;
+        Ok(AuthorizedUri(Arc::from(uri)))
     }
 
     /// Zero-allocation authorization for an already-interned `Arc<str>`.
@@ -269,11 +337,8 @@ impl EndpointPolicy {
         origin: Origin,
         uri: Arc<str>,
     ) -> Result<AuthorizedUri, Error> {
-        if self.is_allowed(origin, &uri) {
-            Ok(AuthorizedUri(uri))
-        } else {
-            Err(Error::forbidden(uri.as_ref()))
-        }
+        self.check_allowed(origin, &uri)?;
+        Ok(AuthorizedUri(uri))
     }
 
     /// Authorize an HTTP redirect from `from` to `to` for an adapter that follows redirects.
@@ -293,7 +358,10 @@ impl EndpointPolicy {
         let to_http = starts_with_ignore_ascii_case(to_trimmed, "http://")
             || starts_with_ignore_ascii_case(to_trimmed, "/vsicurl/http://");
         if from_https && to_http {
-            return Err(Error::forbidden(to));
+            return Err(Error::forbidden(
+                to,
+                "redirect refused: downgrading from https to http is not allowed",
+            ));
         }
         Ok(authorized)
     }
@@ -620,11 +688,65 @@ mod tests {
         assert!(p.authorize(Origin::Local, "/data?x/secret").is_err());
         assert!(p.authorize(Origin::Local, "/data#x/secret").is_err());
         assert!(p.authorize(Origin::Local, "/data/ok").is_ok());
-        // Remote allowlists never authorize local paths, and vice versa.
+        // Remote allowlists reject local/schemeless prefixes at construction and never authorize
+        // local paths.
+        assert_eq!(
+            UrlPrefix::new("/data").unwrap_err().kind(),
+            crate::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            UrlPrefix::new("file:///data").unwrap_err().kind(),
+            crate::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            UrlPrefix::new("ftp://host/data").unwrap_err().kind(),
+            crate::ErrorKind::InvalidInput
+        );
         let p = EndpointPolicy::default()
-            .remote_targets(allow(&["/data"]))
+            .remote_targets(allow(&["https://data.example.com/"]))
             .local_targets(LocalTargets::Forbidden);
         assert!(p.authorize(Origin::Local, "/data/a.nc").is_err());
+    }
+
+    #[test]
+    fn forbidden_errors_explain_the_refusal_reason() {
+        let p = EndpointPolicy::default();
+        let remote_local = p.authorize(Origin::Remote, "/etc/passwd").unwrap_err();
+        assert!(
+            remote_local.message().contains("remote-origin"),
+            "{}",
+            remote_local.message()
+        );
+        let local_disabled = p.authorize(Origin::Local, "/data/a.nc").unwrap_err();
+        assert!(
+            local_disabled.message().contains("LocalTargets::Forbidden"),
+            "{}",
+            local_disabled.message()
+        );
+        let ssrf = p
+            .authorize(Origin::Remote, "http://169.254.169.254/latest")
+            .unwrap_err();
+        assert!(ssrf.message().contains("PublicOnly"), "{}", ssrf.message());
+        let prefix_miss = EndpointPolicy::default()
+            .remote_targets(allow(&["s3://allowed/"]))
+            .authorize(Origin::Remote, "s3://other/a.nc")
+            .unwrap_err();
+        assert!(
+            prefix_miss.message().contains("RemoteTargets::Prefixes"),
+            "{}",
+            prefix_miss.message()
+        );
+        let from = p
+            .authorize(Origin::Remote, "https://data.example.com/a")
+            .unwrap();
+        let downgrade = p
+            .authorize_redirect(&from, "http://data.example.com/a")
+            .unwrap_err();
+        assert!(
+            downgrade.message().contains("https to http"),
+            "{}",
+            downgrade.message()
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::fixture::{
 use crate::hierarchy::Discovery;
 use crate::memory::MemoryStore;
 use crate::meta::ZarrVersion;
-use crate::policy::{LocalTargets, RemoteTargets};
+use crate::policy::{LocalTargets, RemoteTargets, UrlPrefix};
 use crate::store::GetRange;
 use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1549,9 +1549,8 @@ fn config_manifest_cap_is_enforced_for_snapshots_and_manifests() {
 
 #[test]
 fn config_yaml_virtual_chunk_containers_are_parsed() {
-    let declared = |list: &[&str]| {
-        VccPolicy::Declared(list.iter().map(|p| UrlPrefix::new(*p).unwrap()).collect())
-    };
+    let declared =
+        |list: &[&str]| VccPolicy::Declared(list.iter().map(|p| (*p).to_string()).collect());
     let ok = [
         (
             "virtual_chunk_containers:\n  - url_prefix: \"s3://a/\"\n  - url_prefix: 'https://b.example'\nother: 1\n",
