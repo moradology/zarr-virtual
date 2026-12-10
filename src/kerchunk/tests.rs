@@ -436,3 +436,11 @@ fn get_external_reauthorizes_capabilities_minted_by_a_more_permissive_policy() {
     let err = run(ks.get_external(&local, GetOptions::default())).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Forbidden);
 }
+
+#[test]
+fn duplicate_normalized_ref_keys_are_rejected() {
+    // "/a/0" and "a/0" are distinct JSON keys that normalize to the same chunk.
+    let manifest = br#"{"version":1,"refs":{"/a/0":"one","a/0":"two"}}"#;
+    let err = parse(MemoryStore::new(), "https://x.example/r.json", manifest).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+}

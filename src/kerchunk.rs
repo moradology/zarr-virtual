@@ -213,6 +213,11 @@ impl<S: Store> KerchunkBuilder<S> {
             if key.is_empty() {
                 continue;
             }
+            if refs.contains_key(&key) {
+                return Err(Error::invalid_metadata(format!(
+                    "duplicate Kerchunk reference {key:?} after path normalization"
+                )));
+            }
             v3_root |= key == "zarr.json";
 
             let loc = parse_ref_entry(
