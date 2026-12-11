@@ -13,7 +13,7 @@ env:
 
 jobs:
   oracle:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
