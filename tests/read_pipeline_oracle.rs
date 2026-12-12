@@ -680,6 +680,24 @@ fn read_pipeline_differential_oracle_across_all_location_kinds() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+
+    // 4. Verify whole-object external range coalescing when `if_match` is absent.
+    store.inner().take_calls();
+    let ranges = [
+        ByteRange::new(0, 4).unwrap(),
+        ByteRange::new(10, 6).unwrap(),
+    ];
+    let got = block_on(store.get_ranges("k/ext_whole", &ranges, GetOptions::default()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        store.inner().take_calls(),
+        vec![Call::GetExternalRanges(
+            "https://data.example/whole.bin".to_string(),
+            2
+        )]
+    );
 }
 
 #[cfg(feature = "kerchunk")]
