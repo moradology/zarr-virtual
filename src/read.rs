@@ -474,9 +474,8 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
                         .map(Some)
                 }
                 None => {
-                    let got = ctx
-                        .backing
-                        .get_external_ranges(&auth, ranges)
+                    let got = Target::External(&auth)
+                        .get_ranges(ctx, ranges, opts)
                         .await
                         .map_err(|e| target_error(key, auth.as_str(), e))?
                         .ok_or_else(|| missing_target(key, auth.as_str()))?;
