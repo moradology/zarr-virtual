@@ -235,7 +235,21 @@ pub(crate) fn resolve_uri_path(
 pub(crate) fn resolve_against_base(base: UriBase<'_>, href: &str) -> Option<String> {
     if href.starts_with("//") {
         return match base {
-            UriBase::Http { scheme, .. } => Some(format!("{scheme}:{href}")),
+            UriBase::Http { scheme, .. } => {
+                let (before_suffix, suffix) = match href.find(['?', '#']) {
+                    Some(at) => (&href[..at], &href[at..]),
+                    None => (href, ""),
+                };
+                let rest = &before_suffix[2..];
+                match rest.find('/') {
+                    Some(at) => {
+                        let auth = &before_suffix[..2 + at];
+                        let norm = remove_dot_segments(&rest[at..]);
+                        Some(format!("{scheme}:{auth}{norm}{suffix}"))
+                    }
+                    None => Some(format!("{scheme}:{before_suffix}{suffix}")),
+                }
+            }
             _ => None,
         };
     }
@@ -307,6 +321,10 @@ mod tests {
         assert_eq!(
             resolve_against_base(base, "./whole.bin").as_deref(),
             Some("https://cdn.example/refs/whole.bin")
+        );
+        assert_eq!(
+            resolve_against_base(base, "//other.example/a/../b.nc?q=1#f").as_deref(),
+            Some("https://other.example/b.nc?q=1#f")
         );
         let fs = classify_uri_base("/data/refs/m.json").unwrap();
         assert_eq!(

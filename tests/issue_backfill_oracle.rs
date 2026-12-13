@@ -12,7 +12,6 @@ use zarr_virtual::{
 };
 
 #[test]
-#[ignore = "tracks #41: EndpointPolicy (LocalTargets::Under) accepts file://<remote-host>/<path> URIs"]
 fn issue_41_endpoint_policy_rejects_remote_host_file_uri() {
     let policy = EndpointPolicy::allow_local_under(["/data"]);
     let err = policy
@@ -274,7 +273,6 @@ mod icechunk_issues {
     }
 
     #[test]
-    #[ignore = "tracks #54: virtual chunk checksums (checksum_etag / checksum_last_modified, slots 6-7) are silently discarded"]
     fn issue_54_virtual_chunk_etag_checksum_enforced() {
         let snap_id = [0x33u8; 12];
         let man_id = [0x44u8; 12];
@@ -370,7 +368,6 @@ mod icechunk_issues {
     }
 
     #[test]
-    #[ignore = "tracks #55: malformed ChunkRef payloads silently become holes, and required FlatBuffers fields are treated as optional"]
     fn issue_55_empty_chunk_ref_payload_rejected_as_invalid_metadata() {
         let snap_id = [0x66u8; 12];
         let man_id = [0x77u8; 12];
