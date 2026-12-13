@@ -366,3 +366,42 @@ fn malformed_typed_fields_are_rejected_v3_and_v2() {
         failures.join("\n")
     );
 }
+
+/// Regression oracle for #58 (part 1): Zarr v3 mandatory unknown extensions
+/// (`must_understand: true`) and unsupported non-empty `storage_transformers` must be rejected.
+#[test]
+#[ignore = "tracks #58: Zarr v3 parser ignores mandatory extensions and storage_transformers"]
+fn v3_rejects_mandatory_unknown_extensions_and_storage_transformers_58() {
+    let mut doc = valid_v3_doc(&[4, 4], &[2, 2]);
+    doc["custom_layout"] = json!({"must_understand": true, "configuration": {}});
+    let err = ArrayMeta::from_v3_value(&doc)
+        .expect_err("mandatory unknown Zarr v3 extension must be rejected");
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+    let mut doc2 = valid_v3_doc(&[4, 4], &[2, 2]);
+    doc2["storage_transformers"] = json!([{"name": "sharding_indexed", "configuration": {}}]);
+    let err2 = ArrayMeta::from_v3_value(&doc2)
+        .expect_err("unsupported non-empty storage_transformers must be rejected");
+    assert_eq!(err2.kind(), ErrorKind::Unsupported);
+}
+
+/// Regression oracle for #58 (part 2): Zarr v3 shorthand string `chunk_key_encoding`
+/// (`"default"` -> `/`, `"v2"` -> `.`) must be accepted.
+#[test]
+#[ignore = "tracks #58: Zarr v3 parser rejects valid shorthand chunk_key_encoding strings"]
+fn v3_accepts_shorthand_chunk_key_encoding_58() {
+    let mut doc_def = valid_v3_doc(&[4, 4], &[2, 2]);
+    doc_def["chunk_key_encoding"] = json!("default");
+    let meta_def = ArrayMeta::from_v3_value(&doc_def)
+        .expect("shorthand chunk_key_encoding=\"default\" is valid Zarr v3");
+    assert_eq!(
+        meta_def.chunk_key,
+        ChunkKeyEncoding::Default { separator: '/' }
+    );
+
+    let mut doc_v2 = valid_v3_doc(&[4, 4], &[2, 2]);
+    doc_v2["chunk_key_encoding"] = json!("v2");
+    let meta_v2 = ArrayMeta::from_v3_value(&doc_v2)
+        .expect("shorthand chunk_key_encoding=\"v2\" is valid Zarr v3");
+    assert_eq!(meta_v2.chunk_key, ChunkKeyEncoding::V2 { separator: '.' });
+}

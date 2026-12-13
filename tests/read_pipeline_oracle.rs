@@ -765,3 +765,36 @@ fn kerchunk_whole_object_get_ranges_honours_if_match_and_coalesces_without_it() 
         )]
     );
 }
+
+/// Regression oracle for #59: empty slice read (`GetRange::Suffix(0)`) with a stale
+/// `if_match` validator on a known-extent external chunk must report `SourceChanged`
+/// instead of returning empty `Ok(Some(_))` without consulting the backend.
+#[cfg(feature = "kerchunk")]
+#[test]
+#[ignore = "tracks #59: empty slice reads bypass if_match validators on known-extent chunks"]
+fn empty_slice_read_enforces_if_match_validator_59() {
+    let mut backing = ValidatorBacking::new(Origin::Remote);
+    backing.insert(
+        "https://data.example/shard.bin",
+        b"0123456789abcdef".to_vec(),
+        "etag-fresh",
+    );
+    let manifest = serde_json::json!({
+        "version": 1,
+        "refs": {
+            "arr/c/0": ["https://data.example/shard.bin", 2, 6]
+        }
+    });
+    let store = zarr_virtual::KerchunkStore::builder(backing)
+        .manifest_uri("https://data.example/manifest.json")
+        .endpoints(EndpointPolicy::default())
+        .parse(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+
+    let opts = GetOptions::default()
+        .with_range(GetRange::Suffix(0))
+        .with_if_match("etag-stale");
+    let err = block_on(store.get("arr/c/0", opts))
+        .expect_err("stale if_match on Suffix(0) must return SourceChanged");
+    assert_eq!(err.kind(), ErrorKind::SourceChanged);
+}
