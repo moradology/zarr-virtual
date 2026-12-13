@@ -2231,7 +2231,7 @@ fn manifest_interns_duplicate_virtual_chunk_uris() {
         ],
     );
     let parsed = parse_manifest_bytes(&raw, 1 << 20).unwrap();
-    let chunks = &parsed[&node_id];
+    let chunks = &parsed.chunks[&node_id];
     let (
         DecodedChunkRef::Virtual { location: a, .. },
         DecodedChunkRef::Virtual { location: b, .. },
@@ -2530,5 +2530,62 @@ fn chunk_reads_follow_declared_chunk_key_encoding() {
     assert_eq!(
         get(&store, "v2scalar/0").unwrap(),
         Some(b"v2scalar".to_vec())
+    );
+}
+
+#[test]
+fn load_manifest_rejects_mismatched_embedded_id_and_does_not_cache() {
+    let snap_id = [11u8; 12];
+    let expected_manifest_id = [22u8; 12];
+    let wrong_manifest_id = [33u8; 12];
+    let node_id = [44u8; 8];
+
+    let expected_mid_str = encode_crockford(&expected_manifest_id);
+    let mkey = format!("manifests/{expected_mid_str}");
+
+    let mut backing = MemoryStore::new();
+    backing.insert(
+        format!("snapshots/{}", encode_crockford(&snap_id)),
+        build_test_snapshot(
+            snap_id,
+            b"{}",
+            &[TestArraySpec {
+                node_id,
+                path: "/a".into(),
+                zarr_json: br#"{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes"}]}"#.to_vec(),
+                shape: vec![(4, 4)],
+                dim_names: vec!["x".into()],
+                manifests: vec![(expected_manifest_id, vec![(0, 1)])],
+            }],
+        ),
+    );
+    // Store a valid manifest whose embedded ID is `wrong_manifest_id` under `manifests/<expected>`.
+    backing.insert(
+        mkey.clone(),
+        build_test_manifest(
+            wrong_manifest_id,
+            node_id,
+            &[TestChunk::Inline(vec![0], b"wrong".to_vec())],
+        ),
+    );
+
+    let store =
+        open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&snap_id))).unwrap();
+    let err = get(&store, "a/c/0").expect_err("mismatched manifest id must fail");
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidMetadata);
+    assert_eq!(err.key(), Some(mkey.as_str()));
+    let wrong_mid_str = encode_crockford(&wrong_manifest_id);
+    assert!(
+        err.to_string().contains(&expected_mid_str) && err.to_string().contains(&wrong_mid_str),
+        "unexpected error: {err}"
+    );
+    assert!(
+        store
+            .manifests
+            .lock()
+            .unwrap()
+            .get(&expected_mid_str)
+            .is_none(),
+        "mismatched manifest must never enter the cache"
     );
 }

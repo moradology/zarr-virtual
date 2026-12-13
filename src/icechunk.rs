@@ -791,9 +791,19 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
     Ok(ParsedSnapshot { snapshot_id, nodes })
 }
 
-fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Error> {
+#[derive(Debug)]
+struct ParsedManifest {
+    manifest_id: String,
+    chunks: NodeChunkMap,
+}
+
+fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
     let root = FbTable::root(&decoded)?;
+    let id_bytes = root
+        .get_bytes_inline::<12>(0)?
+        .ok_or_else(|| fb_err("Manifest missing id"))?;
+    let manifest_id = encode_crockford(&id_bytes);
     let mut out: NodeChunkMap = HashMap::new();
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
@@ -846,7 +856,10 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<NodeChunkMap, Er
         }
         out.insert(node_id, chunks);
     }
-    Ok(out)
+    Ok(ParsedManifest {
+        manifest_id,
+        chunks: out,
+    })
 }
 
 fn parse_repo_info_ref(
@@ -1415,12 +1428,20 @@ impl<S: Store> IcechunkStore<S> {
         let raw = get_bounded(&self.backing, &mkey, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&mkey))?;
-        let parsed = Arc::new(parse_manifest_bytes(&raw, max).map_err(|e| e.or_key(&mkey))?);
+        let parsed = parse_manifest_bytes(&raw, max).map_err(|e| e.or_key(&mkey))?;
+        if parsed.manifest_id != manifest_id {
+            return Err(fb_err(format!(
+                "expected manifest {manifest_id}, found {}",
+                parsed.manifest_id
+            ))
+            .with_key(mkey));
+        }
+        let chunks = Arc::new(parsed.chunks);
         self.manifests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert_if_absent(manifest_id.to_string(), Arc::clone(&parsed));
-        Ok(parsed)
+            .insert_if_absent(manifest_id.to_string(), Arc::clone(&chunks));
+        Ok(chunks)
     }
 
     async fn lookup_chunk_ref(&self, key: &str) -> Result<Option<DecodedChunkRef>, Error> {
