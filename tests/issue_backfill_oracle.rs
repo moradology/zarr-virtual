@@ -121,7 +121,6 @@ mod icechunk_issues {
     };
 
     #[test]
-    #[ignore = "tracks #42: synthesize_array_meta fabricates ambiguous chunk shapes from chunk counts, fails on 0-D scalar arrays, and loses unnamed dimensions"]
     fn issue_42_icechunk_synthesize_array_meta_0d_scalar_array() {
         let snap_id = [1u8; 12];
         let snap_b32 = encode_crockford(&snap_id);

@@ -675,8 +675,7 @@ type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
 fn synthesize_array_meta(
     user_data: &[u8],
     shape: &[u64],
-    chunk_counts: &[u32],
-    dim_names: Option<Vec<String>>,
+    dim_names: Option<Vec<Option<String>>>,
 ) -> Result<(ArrayMeta, Value), Error> {
     let mut val: Value = if user_data.is_empty() {
         serde_json::json!({})
@@ -690,26 +689,19 @@ fn synthesize_array_meta(
         obj.insert("zarr_format".into(), serde_json::json!(3));
     }
     obj.insert("node_type".into(), serde_json::json!("array"));
-    if !obj.contains_key("shape") && !shape.is_empty() {
+    if !obj.contains_key("shape") {
         obj.insert("shape".into(), serde_json::json!(shape));
     }
-    if !obj.contains_key("chunk_grid") && !shape.is_empty() && shape.len() == chunk_counts.len() {
-        let cshape: Vec<u64> = shape
-            .iter()
-            .zip(chunk_counts.iter())
-            .map(|(&s, &nc)| {
-                if nc == 0 {
-                    s.max(1)
-                } else {
-                    s.div_ceil(u64::from(nc)).max(1)
-                }
-            })
-            .collect();
+    let is_scalar = obj
+        .get("shape")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !obj.contains_key("chunk_grid") && is_scalar {
         obj.insert(
             "chunk_grid".into(),
             serde_json::json!({
                 "name": "regular",
-                "configuration": { "chunk_shape": cshape }
+                "configuration": { "chunk_shape": [] }
             }),
         );
     }
@@ -792,17 +784,14 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     .get_table(4)?
                     .ok_or_else(|| fb_err("Array node missing node_data"))?;
                 let mut shape = Vec::new();
-                let mut chunk_counts = Vec::new();
                 let shape_v2 = arr_tab.get_table_vec(3)?;
                 if !shape_v2.is_empty() {
                     for ds in shape_v2 {
                         shape.push(ds.get_u64(0, 0)?);
-                        chunk_counts.push(ds.get_u32(1, 0)?);
                     }
                 } else {
                     for s_bytes in arr_tab.get_struct_vec_slice(0, 16)? {
                         shape.push(read_u64_le(s_bytes, 0)?);
-                        chunk_counts.push(read_u32_le(s_bytes, 8)?);
                     }
                 }
                 let dim_names_tabs = arr_tab.get_table_vec(1)?;
@@ -811,7 +800,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 } else {
                     let mut names = Vec::with_capacity(dim_names_tabs.len());
                     for dn in dim_names_tabs {
-                        names.push(dn.get_str(0)?.unwrap_or("").to_string());
+                        names.push(dn.get_str(0)?.map(str::to_string));
                     }
                     Some(names)
                 };
@@ -831,8 +820,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     });
                 }
 
-                let (meta, doc) =
-                    synthesize_array_meta(user_data, &shape, &chunk_counts, dim_names)?;
+                let (meta, doc) = synthesize_array_meta(user_data, &shape, dim_names)?;
                 SnapshotNode {
                     zarr_json: Bytes::from(serde_json::to_vec(&doc)?),
                     data: NodeData::Array {

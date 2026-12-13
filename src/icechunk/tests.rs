@@ -336,6 +336,7 @@ fn array_zarr_json_round_trips_through_the_store() {
             path: "/temp".into(),
             zarr_json: serde_json::to_vec(&serde_json::json!({
                 "data_type": "int16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
                 "codecs": [
                     {"name": "bytes", "configuration": {"endian": "little"}},
                     {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
@@ -2541,6 +2542,7 @@ fn chunk_reads_follow_declared_chunk_key_encoding() {
     let encoding_json = |enc: serde_json::Value| {
         serde_json::to_vec(&serde_json::json!({
             "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
             "fill_value": -9,
             "chunk_key_encoding": enc,
@@ -3134,5 +3136,112 @@ fn malformed_chunk_refs_and_missing_required_fb_fields_are_rejected() {
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidMetadata
+    );
+}
+
+#[test]
+fn synthesize_array_meta_preserves_scalar_nullable_dims_and_rejects_missing_chunk_grid() {
+    // 1. 0-D scalar array omitting shape and chunk_grid in user_data synthesizes both.
+    let scalar_user_data = br#"{
+        "data_type": "float32",
+        "fill_value": 0.0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let (meta, doc) = synthesize_array_meta(scalar_user_data, &[], None).unwrap();
+    assert_eq!(meta.shape, Vec::<u64>::new());
+    assert_eq!(meta.chunk_shape, Vec::<u64>::new());
+    assert_eq!(meta.rank(), 0);
+    assert_eq!(doc["shape"], serde_json::json!([]));
+    assert_eq!(
+        doc["chunk_grid"],
+        serde_json::json!({"name": "regular", "configuration": {"chunk_shape": []}})
+    );
+
+    // 2. Non-scalar arrays omitting chunk_grid are rejected instead of fabricating an
+    // ambiguous chunk shape from (shape, num_chunks).
+    let nd_missing_grid = br#"{
+        "data_type": "uint8",
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let err = synthesize_array_meta(nd_missing_grid, &[10], None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+
+    // 3. Unnamed dimensions (absent DimensionName.name slot in FlatBuffer) are preserved as
+    // None / JSON null rather than coerced to empty strings "".
+    let snap_id = [0x42u8; 12];
+    let node_id = [0x24u8; 8];
+    let user_data = br#"{
+        "zarr_format": 3,
+        "node_type": "array",
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2, 2]}},
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let mut fb = FbBuilder::new();
+    let dim_bytes: Vec<[u8; 16]> = [(4u64, 2u32), (6, 3), (8, 4)]
+        .into_iter()
+        .map(|(len, nc)| {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&len.to_le_bytes());
+            b[8..12].copy_from_slice(&nc.to_le_bytes());
+            b
+        })
+        .collect();
+    let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
+    let shape_vec = fb.push_struct_vec(&dim_slices);
+    let dn0_str = fb.push_str("lat");
+    let dn0 = fb.push_table(1, &[(0, FbField::Offset(dn0_str))]);
+    let dn1 = fb.push_table(1, &[]); // unnamed dimension -> null
+    let dn2_str = fb.push_str("lon");
+    let dn2 = fb.push_table(1, &[(0, FbField::Offset(dn2_str))]);
+    let dn_vec = fb.push_offset_vec(&[dn0, dn1, dn2]);
+    let mr_vec = fb.push_offset_vec(&[]);
+    let arr_data = fb.push_table(
+        3,
+        &[
+            (0, FbField::Offset(shape_vec)),
+            (1, FbField::Offset(dn_vec)),
+            (2, FbField::Offset(mr_vec)),
+        ],
+    );
+    let p_str = fb.push_str("/grid");
+    let ud_bytes = fb.push_bytes(user_data);
+    let arr_node = fb.push_table(
+        5,
+        &[
+            (0, FbField::Inline(&node_id)),
+            (1, FbField::Offset(p_str)),
+            (2, FbField::Offset(ud_bytes)),
+            (3, FbField::U8(1)),
+            (4, FbField::Offset(arr_data)),
+        ],
+    );
+    let nodes_vec = fb.push_offset_vec(&[arr_node]);
+    let root = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
+    let snap_raw = wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, false, &fb.finish(root));
+
+    let parsed = parse_snapshot_bytes(&snap_raw, 64 * 1024).unwrap();
+    let node = parsed.nodes.get("grid").expect("grid node");
+    let NodeData::Array { meta, .. } = &node.data else {
+        panic!("expected array node");
+    };
+    assert_eq!(meta.shape, vec![4, 6, 8]);
+    assert_eq!(meta.chunk_shape, vec![2, 2, 2]);
+    assert_eq!(
+        meta.dimension_names,
+        Some(vec![Some("lat".into()), None, Some("lon".into())])
+    );
+    let doc: Value = serde_json::from_slice(&node.zarr_json).unwrap();
+    assert_eq!(
+        doc["dimension_names"],
+        serde_json::json!(["lat", null, "lon"])
     );
 }
