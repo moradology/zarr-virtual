@@ -1799,3 +1799,68 @@ fn get_many_enforces_concurrency_limit_across_all_work_types() {
     assert_eq!(got_2, expected);
     assert_eq!(store.inner().take_max_in_flight(), 2);
 }
+
+#[test]
+fn get_ranges_empty_is_uniform_across_chunk_locations() {
+    let rec = RecordingStore::new(MemoryStore::new(), Origin::Remote);
+    let policy = EndpointPolicy::allow_prefixes(["https://example.com/"]).unwrap();
+    let store = VirtualStore::new(
+        rec,
+        resolver([
+            ("inline", ChunkLocation::Inline(Bytes::from_static(b"abc"))),
+            ("store_slice_missing", store_slice("missing_slice", 0, 4)),
+            ("store_whole_missing", store_whole("missing_whole")),
+            (
+                "ext_slice_missing",
+                ext_slice("https://example.com/missing_slice", 0, 4),
+            ),
+            (
+                "ext_whole_missing",
+                ChunkLocation::External {
+                    uri: Arc::from("https://example.com/missing_whole"),
+                    range: None,
+                },
+            ),
+            (
+                "ext_slice_denied",
+                ext_slice("https://evil.example/secret", 0, 4),
+            ),
+            (
+                "ext_whole_denied",
+                ChunkLocation::External {
+                    uri: Arc::from("https://evil.example/secret"),
+                    range: None,
+                },
+            ),
+        ]),
+        Unresolved::Missing,
+        policy,
+        ReadLimits::default(),
+    );
+
+    for key in [
+        "inline",
+        "store_slice_missing",
+        "store_whole_missing",
+        "ext_slice_missing",
+        "ext_whole_missing",
+    ] {
+        let got = read_ranges(&store, key, &[], GetOptions::default()).unwrap();
+        assert_eq!(got, Some(Vec::new()), "key={key}");
+    }
+    assert_eq!(
+        store.inner().call_count(),
+        0,
+        "empty get_ranges on resolved locations should not issue backend I/O"
+    );
+
+    for key in ["ext_slice_denied", "ext_whole_denied"] {
+        let err = read_ranges(&store, key, &[], GetOptions::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "key={key}: {err}");
+    }
+
+    assert_eq!(
+        read_ranges(&store, "unresolved", &[], GetOptions::default()).unwrap(),
+        None
+    );
+}
