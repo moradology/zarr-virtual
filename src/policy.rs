@@ -141,7 +141,9 @@ pub(crate) fn uri_prefix_matches(prefix: &str, uri: &str) -> bool {
     if prefix.is_empty() || has_control(uri) {
         return false;
     }
-    let is_http = uri.starts_with("http://") || uri.starts_with("https://");
+    let inner = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
+    let is_http = starts_with_ignore_ascii_case(inner, "http://")
+        || starts_with_ignore_ascii_case(inner, "https://");
     let inspect = if is_http {
         uri.split(['?', '#']).next().unwrap_or(uri)
     } else {
@@ -538,6 +540,7 @@ fn targets_private_network(uri: &str) -> bool {
     let decoded = percent_decode_host(raw_host);
     let host = decoded.trim_end_matches('.');
     if host.is_empty()
+        || has_control(host)
         || host.eq_ignore_ascii_case("localhost")
         || ends_with_ignore_ascii_case(host, ".localhost")
         || host.eq_ignore_ascii_case("metadata")
@@ -546,7 +549,8 @@ fn targets_private_network(uri: &str) -> bool {
     {
         return true;
     }
-    if let Ok(v6) = host.parse::<Ipv6Addr>() {
+    let v6_cand = host.split('%').next().unwrap_or(host);
+    if let Ok(v6) = v6_cand.parse::<Ipv6Addr>() {
         return is_private_network_addr(IpAddr::V6(v6));
     }
     match parse_whatwg_ipv4(host) {
@@ -650,27 +654,39 @@ pub fn is_private_network_addr(addr: IpAddr) -> bool {
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
                 || o[0] >= 240
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_network_addr(IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            // IPv4-compatible (deprecated) `::a.b.c.d`.
-            if seg[..6].iter().all(|&s| s == 0) && !v6.is_unspecified() && !v6.is_loopback() {
-                let v4 = Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                );
-                return is_private_network_addr(IpAddr::V4(v4));
+            let v4_from_pair = |hi: u16, lo: u16| {
+                Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
+            // IPv4-compatible (deprecated `::a.b.c.d`), SIIT IPv4-translated (`::ffff:0:a.b.c.d`),
+            // and NAT64 well-known prefix (`64:ff9b::a.b.c.d`, RFC 6052).
+            if (seg[..6].iter().all(|&s| s == 0) && !v6.is_unspecified() && !v6.is_loopback())
+                || (seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
+                || seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+            {
+                return is_private_network_addr(IpAddr::V4(v4_from_pair(seg[6], seg[7])));
+            }
+            // 6to4 (`2002::/16`, RFC 3056) embeds an IPv4 address in segments 1..=2.
+            if seg[0] == 0x2002 {
+                return is_private_network_addr(IpAddr::V4(v4_from_pair(seg[1], seg[2])));
             }
             v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                || seg[..4] == [0x0100, 0, 0, 0]
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
 }
@@ -948,5 +964,26 @@ mod tests {
                 .authorize(Origin::Local, "/etc/passwd")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ipv6_zone_ids_embedded_private_ipv4_and_vsicurl_queries() {
+        let p = EndpointPolicy::default();
+        for blocked in [
+            "http://[::1%25lo0]/x",
+            "http://[fe80::1%25eth0]/x",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "http://[2002:7f00:0001::1]/x",
+            "http://127.0.0.1%00.example.com/x",
+        ] {
+            assert!(p.authorize(Origin::Remote, blocked).is_err(), "{blocked}");
+        }
+        assert!(
+            p.authorize(Origin::Remote, "https://[64:ff9b::8.8.8.8]/a.nc")
+                .is_ok()
+        );
+        let vsi = UrlPrefix::new("/vsicurl/https://cdn.example.com/data").unwrap();
+        assert!(vsi.matches("/vsicurl/https://cdn.example.com/data/a.nc?sig=a%2Fb"));
+        assert!(!vsi.matches("/vsicurl/https://cdn.example.com/data/%2e%2e/secret?sig=a"));
     }
 }
