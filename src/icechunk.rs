@@ -565,6 +565,9 @@ fn parse_chunk_suffix(suffix: &str, encoding: ChunkKeyEncoding, ndim: usize) -> 
     let mut len = 0usize;
     let mut heap: Option<Vec<u32>> = None;
     for s in tail.split(separator) {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let v = s.parse::<u32>().ok()?;
         if let Some(vec) = &mut heap {
             vec.push(v);
@@ -812,6 +815,12 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
+        if out.contains_key(&node_id) {
+            return Err(fb_err(format!(
+                "Manifest contains duplicate ArrayManifest for node_id {}",
+                encode_crockford(&node_id)
+            )));
+        }
         let mut chunks = HashMap::new();
         for cref in arr_tab.get_table_vec(1)? {
             let coords = cref.get_u32_vec(0)?;
