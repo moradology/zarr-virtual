@@ -44,7 +44,6 @@ fn issue_43_v3_extension_data_type_configuration_preserved() {
 }
 
 #[test]
-#[ignore = "tracks #44: ReadLimits bypassed on consolidated/root opens, walk_group lacks dedup/cycle guard, and v2/v3 node validation is inconsistent"]
 fn issue_44_consolidated_v2_enforces_max_hierarchy_nodes() {
     let v2_arr = json!({
         "zarr_format": 2,

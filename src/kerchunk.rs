@@ -346,6 +346,8 @@ impl<S: Store> KerchunkStore<S> {
         {
             return ZarrHierarchy::from_v2_meta_entries(
                 entries.iter().map(|(k, v)| (k.as_str(), v)),
+                0,
+                &self.limits,
             );
         }
         ZarrHierarchy::open(self, &self.limits).await
