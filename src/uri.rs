@@ -46,6 +46,23 @@ fn split_scheme_origin(base: &str) -> Option<(&str, &str, &str, bool)> {
     Some((&base[..scheme_end], origin, path, origin.len() > after))
 }
 
+fn split_vsi_origin(base: &str) -> Option<(&str, &str)> {
+    if let Some(inner) = base.strip_prefix("/vsicurl/") {
+        let (_, inner_origin, path, has_host) = split_scheme_origin(inner)?;
+        return has_host.then(|| (&base[.."/vsicurl/".len() + inner_origin.len()], path));
+    }
+    for prefix in ["/vsis3/", "/vsigs/", "/vsiaz/"] {
+        if let Some(rest) = base.strip_prefix(prefix) {
+            let (bucket, path) = match rest.find('/') {
+                Some(at) => (&rest[..at], &rest[at..]),
+                None => (rest, ""),
+            };
+            return (!bucket.is_empty()).then(|| (&base[..prefix.len() + bucket.len()], path));
+        }
+    }
+    None
+}
+
 /// Classify a URI's scheme case-insensitively per RFC 3986, including GDAL remote `/vsi*` paths.
 #[must_use]
 pub(crate) fn classify_uri_scheme(uri: &str) -> Option<UriSchemeClass> {
@@ -122,7 +139,14 @@ pub(crate) fn classify_uri_base(raw: &str) -> Option<UriBase<'_>> {
         None => (no_frag, None),
     };
     match classify_uri_scheme(trimmed) {
-        Some(UriSchemeClass::VsiRemote) => None,
+        Some(UriSchemeClass::VsiRemote) => {
+            let (origin, path) = split_vsi_origin(base)?;
+            Some(UriBase::AuthorityUri {
+                origin,
+                path,
+                query,
+            })
+        }
         Some(sc) => {
             let (scheme, origin, path, has_host) = split_scheme_origin(base)?;
             match sc {

@@ -30,7 +30,7 @@ use crate::store::{
     ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, MaybeSend, Origin, Store,
 };
 use crate::text::normalize_path_segments as normalize_rel_segments;
-use crate::uri::{classify_uri_base, is_remote_uri, resolve_against_base};
+use crate::uri::{classify_uri_base, classify_uri_scheme, is_remote_uri, resolve_against_base};
 
 /// Where a manifest keeps its Zarr metadata, which decides how [`KerchunkStore::open_hierarchy`]
 /// opens it.
@@ -749,7 +749,7 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Er
     }
     // Any explicit URI scheme or absolute filesystem / VSI path passes through untouched so
     // `is_remote_uri` and `EndpointPolicy::authorize` can enforce origin and SSRF rules accurately.
-    if trimmed.contains("://") || trimmed.starts_with('/') {
+    if classify_uri_scheme(trimmed).is_some() || trimmed.starts_with('/') {
         return Ok(trimmed.to_string());
     }
 
