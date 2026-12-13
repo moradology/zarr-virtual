@@ -771,7 +771,6 @@ fn kerchunk_whole_object_get_ranges_honours_if_match_and_coalesces_without_it() 
 /// instead of returning empty `Ok(Some(_))` without consulting the backend.
 #[cfg(feature = "kerchunk")]
 #[test]
-#[ignore = "tracks #59: empty slice reads bypass if_match validators on known-extent chunks"]
 fn empty_slice_read_enforces_if_match_validator_59() {
     let mut backing = ValidatorBacking::new(Origin::Remote);
     backing.insert(

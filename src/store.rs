@@ -200,6 +200,11 @@ pub struct GetOptions<'a> {
     /// a store returns [`ErrorKind::SourceChanged`]. Stores that cannot check validators ignore
     /// it.
     pub if_match: Option<&'a str>,
+    /// Last-modified timestamp (seconds since Unix epoch) the object must not have been modified
+    /// after (for example HTTP `If-Unmodified-Since` or Icechunk `checksum_last_modified`). On
+    /// mismatch a store returns [`ErrorKind::SourceChanged`]. Stores that cannot check timestamps
+    /// ignore it.
+    pub if_unmodified_since: Option<u64>,
     /// Upper bound on the bytes the response may carry. A store should refuse early (for example
     /// from `Content-Length`) or abort the transfer once it is exceeded, returning
     /// [`ErrorKind::LimitExceeded`]; virtual stores check it again on what comes back.
@@ -229,6 +234,14 @@ impl<'a> GetOptions<'a> {
     #[inline]
     pub fn with_if_match(mut self, validator: &'a str) -> Self {
         self.if_match = Some(validator);
+        self
+    }
+
+    /// Set [`Self::if_unmodified_since`].
+    #[must_use]
+    #[inline]
+    pub fn with_if_unmodified_since(mut self, unix_secs: u64) -> Self {
+        self.if_unmodified_since = Some(unix_secs);
         self
     }
 

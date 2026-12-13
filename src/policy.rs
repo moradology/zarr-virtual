@@ -409,9 +409,22 @@ impl EndpointPolicy {
                     uri,
                     "local target refused: local targets are disabled by LocalTargets::Forbidden",
                 )),
-                LocalTargets::AnyPath => Ok(()),
+                LocalTargets::AnyPath => {
+                    local_file_path(uri).ok_or_else(|| {
+                        Error::forbidden(
+                            uri,
+                            "local target refused: file:// URI specifies a non-local host",
+                        )
+                    })?;
+                    Ok(())
+                }
                 LocalTargets::Under(roots) => {
-                    let path = strip_file_scheme(uri);
+                    let Some(path) = local_file_path(uri) else {
+                        return Err(Error::forbidden(
+                            uri,
+                            "local target refused: file:// URI specifies a non-local host",
+                        ));
+                    };
                     if roots.iter().any(|root| local_root_contains(root, path)) {
                         Ok(())
                     } else if roots.is_empty() {
@@ -477,7 +490,9 @@ impl EndpointPolicy {
 /// Filesystem-component containment: `path` equals `root` or lies beneath it. Unlike URI prefix
 /// matching, `?` and `#` are ordinary filename characters and never act as boundaries.
 fn local_root_contains(root: &str, path: &str) -> bool {
-    let root = strip_file_scheme(root);
+    let Some(root) = local_file_path(root) else {
+        return false;
+    };
     if root.is_empty() || path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
         return false;
     }
@@ -487,19 +502,27 @@ fn local_root_contains(root: &str, path: &str) -> bool {
     }
 }
 
-fn strip_file_scheme(uri: &str) -> &str {
+/// Extract the local filesystem path from `uri`.
+///
+/// For `file://` URIs (case-insensitive), RFC 8089 permits only an empty authority (`file:///x`)
+/// or `localhost` (`file://localhost/x`, case-insensitive). Any other host (e.g.
+/// `file://attacker.example/data/x`) is non-local and returns `None`.
+fn local_file_path(uri: &str) -> Option<&str> {
     let t = uri.trim();
     if t.get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
     {
         let rest = &t[7..];
-        // `file://localhost/x` and `file:///x` both name `/x`.
-        return match rest.find('/') {
-            Some(i) => &rest[i..],
-            None => rest,
+        let (host, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
         };
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        return Some(path);
     }
-    t
+    Some(t)
 }
 
 /// Extract the raw host slice of an `http(s)://` (or `/vsicurl/http(s)://`) URI, with userinfo,
@@ -801,6 +824,32 @@ mod tests {
         let p = EndpointPolicy::default().local_targets(LocalTargets::Under(vec!["/data/".into()]));
         assert!(p.authorize(Origin::Local, "/data/a.nc").is_ok());
         assert!(p.authorize(Origin::Local, "file:///data/a.nc").is_ok());
+        assert!(
+            p.authorize(Origin::Local, "file://localhost/data/a.nc")
+                .is_ok()
+        );
+        assert!(
+            p.authorize(Origin::Local, "FILE://LOCALHOST/data/a.nc")
+                .is_ok()
+        );
+        assert!(
+            p.authorize(Origin::Local, "file://attacker.example/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            p.authorize(Origin::Local, "file://127.0.0.1/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            any_local()
+                .authorize(Origin::Local, "file://attacker.example/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            any_local()
+                .authorize(Origin::Local, "file://localhost/data/a.nc")
+                .is_ok()
+        );
         assert!(p.authorize(Origin::Local, "/etc/passwd").is_err());
         assert!(p.authorize(Origin::Local, "file:///etc/passwd").is_err());
         assert!(p.authorize(Origin::Local, "/database/x").is_err());
