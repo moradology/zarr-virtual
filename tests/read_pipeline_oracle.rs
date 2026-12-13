@@ -765,6 +765,7 @@ fn kerchunk_whole_object_get_ranges_honours_if_match_and_coalesces_without_it() 
 /// Regression oracle for #59: empty slice read (`GetRange::Suffix(0)`) with a stale
 /// `if_match` validator on a known-extent external chunk must report `SourceChanged`
 /// instead of returning empty `Ok(Some(_))` without consulting the backend.
+#[cfg(feature = "kerchunk")]
 #[test]
 #[ignore = "tracks #59: empty slice reads bypass if_match validators on known-extent chunks"]
 fn empty_slice_read_enforces_if_match_validator_59() {
