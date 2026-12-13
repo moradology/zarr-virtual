@@ -2552,7 +2552,7 @@ fn load_manifest_rejects_mismatched_embedded_id_and_does_not_cache() {
             &[TestArraySpec {
                 node_id,
                 path: "/a".into(),
-                zarr_json: br#"{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes"}]}"#.to_vec(),
+                zarr_json: br#"{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#.to_vec(),
                 shape: vec![(4, 4)],
                 dim_names: vec!["x".into()],
                 manifests: vec![(expected_manifest_id, vec![(0, 1)])],

@@ -599,7 +599,7 @@ struct SnapshotNode {
 enum NodeData {
     Group(GroupMeta),
     Array {
-        meta: ArrayMeta,
+        meta: Box<ArrayMeta>,
         node_id: [u8; 8],
         manifests: Vec<ManifestRefEntry>,
     },
@@ -772,7 +772,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 SnapshotNode {
                     zarr_json: Bytes::from(serde_json::to_vec(&doc)?),
                     data: NodeData::Array {
-                        meta,
+                        meta: Box::new(meta),
                         node_id,
                         manifests,
                     },
@@ -1297,7 +1297,7 @@ impl<S: Store> IcechunkBuilder<S> {
                 .map(|(path, node)| {
                     let n = match &node.data {
                         NodeData::Group(g) => ZarrNode::Group(g.clone()),
-                        NodeData::Array { meta, .. } => ZarrNode::Array(meta.clone()),
+                        NodeData::Array { meta, .. } => ZarrNode::Array((**meta).clone()),
                     };
                     (path.clone(), n)
                 })

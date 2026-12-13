@@ -22,7 +22,6 @@ fn issue_41_endpoint_policy_rejects_remote_host_file_uri() {
 }
 
 #[test]
-#[ignore = "tracks #43: Zarr v3 extension data_type configurations are silently discarded"]
 fn issue_43_v3_extension_data_type_configuration_preserved() {
     let make = |width: u32| {
         json!({
