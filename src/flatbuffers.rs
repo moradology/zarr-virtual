@@ -260,3 +260,223 @@ impl<'a> FbTable<'a> {
         Ok(slice.chunks_exact(elem_size).collect())
     }
 }
+
+// ============================================================================
+// Minimal bounds-checked FlexBuffers reader (for Icechunk v2 embedded config)
+// ============================================================================
+
+const FBT_NULL: u8 = 0;
+const FBT_KEY: u8 = 4;
+const FBT_STRING: u8 = 5;
+const FBT_MAP: u8 = 9;
+const FBT_VECTOR: u8 = 10;
+
+fn flex_read_uint(buf: &[u8], off: usize, width: usize) -> Result<usize, FbError> {
+    match width {
+        1 => buf
+            .get(off)
+            .copied()
+            .map(usize::from)
+            .ok_or_else(|| FbError::new("FlexBuffers u8 out of bounds")),
+        2 => Ok(u16::from_le_bytes(read_le_bytes::<2>(buf, off, "FlexBuffers u16")?) as usize),
+        4 => Ok(u32::from_le_bytes(read_le_bytes::<4>(buf, off, "FlexBuffers u32")?) as usize),
+        8 => {
+            let v = u64::from_le_bytes(read_le_bytes::<8>(buf, off, "FlexBuffers u64")?);
+            usize::try_from(v).map_err(|_| FbError::new("FlexBuffers u64 overflows usize"))
+        }
+        _ => Err(FbError::new("FlexBuffers invalid byte width")),
+    }
+}
+
+fn flex_read_key_at(buf: &[u8], start: usize) -> Result<&str, FbError> {
+    let tail = buf
+        .get(start..)
+        .ok_or_else(|| FbError::new("FlexBuffers key offset out of bounds"))?;
+    let nul = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| FbError::new("FlexBuffers key missing NUL terminator"))?;
+    std::str::from_utf8(&tail[..nul])
+        .map_err(|e| FbError::new(format!("FlexBuffers key is not valid UTF-8: {e}")))
+}
+
+/// A validated view of one value inside a FlexBuffers payload.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlexRef<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    parent_width: usize,
+    packed_type: u8,
+}
+
+impl<'a> FlexRef<'a> {
+    /// Open the root value of a FlexBuffers payload.
+    pub(crate) fn root(buf: &'a [u8]) -> Result<Self, FbError> {
+        if buf.len() < 3 {
+            return Err(FbError::new("FlexBuffers payload truncated"));
+        }
+        let byte_width = usize::from(buf[buf.len() - 1]);
+        if !matches!(byte_width, 1 | 2 | 4 | 8) {
+            return Err(FbError::new("FlexBuffers invalid root byte width"));
+        }
+        let packed_type = buf[buf.len() - 2];
+        let pos = buf
+            .len()
+            .checked_sub(2 + byte_width)
+            .ok_or_else(|| FbError::new("FlexBuffers payload shorter than root value"))?;
+        Ok(Self {
+            buf,
+            pos,
+            parent_width: byte_width,
+            packed_type,
+        })
+    }
+
+    #[inline]
+    fn ftype(&self) -> u8 {
+        self.packed_type >> 2
+    }
+
+    #[inline]
+    fn elem_width(&self) -> usize {
+        1usize << (self.packed_type & 3)
+    }
+
+    fn follow_indirect(&self) -> Result<usize, FbError> {
+        let rel = flex_read_uint(self.buf, self.pos, self.parent_width)?;
+        self.pos
+            .checked_sub(rel)
+            .ok_or_else(|| FbError::new("FlexBuffers indirect offset out of bounds"))
+    }
+
+    /// Whether this value is FlexBuffers `Null`.
+    #[inline]
+    pub(crate) fn is_null(&self) -> bool {
+        self.ftype() == FBT_NULL
+    }
+
+    /// Read this value as a UTF-8 string (`String` or `Key`), or `None` if it has another type.
+    pub(crate) fn as_str(&self) -> Result<Option<&'a str>, FbError> {
+        match self.ftype() {
+            FBT_KEY => {
+                let start = self.follow_indirect()?;
+                flex_read_key_at(self.buf, start).map(Some)
+            }
+            FBT_STRING => {
+                let start = self.follow_indirect()?;
+                let bw = self.elem_width();
+                let len_pos = start
+                    .checked_sub(bw)
+                    .ok_or_else(|| FbError::new("FlexBuffers string length out of bounds"))?;
+                let len = flex_read_uint(self.buf, len_pos, bw)?;
+                let slice = start
+                    .checked_add(len)
+                    .and_then(|end| self.buf.get(start..end))
+                    .ok_or_else(|| FbError::new("FlexBuffers string payload out of bounds"))?;
+                std::str::from_utf8(slice).map(Some).map_err(|e| {
+                    FbError::new(format!("FlexBuffers string is not valid UTF-8: {e}"))
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Read all `(key, value)` entries if this value is a FlexBuffers map, or `None` otherwise.
+    pub(crate) fn map_entries(&self) -> Result<Option<Vec<(&'a str, Self)>>, FbError> {
+        if self.ftype() != FBT_MAP {
+            return Ok(None);
+        }
+        let vec_off = self.follow_indirect()?;
+        let bw = self.elem_width();
+        let keys_rel_pos = vec_off
+            .checked_sub(3 * bw)
+            .ok_or_else(|| FbError::new("FlexBuffers map header out of bounds"))?;
+        let keys_bw_pos = vec_off - 2 * bw;
+        let len_pos = vec_off - bw;
+        let keys_rel = flex_read_uint(self.buf, keys_rel_pos, bw)?;
+        let keys_bw = flex_read_uint(self.buf, keys_bw_pos, bw)?;
+        if !matches!(keys_bw, 1 | 2 | 4 | 8) {
+            return Err(FbError::new("FlexBuffers map key width invalid"));
+        }
+        let mlen = flex_read_uint(self.buf, len_pos, bw)?;
+        let keys_off = keys_rel_pos
+            .checked_sub(keys_rel)
+            .ok_or_else(|| FbError::new("FlexBuffers map keys offset out of bounds"))?;
+        let keys_bytes = mlen
+            .checked_mul(keys_bw)
+            .ok_or_else(|| FbError::new("FlexBuffers map keys length overflow"))?;
+        if keys_off
+            .checked_add(keys_bytes)
+            .is_none_or(|end| end > self.buf.len())
+        {
+            return Err(FbError::new("FlexBuffers map keys vector out of bounds"));
+        }
+        let vals_bytes = mlen
+            .checked_mul(bw)
+            .ok_or_else(|| FbError::new("FlexBuffers map values length overflow"))?;
+        let types_off = vec_off
+            .checked_add(vals_bytes)
+            .ok_or_else(|| FbError::new("FlexBuffers map types offset overflow"))?;
+        if types_off
+            .checked_add(mlen)
+            .is_none_or(|end| end > self.buf.len())
+        {
+            return Err(FbError::new("FlexBuffers map types vector out of bounds"));
+        }
+        let mut out = Vec::with_capacity(mlen);
+        for i in 0..mlen {
+            let k_pos = keys_off + i * keys_bw;
+            let k_rel = flex_read_uint(self.buf, k_pos, keys_bw)?;
+            let k_start = k_pos
+                .checked_sub(k_rel)
+                .ok_or_else(|| FbError::new("FlexBuffers map key pointer out of bounds"))?;
+            let key = flex_read_key_at(self.buf, k_start)?;
+            let val_pt = self.buf[types_off + i];
+            out.push((
+                key,
+                Self {
+                    buf: self.buf,
+                    pos: vec_off + i * bw,
+                    parent_width: bw,
+                    packed_type: val_pt,
+                },
+            ));
+        }
+        Ok(Some(out))
+    }
+
+    /// Read all elements if this value is a heterogeneous FlexBuffers vector, or `None` otherwise.
+    pub(crate) fn vec_entries(&self) -> Result<Option<Vec<Self>>, FbError> {
+        if self.ftype() != FBT_VECTOR {
+            return Ok(None);
+        }
+        let vec_off = self.follow_indirect()?;
+        let bw = self.elem_width();
+        let len_pos = vec_off
+            .checked_sub(bw)
+            .ok_or_else(|| FbError::new("FlexBuffers vector header out of bounds"))?;
+        let vlen = flex_read_uint(self.buf, len_pos, bw)?;
+        let vals_bytes = vlen
+            .checked_mul(bw)
+            .ok_or_else(|| FbError::new("FlexBuffers vector length overflow"))?;
+        let types_off = vec_off
+            .checked_add(vals_bytes)
+            .ok_or_else(|| FbError::new("FlexBuffers vector types offset overflow"))?;
+        if types_off
+            .checked_add(vlen)
+            .is_none_or(|end| end > self.buf.len())
+        {
+            return Err(FbError::new("FlexBuffers vector types out of bounds"));
+        }
+        let mut out = Vec::with_capacity(vlen);
+        for i in 0..vlen {
+            out.push(Self {
+                buf: self.buf,
+                pos: vec_off + i * bw,
+                parent_width: bw,
+                packed_type: self.buf[types_off + i],
+            });
+        }
+        Ok(Some(out))
+    }
+}

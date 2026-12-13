@@ -2589,3 +2589,54 @@ fn load_manifest_rejects_mismatched_embedded_id_and_does_not_cache() {
         "mismatched manifest must never enter the cache"
     );
 }
+
+#[test]
+fn parse_vcc_from_flexbuffer_rejects_malformed_inputs_without_panicking() {
+    assert_eq!(
+        parse_vcc_from_flexbuffer(&[]).unwrap(),
+        VccPolicy::Undeclared
+    );
+    let malformed_cases: &[&[u8]] = &[
+        &[0],
+        &[0, 1],
+        &[0, 0, 3],                                 // invalid root byte width
+        &[0, 0, 8],                                 // root wider than buffer
+        &[0, 0, 1],                                 // root is FBT_NULL, not a map
+        &[0, 4 << 2, 1],                            // root is FBT_KEY, not a map
+        &[0xFF, 9 << 2, 1],                         // map indirect offset out of bounds
+        &[0, 0, 0, 0, 1, 9 << 2, 1],                // map header/keys out of bounds
+        &[0x00, 0x00, 0x03, 0x01, 0x04, 9 << 2, 1], // invalid keys_bw = 3
+    ];
+    for case in malformed_cases {
+        let err = parse_vcc_from_flexbuffer(case)
+            .expect_err("malformed FlexBuffers payload must fail closed");
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidMetadata);
+    }
+}
+
+#[test]
+fn parse_repo_info_ref_defaults_omitted_snapshot_index_to_zero() {
+    // Build a minimal v2 Repo FlatBuffer where Ref slot 1 (`snapshot_index`) is omitted
+    // (FlatBuffers omits scalar fields equal to their schema default 0).
+    let snap_id = [7u8; 12];
+    let mut b = FbBuilder::new();
+    let s0 = b.push_table(1, &[(0, FbField::Inline(&snap_id))]);
+    let snaps_vec = b.push_offset_vec(&[s0]);
+    let name_off = b.push_str("main");
+    // Omit slot 1 (snapshot_index = 0) just as official FlatBuffers encoders do.
+    let branch = b.push_table(2, &[(0, FbField::Offset(name_off))]);
+    let branches_vec = b.push_offset_vec(&[branch]);
+    let root = b.push_table(
+        5,
+        &[
+            (2, FbField::Offset(branches_vec)),
+            (4, FbField::Offset(snaps_vec)),
+        ],
+    );
+    let fb = b.finish(root);
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb);
+    let resolved = parse_repo_info_ref(&raw, &IcechunkRef::main(), 64 * 1024)
+        .unwrap()
+        .expect("main branch must resolve to snapshot 0");
+    assert_eq!(resolved, SnapshotId::from_bytes(snap_id));
+}

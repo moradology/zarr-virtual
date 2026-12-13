@@ -26,7 +26,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
-use crate::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
+use crate::flatbuffers::{FbError, FbTable, FlexRef, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
 use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, ChunkKeyEncoding, GroupMeta};
@@ -873,7 +873,8 @@ fn parse_repo_info_ref(
     let lookup = |vec_slot: usize, name: &str| -> Result<Option<SnapshotId>, Error> {
         for r in root.get_table_vec(vec_slot)? {
             if r.get_str(0)? == Some(name) {
-                let idx = r.get_u32(1, u32::MAX)? as usize;
+                // FlatBuffers omits scalar fields equal to their schema default (`0`).
+                let idx = r.get_u32(1, 0)? as usize;
                 let Some(s) = snap_tabs.get(idx) else {
                     return Err(fb_err("Repo Ref snapshot_index out of bounds"));
                 };
@@ -968,6 +969,91 @@ fn yaml_scalar(raw: &str) -> Result<String, Error> {
     Ok(value.to_string())
 }
 
+fn validate_vcc_prefix(value: &str, source: &str) -> Result<(), Error> {
+    if value.trim().is_empty() || value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(Error::invalid_metadata(format!(
+            "{source}: invalid URL prefix {value:?}: must be non-empty without control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Extract `url_prefix` (or `prefix`) from one FlexBuffers virtual chunk container map.
+fn flex_container_prefix(
+    container: FlexRef<'_>,
+    fallback_key: Option<&str>,
+) -> Result<String, Error> {
+    let fields = container.map_entries()?.ok_or_else(|| {
+        Error::invalid_metadata("repo config virtual_chunk_containers entry must be a map")
+    })?;
+    for (k, v) in fields {
+        if matches!(k, "url_prefix" | "prefix") {
+            let s = v.as_str()?.ok_or_else(|| {
+                Error::invalid_metadata(
+                    "repo config virtual chunk container url_prefix must be a string",
+                )
+            })?;
+            validate_vcc_prefix(s, "repo")?;
+            return Ok(s.to_string());
+        }
+    }
+    if let Some(key) = fallback_key {
+        validate_vcc_prefix(key, "repo")?;
+        return Ok(key.to_string());
+    }
+    Err(Error::invalid_metadata(
+        "repo config virtual chunk container entry missing url_prefix",
+    ))
+}
+
+/// Extract `virtual_chunk_containers` from an Icechunk v2 `Repo` FlatBuffer's embedded FlexBuffers
+/// `config` payload (slot 9).
+fn parse_vcc_from_flexbuffer(fb: &[u8]) -> Result<VccPolicy, Error> {
+    if fb.is_empty() {
+        return Ok(VccPolicy::Undeclared);
+    }
+    let root = FlexRef::root(fb)?;
+    let entries = root
+        .map_entries()?
+        .ok_or_else(|| Error::invalid_metadata("repo config FlexBuffers root must be a map"))?;
+    let Some((_, vcc_val)) = entries
+        .into_iter()
+        .find(|(k, _)| *k == "virtual_chunk_containers")
+    else {
+        return Ok(VccPolicy::Undeclared);
+    };
+    if vcc_val.is_null() {
+        return Ok(VccPolicy::Declared(Vec::new()));
+    }
+    if let Some(map) = vcc_val.map_entries()? {
+        let mut prefixes = Vec::with_capacity(map.len());
+        for (map_key, container) in map {
+            prefixes.push(flex_container_prefix(container, Some(map_key))?);
+        }
+        return Ok(VccPolicy::Declared(prefixes));
+    }
+    if let Some(vec) = vcc_val.vec_entries()? {
+        let mut prefixes = Vec::with_capacity(vec.len());
+        for container in vec {
+            prefixes.push(flex_container_prefix(container, None)?);
+        }
+        return Ok(VccPolicy::Declared(prefixes));
+    }
+    Err(Error::invalid_metadata(
+        "repo config virtual_chunk_containers must be null, a map, or a vector",
+    ))
+}
+
+/// Read `virtual_chunk_containers` from an Icechunk v2 `repo` object's embedded `config` field.
+fn parse_repo_info_vcc(raw: &[u8], max_bytes: usize) -> Result<VccPolicy, Error> {
+    let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_REPO, max_bytes)?;
+    let root = FbTable::root(&decoded)?;
+    match root.get_bytes_vec(9)? {
+        Some(fb) => parse_vcc_from_flexbuffer(fb),
+        None => Ok(VccPolicy::Undeclared),
+    }
+}
+
 /// Read `url_prefix` entries under `virtual_chunk_containers` from `config.yaml`.
 ///
 /// This is a line scanner, not a YAML parser, so it fails closed: flow-style collections and
@@ -1024,11 +1110,7 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
             .or_else(|| after_dash.strip_prefix("prefix:"))
         {
             let value = yaml_scalar(val)?;
-            if value.trim().is_empty() || value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-                return Err(Error::invalid_metadata(format!(
-                    "config.yaml: invalid URL prefix {value:?}: must be non-empty without control characters"
-                )));
-            }
+            validate_vcc_prefix(&value, "config.yaml")?;
             prefixes.push(value);
         }
     }
@@ -1150,26 +1232,44 @@ impl<S: Store> IcechunkBuilder<S> {
             policy,
             limits,
         } = self;
-        let snapshot_id = IcechunkStore::resolve(&backing, &version, &limits).await?;
-        let config_bytes = match config_yaml {
-            ConfigSource::Fetch => get_bounded(&backing, "config.yaml", MAX_CONFIG_YAML_BYTES)
-                .await?
-                .map(|b| b.to_vec()),
-            ConfigSource::Bytes(b) => Some(b),
-            ConfigSource::Absent => None,
-        };
-        let vcc = match config_bytes {
-            Some(bytes) => {
+        let (snapshot_id, repo_raw) =
+            IcechunkStore::resolve_with_repo(&backing, &version, &limits).await?;
+        let max = limits.max_manifest_bytes();
+        let vcc = match config_yaml {
+            ConfigSource::Fetch => {
+                if let Some(bytes) =
+                    get_bounded(&backing, "config.yaml", MAX_CONFIG_YAML_BYTES).await?
+                {
+                    let text = std::str::from_utf8(&bytes).map_err(|_| {
+                        Error::invalid_metadata("config.yaml is not UTF-8").with_key("config.yaml")
+                    })?;
+                    parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
+                } else {
+                    // Icechunk v2 embeds RepositoryConfig (including virtual_chunk_containers)
+                    // as a FlexBuffers blob in slot 9 of the `repo` FlatBuffer instead of writing
+                    // `config.yaml`.
+                    let raw = match repo_raw {
+                        Some(raw) => Some(raw),
+                        None => get_bounded(&backing, "repo", max_raw_object_bytes(max)).await?,
+                    };
+                    match raw {
+                        Some(raw) => {
+                            parse_repo_info_vcc(&raw, max).map_err(|e| e.or_key("repo"))?
+                        }
+                        None => VccPolicy::Undeclared,
+                    }
+                }
+            }
+            ConfigSource::Bytes(bytes) => {
                 let text = std::str::from_utf8(&bytes).map_err(|_| {
                     Error::invalid_metadata("config.yaml is not UTF-8").with_key("config.yaml")
                 })?;
                 parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
             }
-            None => VccPolicy::Undeclared,
+            ConfigSource::Absent => VccPolicy::Undeclared,
         };
 
         let snap_key = format!("snapshots/{snapshot_id}");
-        let max = limits.max_manifest_bytes();
         let snap_raw = get_bounded(&backing, &snap_key, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&snap_key))?;
@@ -1306,16 +1406,32 @@ impl<S: Store> IcechunkStore<S> {
         version: &IcechunkRef,
         limits: &ReadLimits,
     ) -> Result<SnapshotId, Error> {
+        Self::resolve_with_repo(backing, version, limits)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    async fn resolve_with_repo(
+        backing: &S,
+        version: &IcechunkRef,
+        limits: &ReadLimits,
+    ) -> Result<(SnapshotId, Option<Bytes>), Error> {
         let max = limits.max_manifest_bytes();
         let raw_cap = max_raw_object_bytes(max);
         let from_repo = || async {
-            match get_bounded(backing, "repo", raw_cap).await? {
-                Some(raw) => parse_repo_info_ref(&raw, version, max).map_err(|e| e.or_key("repo")),
-                None => Ok(None),
-            }
+            let res: Result<Option<(SnapshotId, Option<Bytes>)>, Error> =
+                match get_bounded(backing, "repo", raw_cap).await? {
+                    Some(raw) => {
+                        let id = parse_repo_info_ref(&raw, version, max)
+                            .map_err(|e| e.or_key("repo"))?;
+                        Ok(id.map(|s| (s, Some(raw))))
+                    }
+                    None => Ok(None),
+                };
+            res
         };
         match version {
-            IcechunkRef::Snapshot(id) => Ok(id.clone()),
+            IcechunkRef::Snapshot(id) => Ok((id.clone(), None)),
             IcechunkRef::Tag(name) => {
                 let deleted = format!("refs/tag.{name}/ref.json.deleted");
                 if get_bounded(backing, &deleted, MAX_REF_JSON_BYTES)
@@ -1326,14 +1442,14 @@ impl<S: Store> IcechunkStore<S> {
                 }
                 let key = format!("refs/tag.{name}/ref.json");
                 if let Some(bytes) = get_bounded(backing, &key, MAX_REF_JSON_BYTES).await? {
-                    return parse_ref_json_snapshot(&bytes, &key);
+                    return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
                 }
                 from_repo().await?.ok_or_else(|| Error::not_found(key))
             }
             IcechunkRef::Branch(name) => {
                 let ref_json = format!("refs/branch.{name}/ref.json");
                 if let Some(bytes) = get_bounded(backing, &ref_json, MAX_REF_JSON_BYTES).await? {
-                    return parse_ref_json_snapshot(&bytes, &ref_json);
+                    return Ok((parse_ref_json_snapshot(&bytes, &ref_json)?, None));
                 }
                 let dir = format!("refs/branch.{name}");
                 let listing = match backing.list_dir(&dir).await {
@@ -1352,7 +1468,7 @@ impl<S: Store> IcechunkStore<S> {
                             let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
                                 .await?
                                 .ok_or_else(|| Error::not_found(&key))?;
-                            return parse_ref_json_snapshot(&bytes, &key);
+                            return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
                         }
                         from_repo().await?.ok_or_else(|| Error::not_found(dir))
                     }
