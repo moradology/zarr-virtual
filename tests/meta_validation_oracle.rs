@@ -285,7 +285,7 @@ fn malformed_typed_fields_are_rejected_v3_and_v2() {
     // v3 chunk_key_encoding malformed shapes/types
     for (label, bad_val) in [
         ("chunk_key_encoding int", json!(123)),
-        ("chunk_key_encoding string", json!("default")),
+        ("chunk_key_encoding bool", json!(true)),
         ("chunk_key_encoding array", json!([])),
         ("chunk_key_encoding empty object", json!({})),
         ("chunk_key_encoding non-string name", json!({"name": 123})),
@@ -370,7 +370,6 @@ fn malformed_typed_fields_are_rejected_v3_and_v2() {
 /// Regression oracle for #58 (part 1): Zarr v3 mandatory unknown extensions
 /// (`must_understand: true`) and unsupported non-empty `storage_transformers` must be rejected.
 #[test]
-#[ignore = "tracks #58: Zarr v3 parser ignores mandatory extensions and storage_transformers"]
 fn v3_rejects_mandatory_unknown_extensions_and_storage_transformers_58() {
     let mut doc = valid_v3_doc(&[4, 4], &[2, 2]);
     doc["custom_layout"] = json!({"must_understand": true, "configuration": {}});
@@ -388,7 +387,6 @@ fn v3_rejects_mandatory_unknown_extensions_and_storage_transformers_58() {
 /// Regression oracle for #58 (part 2): Zarr v3 shorthand string `chunk_key_encoding`
 /// (`"default"` -> `/`, `"v2"` -> `.`) must be accepted.
 #[test]
-#[ignore = "tracks #58: Zarr v3 parser rejects valid shorthand chunk_key_encoding strings"]
 fn v3_accepts_shorthand_chunk_key_encoding_58() {
     let mut doc_def = valid_v3_doc(&[4, 4], &[2, 2]);
     doc_def["chunk_key_encoding"] = json!("default");

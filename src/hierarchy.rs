@@ -9,7 +9,8 @@ use crate::error::{Error, ErrorKind};
 use crate::limits::ReadLimits;
 use crate::memory::normalize_path;
 use crate::meta::{
-    ArrayMeta, GroupMeta, ZarrVersion, check_zarr_format, parse_v2_zattrs, parse_v3_attributes,
+    ArrayMeta, GroupMeta, ZarrVersion, check_v3_group_extensions, check_zarr_format,
+    parse_v2_zattrs, parse_v3_attributes,
 };
 use crate::store::{GetOptions, Store};
 
@@ -237,6 +238,7 @@ impl ZarrHierarchy {
                 )));
             }
         }
+        check_v3_group_extensions(root_val)?;
         let mut nodes = BTreeMap::new();
         nodes.insert(
             String::new(),
@@ -256,6 +258,7 @@ impl ZarrHierarchy {
                         nodes.insert(path, ZarrNode::Array(ArrayMeta::from_v3_value(entry)?));
                     }
                     "group" => {
+                        check_v3_group_extensions(entry)?;
                         let attributes = parse_v3_attributes(entry)?;
                         nodes.insert(path, ZarrNode::Group(GroupMeta::new(attributes)));
                     }
@@ -446,6 +449,7 @@ async fn walk_group<S: Store + ?Sized>(
                             );
                         }
                         "group" => {
+                            check_v3_group_extensions(&val)?;
                             let attributes = parse_v3_attributes(&val)?;
                             nodes.insert(
                                 child_path.clone(),
@@ -540,6 +544,7 @@ mod tests {
                 "zarr_format": 3, "node_type": "group", "attributes": {"k": 1},
                 "consolidated_metadata": {"kind": "inline", "metadata": {
                     "x": {"zarr_format": 3, "node_type": "array", "shape": [2], "data_type": "uint8",
+                          "fill_value": 0,
                           "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}}}
                 }}
             }))

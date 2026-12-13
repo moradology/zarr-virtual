@@ -208,7 +208,7 @@ pub use icechunk::{
 pub use kerchunk::{KerchunkBuilder, KerchunkStore, is_kerchunk_json_path, resolve_target_uri};
 pub use limits::ReadLimits;
 pub use memory::MemoryStore;
-pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion};
+pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion, validate_v3_array};
 pub use policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
 pub use read::{Unresolved, VirtualStore};
 pub use store::{

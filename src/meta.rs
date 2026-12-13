@@ -102,6 +102,9 @@ pub struct ArrayMeta {
     pub chunk_shape: Vec<u64>,
     /// v3 `data_type` or the v2 `dtype` string (e.g. `"float32"`, `"<f4"`).
     pub data_type: String,
+    /// Raw `configuration` object for a Zarr v3 object-form extension `data_type`, or `None` for
+    /// string `data_type` / Zarr v2 `dtype` / extensions without configuration.
+    pub data_type_configuration: Option<Value>,
     /// Raw `fill_value`; `None` when absent or `null`.
     pub fill_value: Option<Value>,
     /// Codec chain (v3 `codecs`, or v2 `filters` followed by `compressor`).
@@ -150,6 +153,35 @@ pub(crate) fn parse_v2_zattrs(zattrs: Option<&Value>) -> Result<BTreeMap<String,
     }
 }
 
+fn validate_u64_slice<'a>(v: &'a Value, field: &'static str) -> Result<&'a [Value], Error> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad(field, "expected an array of non-negative integers"))?;
+    for x in arr {
+        if x.as_u64().is_none() {
+            return Err(bad(
+                field,
+                format!("expected non-negative integer, got {x}"),
+            ));
+        }
+    }
+    Ok(arr.as_slice())
+}
+
+fn validate_positive_u64_slice<'a>(
+    v: &'a Value,
+    field: &'static str,
+) -> Result<&'a [Value], Error> {
+    let arr = validate_u64_slice(v, field)?;
+    if arr.iter().any(|x| x.as_u64() == Some(0)) {
+        return Err(bad(
+            field,
+            "chunk dimensions must be positive integers (>= 1)",
+        ));
+    }
+    Ok(arr)
+}
+
 fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
     v.as_array()
         .ok_or_else(|| bad(field, "expected an array of non-negative integers"))?
@@ -170,6 +202,344 @@ fn positive_u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
         ));
     }
     Ok(dims)
+}
+
+const V3_ARRAY_KNOWN_FIELDS: &[&str] = &[
+    "zarr_format",
+    "node_type",
+    "shape",
+    "data_type",
+    "chunk_grid",
+    "chunk_key_encoding",
+    "fill_value",
+    "codecs",
+    "attributes",
+    "storage_transformers",
+    "dimension_names",
+];
+
+const V3_GROUP_KNOWN_FIELDS: &[&str] = &[
+    "zarr_format",
+    "node_type",
+    "attributes",
+    "consolidated_metadata",
+];
+
+pub(crate) fn check_v3_unknown_extensions(
+    obj: &serde_json::Map<String, Value>,
+    known_fields: &[&str],
+) -> Result<(), Error> {
+    for (key, val) in obj {
+        if known_fields.contains(&key.as_str()) {
+            continue;
+        }
+        match val.as_object() {
+            Some(ext) => match ext.get("must_understand") {
+                Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) | None => {
+                    return Err(unsupported(
+                        "extension",
+                        format!("unknown mandatory Zarr v3 extension {key:?}"),
+                    ));
+                }
+                Some(other) => {
+                    return Err(bad(
+                        "must_understand",
+                        format!("extension {key:?} must_understand must be a boolean, got {other}"),
+                    ));
+                }
+            },
+            None => {
+                return Err(unsupported(
+                    "extension",
+                    format!("unknown Zarr v3 extension {key:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_v3_group_extensions(val: &Value) -> Result<(), Error> {
+    if let Some(obj) = val.as_object() {
+        check_v3_unknown_extensions(obj, V3_GROUP_KNOWN_FIELDS)?;
+    }
+    Ok(())
+}
+
+/// Borrowed structural representation of a validated Zarr v3 array `zarr.json` document.
+pub(crate) struct V3Structure<'a> {
+    pub(crate) shape: &'a [Value],
+    pub(crate) chunk_shape: &'a [Value],
+    pub(crate) data_type_name: &'a str,
+    pub(crate) data_type_configuration: Option<&'a Value>,
+    pub(crate) fill_value: &'a Value,
+    pub(crate) chunk_key: ChunkKeyEncoding,
+    pub(crate) codecs: &'a [Value],
+    pub(crate) dimension_names: Option<&'a [Value]>,
+    pub(crate) attributes: Option<&'a serde_json::Map<String, Value>>,
+}
+
+fn validate_v3_codec(entry: &Value) -> Result<(), Error> {
+    match entry {
+        Value::String(name) => {
+            if name.is_empty() {
+                return Err(bad("codecs", "codec name must not be empty"));
+            }
+            Ok(())
+        }
+        Value::Object(obj) => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad("codecs", "codec entry is missing a string \"name\""))?;
+            let _ = name;
+            match obj.get("configuration") {
+                None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+                Some(other) => Err(bad(
+                    "codecs",
+                    format!("codec configuration must be an object, got {other}"),
+                )),
+            }
+        }
+        other => Err(bad("codecs", format!("unexpected codec entry {other}"))),
+    }
+}
+
+/// Parse and structurally validate a Zarr v3 array `zarr.json` document without allocating.
+pub(crate) fn parse_v3_structure(value: &Value) -> Result<V3Structure<'_>, Error> {
+    let Some(obj) = value.as_object() else {
+        return Err(Error::invalid_metadata(format!(
+            "Zarr metadata document must be a JSON object, got {value}"
+        )));
+    };
+    match obj.get("zarr_format") {
+        None => return Err(missing("zarr_format")),
+        Some(v) => match v.as_u64() {
+            Some(3) => {}
+            Some(other) => return Err(unsupported_version(other)),
+            None => {
+                return Err(bad("zarr_format", format!("expected integer 3, got {v}")));
+            }
+        },
+    }
+    match obj.get("node_type") {
+        None => return Err(missing("node_type")),
+        Some(nt) => match nt.as_str() {
+            Some("array") => {}
+            Some(other) => {
+                return Err(bad(
+                    "node_type",
+                    format!("expected \"array\", got {other:?}"),
+                ));
+            }
+            None => return Err(bad("node_type", format!("expected \"array\", got {nt}"))),
+        },
+    }
+    check_v3_unknown_extensions(obj, V3_ARRAY_KNOWN_FIELDS)?;
+    match obj.get("storage_transformers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) if arr.is_empty() => {}
+        Some(Value::Array(arr)) => {
+            return Err(unsupported(
+                "storage_transformers",
+                format!(
+                    "non-empty storage_transformers ({} entries) are not supported",
+                    arr.len()
+                ),
+            ));
+        }
+        Some(other) => {
+            return Err(bad(
+                "storage_transformers",
+                format!("expected an array, got {other}"),
+            ));
+        }
+    }
+    let shape = validate_u64_slice(obj.get("shape").ok_or_else(|| missing("shape"))?, "shape")?;
+    let (data_type_name, data_type_configuration) = match obj.get("data_type") {
+        None => return Err(missing("data_type")),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                return Err(bad("data_type", "data_type name must not be empty"));
+            }
+            (s.as_str(), None)
+        }
+        Some(Value::Object(dt_obj)) => {
+            let name = dt_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad("data_type", "extension data type is missing \"name\""))?;
+            let config = match dt_obj.get("configuration") {
+                None => None,
+                Some(cfg @ Value::Object(_)) => Some(cfg),
+                Some(other) => {
+                    return Err(bad(
+                        "data_type",
+                        format!("extension data type configuration must be an object, got {other}"),
+                    ));
+                }
+            };
+            (name, config)
+        }
+        Some(other) => {
+            return Err(bad(
+                "data_type",
+                format!("expected a string or extension object, got {other}"),
+            ));
+        }
+    };
+    let grid = obj.get("chunk_grid").ok_or_else(|| missing("chunk_grid"))?;
+    let grid_obj = grid
+        .as_object()
+        .ok_or_else(|| bad("chunk_grid", format!("expected an object, got {grid}")))?;
+    let grid_name = grid_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("chunk_grid", "expected a string \"name\""))?;
+    if grid_name != "regular" {
+        return Err(unsupported(
+            "chunk_grid",
+            format!("only the regular chunk grid is supported, got {grid_name:?}"),
+        ));
+    }
+    let grid_cfg = grid_obj
+        .get("configuration")
+        .ok_or_else(|| missing("chunk_grid.configuration.chunk_shape"))?;
+    let grid_cfg_obj = grid_cfg.as_object().ok_or_else(|| {
+        bad(
+            "chunk_grid",
+            format!("configuration must be an object, got {grid_cfg}"),
+        )
+    })?;
+    let chunk_shape = validate_positive_u64_slice(
+        grid_cfg_obj
+            .get("chunk_shape")
+            .ok_or_else(|| missing("chunk_grid.configuration.chunk_shape"))?,
+        "chunk_grid",
+    )?;
+    if chunk_shape.len() != shape.len() {
+        return Err(bad(
+            "chunk_grid",
+            format!(
+                "chunk_shape rank {} does not match shape rank {}",
+                chunk_shape.len(),
+                shape.len()
+            ),
+        ));
+    }
+    let chunk_key = match obj.get("chunk_key_encoding") {
+        None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
+        Some(Value::String(name)) => match name.as_str() {
+            "default" => ChunkKeyEncoding::Default { separator: '/' },
+            "v2" => ChunkKeyEncoding::V2 { separator: '.' },
+            other => {
+                return Err(unsupported(
+                    "chunk_key_encoding",
+                    format!("unknown encoding {other:?}"),
+                ));
+            }
+        },
+        Some(Value::Object(enc)) => {
+            let name = enc.get("name").and_then(Value::as_str).ok_or_else(|| {
+                bad(
+                    "chunk_key_encoding",
+                    "expected an object with string \"name\"",
+                )
+            })?;
+            match name {
+                "default" => ChunkKeyEncoding::Default {
+                    separator: separator(enc.get("configuration"), '/')?,
+                },
+                "v2" => ChunkKeyEncoding::V2 {
+                    separator: separator(enc.get("configuration"), '.')?,
+                },
+                other => {
+                    return Err(unsupported(
+                        "chunk_key_encoding",
+                        format!("unknown encoding {other:?}"),
+                    ));
+                }
+            }
+        }
+        Some(other) => {
+            return Err(bad(
+                "chunk_key_encoding",
+                format!("expected an object or string, got {other}"),
+            ));
+        }
+    };
+    let fill_value = obj.get("fill_value").ok_or_else(|| missing("fill_value"))?;
+    let codecs = match obj.get("codecs") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => {
+            for entry in a {
+                validate_v3_codec(entry)?;
+            }
+            a.as_slice()
+        }
+        Some(_) => return Err(bad("codecs", "expected an array")),
+    };
+    let dimension_names = match obj.get("dimension_names") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => {
+            if a.len() != shape.len() {
+                return Err(bad(
+                    "dimension_names",
+                    format!(
+                        "dimension_names rank {} does not match shape rank {}",
+                        a.len(),
+                        shape.len()
+                    ),
+                ));
+            }
+            for n in a {
+                if !matches!(n, Value::Null | Value::String(_)) {
+                    return Err(bad(
+                        "dimension_names",
+                        format!("expected string or null, got {n}"),
+                    ));
+                }
+            }
+            Some(a.as_slice())
+        }
+        Some(_) => return Err(bad("dimension_names", "expected an array")),
+    };
+    let attributes = match obj.get("attributes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(other) => {
+            return Err(bad(
+                "attributes",
+                format!("expected a JSON object or null, got {other}"),
+            ));
+        }
+    };
+    Ok(V3Structure {
+        shape,
+        chunk_shape,
+        data_type_name,
+        data_type_configuration,
+        fill_value,
+        chunk_key,
+        codecs,
+        dimension_names,
+        attributes,
+    })
+}
+
+/// Structurally validate a decoded Zarr v3 array `zarr.json` document.
+///
+/// Validates `zarr_format` (`3`), `node_type` (`"array"`), required `fill_value` presence (distinct
+/// from JSON `null`), `shape` and regular `chunk_grid` structural compatibility, `data_type`
+/// (string or extension object), `chunk_key_encoding` (object or shorthand `"default"` / `"v2"`),
+/// structural `codecs` declarations, `dimension_names`, `attributes`, rejects non-empty
+/// `storage_transformers`, and rejects unknown top-level extensions unless they explicitly declare
+/// `"must_understand": false`.
+pub fn validate_v3_array(value: &Value) -> Result<(), Error> {
+    parse_v3_structure(value).map(|_| ())
 }
 
 pub(crate) fn check_zarr_format(val: &Value, expected: u64) -> Result<(), Error> {
@@ -267,127 +637,36 @@ impl ArrayMeta {
 
     /// Parse an already-decoded Zarr v3 array document.
     pub fn from_v3_value(val: &Value) -> Result<Self, Error> {
-        check_zarr_format(val, 3)?;
-        if let Some(nt) = val.get("node_type") {
-            match nt.as_str() {
-                Some("array") => {}
-                Some(other) => {
-                    return Err(bad(
-                        "node_type",
-                        format!("expected \"array\", got {other:?}"),
-                    ));
-                }
-                None => return Err(bad("node_type", format!("expected \"array\", got {nt}"))),
-            }
-        }
-        let shape = u64_vec(val.get("shape").ok_or_else(|| missing("shape"))?, "shape")?;
-        let data_type = match val.get("data_type") {
-            Some(Value::String(s)) => s.clone(),
-            Some(other @ Value::Object(_)) => other
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("data_type", "extension data type is missing \"name\""))?
-                .to_string(),
-            _ => return Err(missing("data_type")),
-        };
-        let grid = val.get("chunk_grid").ok_or_else(|| missing("chunk_grid"))?;
-        let grid_name = grid.get("name").and_then(Value::as_str).unwrap_or("");
-        if grid_name != "regular" {
-            return Err(unsupported(
-                "chunk_grid",
-                format!("only the regular chunk grid is supported, got {grid_name:?}"),
-            ));
-        }
-        let chunk_shape = positive_u64_vec(
-            grid.get("configuration")
-                .and_then(|c| c.get("chunk_shape"))
-                .ok_or_else(|| missing("chunk_grid.configuration.chunk_shape"))?,
-            "chunk_grid",
-        )?;
-        if chunk_shape.len() != shape.len() {
-            return Err(bad(
-                "chunk_grid",
-                format!(
-                    "chunk_shape rank {} does not match shape rank {}",
-                    chunk_shape.len(),
-                    shape.len()
-                ),
-            ));
-        }
-        let chunk_key = match val.get("chunk_key_encoding") {
-            None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
-            Some(Value::Object(enc)) => {
-                let name = enc.get("name").and_then(Value::as_str).ok_or_else(|| {
-                    bad(
-                        "chunk_key_encoding",
-                        "expected an object with string \"name\"",
-                    )
-                })?;
-                match name {
-                    "default" => ChunkKeyEncoding::Default {
-                        separator: separator(enc.get("configuration"), '/')?,
-                    },
-                    "v2" => ChunkKeyEncoding::V2 {
-                        separator: separator(enc.get("configuration"), '.')?,
-                    },
-                    other => {
-                        return Err(unsupported(
-                            "chunk_key_encoding",
-                            format!("unknown encoding {other:?}"),
-                        ));
-                    }
-                }
-            }
-            Some(other) => {
-                return Err(bad(
-                    "chunk_key_encoding",
-                    format!("expected an object, got {other}"),
-                ));
-            }
-        };
-        let codecs = match val.get("codecs") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) => a.iter().map(codec_from_v3).collect::<Result<_, _>>()?,
-            Some(_) => return Err(bad("codecs", "expected an array")),
-        };
-        let dimension_names = match val.get("dimension_names") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(a)) => {
-                if a.len() != shape.len() {
-                    return Err(bad(
-                        "dimension_names",
-                        format!(
-                            "dimension_names rank {} does not match shape rank {}",
-                            a.len(),
-                            shape.len()
-                        ),
-                    ));
-                }
-                Some(
-                    a.iter()
-                        .map(|n| match n {
-                            Value::Null => Ok(None),
-                            Value::String(s) => Ok(Some(s.clone())),
-                            other => Err(bad(
-                                "dimension_names",
-                                format!("expected string or null, got {other}"),
-                            )),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                )
-            }
-            Some(_) => return Err(bad("dimension_names", "expected an array")),
-        };
+        let parsed = parse_v3_structure(val)?;
+        let shape = parsed.shape.iter().filter_map(Value::as_u64).collect();
+        let chunk_shape = parsed
+            .chunk_shape
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        let codecs = parsed
+            .codecs
+            .iter()
+            .map(codec_from_v3)
+            .collect::<Result<Vec<_>, _>>()?;
+        let dimension_names = parsed
+            .dimension_names
+            .map(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect());
+        let attributes = parsed
+            .attributes
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         Ok(Self {
             version: ZarrVersion::V3,
             shape,
             chunk_shape,
-            data_type,
-            fill_value: val.get("fill_value").filter(|v| !v.is_null()).cloned(),
+            data_type: parsed.data_type_name.to_string(),
+            data_type_configuration: parsed.data_type_configuration.cloned(),
+            fill_value: (!parsed.fill_value.is_null()).then(|| parsed.fill_value.clone()),
             codecs,
-            chunk_key,
+            chunk_key: parsed.chunk_key,
             dimension_names,
-            attributes: parse_v3_attributes(val)?,
+            attributes,
         })
     }
 
@@ -464,6 +743,7 @@ impl ArrayMeta {
             shape,
             chunk_shape,
             data_type,
+            data_type_configuration: None,
             fill_value: zarray.get("fill_value").filter(|v| !v.is_null()).cloned(),
             codecs,
             chunk_key: ChunkKeyEncoding::V2 { separator: sep },
@@ -537,7 +817,8 @@ mod tests {
         // Zero chunk dimension in v3 and v2
         let v3_zero = serde_json::json!({
             "zarr_format": 3, "node_type": "array", "shape": [4, 6], "data_type": "float32",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [0, 3]}}
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [0, 3]}},
+            "fill_value": 0.0
         });
         assert_eq!(
             ArrayMeta::from_v3_value(&v3_zero).unwrap_err().kind(),
@@ -555,6 +836,7 @@ mod tests {
         let v3_bad_dims = serde_json::json!({
             "zarr_format": 3, "node_type": "array", "shape": [4, 6], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
+            "fill_value": 0.0,
             "dimension_names": ["only_one"]
         });
         assert_eq!(
@@ -581,6 +863,145 @@ mod tests {
             ArrayMeta::from_v2_value(&v2_bad_filters, None)
                 .unwrap_err()
                 .kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+
+    fn base_v3_doc() -> Value {
+        serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0.0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        })
+    }
+
+    #[test]
+    fn validate_v3_array_distinguishes_missing_fill_value_from_json_null() {
+        let mut missing_fv = base_v3_doc();
+        missing_fv.as_object_mut().unwrap().remove("fill_value");
+        assert_eq!(
+            validate_v3_array(&missing_fv).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        let mut null_fv = base_v3_doc();
+        null_fv["fill_value"] = Value::Null;
+        validate_v3_array(&null_fv).expect("JSON null fill_value is structurally valid");
+        let meta = ArrayMeta::from_v3_value(&null_fv).unwrap();
+        assert_eq!(meta.fill_value, None);
+    }
+
+    #[test]
+    fn validate_v3_array_storage_transformers_rules() {
+        let mut empty_st = base_v3_doc();
+        empty_st["storage_transformers"] = serde_json::json!([]);
+        validate_v3_array(&empty_st).expect("empty storage_transformers is valid");
+
+        let mut non_empty_st = base_v3_doc();
+        non_empty_st["storage_transformers"] =
+            serde_json::json!([{"name": "sharding_indexed", "configuration": {}}]);
+        assert_eq!(
+            validate_v3_array(&non_empty_st).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        let mut bad_st = base_v3_doc();
+        bad_st["storage_transformers"] = serde_json::json!({"name": "bad"});
+        assert_eq!(
+            validate_v3_array(&bad_st).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+
+    #[test]
+    fn validate_v3_array_unknown_extensions_rules() {
+        let mut mandatory = base_v3_doc();
+        mandatory["custom_ext"] = serde_json::json!({"must_understand": true, "configuration": {}});
+        assert_eq!(
+            validate_v3_array(&mandatory).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        let mut implicit_mandatory = base_v3_doc();
+        implicit_mandatory["custom_ext"] = serde_json::json!({"configuration": {}});
+        assert_eq!(
+            validate_v3_array(&implicit_mandatory).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        let mut optional = base_v3_doc();
+        optional["custom_ext"] = serde_json::json!({"must_understand": false, "configuration": {}});
+        validate_v3_array(&optional).expect("optional unknown extension must be allowed");
+
+        let mut bad_flag = base_v3_doc();
+        bad_flag["custom_ext"] = serde_json::json!({"must_understand": "false"});
+        assert_eq!(
+            validate_v3_array(&bad_flag).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+
+    #[test]
+    fn validate_v3_array_shorthand_chunk_key_encoding_and_codecs() {
+        let mut def = base_v3_doc();
+        def["chunk_key_encoding"] = serde_json::json!("default");
+        validate_v3_array(&def).expect("shorthand default is valid");
+
+        let mut v2 = base_v3_doc();
+        v2["chunk_key_encoding"] = serde_json::json!("v2");
+        validate_v3_array(&v2).expect("shorthand v2 is valid");
+
+        let mut unknown = base_v3_doc();
+        unknown["chunk_key_encoding"] = serde_json::json!("custom");
+        assert_eq!(
+            validate_v3_array(&unknown).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        let mut bad_codec_cfg = base_v3_doc();
+        bad_codec_cfg["codecs"] = serde_json::json!([{"name": "bytes", "configuration": 123}]);
+        assert_eq!(
+            validate_v3_array(&bad_codec_cfg).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+
+    #[test]
+    fn validate_v3_array_identity_and_extension_data_type() {
+        let mut no_ver = base_v3_doc();
+        no_ver.as_object_mut().unwrap().remove("zarr_format");
+        assert_eq!(
+            validate_v3_array(&no_ver).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        let mut no_nt = base_v3_doc();
+        no_nt.as_object_mut().unwrap().remove("node_type");
+        assert_eq!(
+            validate_v3_array(&no_nt).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        let mut ext_dt = base_v3_doc();
+        ext_dt["data_type"] =
+            serde_json::json!({"name": "custom_dtype", "configuration": {"width": 4}});
+        validate_v3_array(&ext_dt).expect("valid extension data_type");
+        let meta = ArrayMeta::from_v3_value(&ext_dt).unwrap();
+        assert_eq!(meta.data_type, "custom_dtype");
+        assert_eq!(
+            meta.data_type_configuration,
+            Some(serde_json::json!({"width": 4}))
+        );
+
+        let mut bad_dt_cfg = base_v3_doc();
+        bad_dt_cfg["data_type"] = serde_json::json!({"name": "custom_dtype", "configuration": 123});
+        assert_eq!(
+            validate_v3_array(&bad_dt_cfg).unwrap_err().kind(),
             ErrorKind::InvalidMetadata
         );
     }
