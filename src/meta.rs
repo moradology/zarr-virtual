@@ -146,11 +146,43 @@ fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
         .collect()
 }
 
+fn positive_u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
+    let dims = u64_vec(v, field)?;
+    if dims.contains(&0) {
+        return Err(bad(
+            field,
+            "chunk dimensions must be positive integers (>= 1)",
+        ));
+    }
+    Ok(dims)
+}
+
+fn check_zarr_format(val: &Value, expected: u64) -> Result<(), Error> {
+    match val.get("zarr_format") {
+        None => Ok(()),
+        Some(v) => match v.as_u64() {
+            Some(n) if n == expected => Ok(()),
+            Some(other) => Err(unsupported_version(other)),
+            None => Err(bad(
+                "zarr_format",
+                format!("expected integer {expected}, got {v}"),
+            )),
+        },
+    }
+}
+
 fn separator(cfg: Option<&Value>, default: char) -> Result<char, Error> {
-    match cfg
-        .and_then(|c| c.get("configuration"))
-        .and_then(|c| c.get("separator"))
-    {
+    let obj = match cfg {
+        None | Some(Value::Null) => return Ok(default),
+        Some(Value::Object(m)) => m,
+        Some(other) => {
+            return Err(bad(
+                "chunk_key_encoding",
+                format!("configuration must be an object, got {other}"),
+            ));
+        }
+    };
+    match obj.get("separator") {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) if s == "/" => Ok('/'),
         Some(Value::String(s)) if s == "." => Ok('.'),
@@ -215,14 +247,18 @@ impl ArrayMeta {
 
     /// Parse an already-decoded Zarr v3 array document.
     pub fn from_v3_value(val: &Value) -> Result<Self, Error> {
-        match val.get("zarr_format").and_then(Value::as_u64) {
-            Some(3) | None => {}
-            Some(other) => return Err(unsupported_version(other)),
-        }
-        if let Some(nt) = val.get("node_type").and_then(Value::as_str)
-            && nt != "array"
-        {
-            return Err(bad("node_type", format!("expected \"array\", got {nt:?}")));
+        check_zarr_format(val, 3)?;
+        if let Some(nt) = val.get("node_type") {
+            match nt.as_str() {
+                Some("array") => {}
+                Some(other) => {
+                    return Err(bad(
+                        "node_type",
+                        format!("expected \"array\", got {other:?}"),
+                    ));
+                }
+                None => return Err(bad("node_type", format!("expected \"array\", got {nt}"))),
+            }
         }
         let shape = u64_vec(val.get("shape").ok_or_else(|| missing("shape"))?, "shape")?;
         let data_type = match val.get("data_type") {
@@ -242,7 +278,7 @@ impl ArrayMeta {
                 format!("only the regular chunk grid is supported, got {grid_name:?}"),
             ));
         }
-        let chunk_shape = u64_vec(
+        let chunk_shape = positive_u64_vec(
             grid.get("configuration")
                 .and_then(|c| c.get("chunk_shape"))
                 .ok_or_else(|| missing("chunk_grid.configuration.chunk_shape"))?,
@@ -258,18 +294,34 @@ impl ArrayMeta {
                 ),
             ));
         }
-        let enc = val.get("chunk_key_encoding");
-        let chunk_key = match enc.and_then(|e| e.get("name")).and_then(Value::as_str) {
-            None | Some("default") => ChunkKeyEncoding::Default {
-                separator: separator(enc, '/')?,
-            },
-            Some("v2") => ChunkKeyEncoding::V2 {
-                separator: separator(enc, '.')?,
-            },
+        let chunk_key = match val.get("chunk_key_encoding") {
+            None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
+            Some(Value::Object(enc)) => {
+                let name = enc.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    bad(
+                        "chunk_key_encoding",
+                        "expected an object with string \"name\"",
+                    )
+                })?;
+                match name {
+                    "default" => ChunkKeyEncoding::Default {
+                        separator: separator(enc.get("configuration"), '/')?,
+                    },
+                    "v2" => ChunkKeyEncoding::V2 {
+                        separator: separator(enc.get("configuration"), '.')?,
+                    },
+                    other => {
+                        return Err(unsupported(
+                            "chunk_key_encoding",
+                            format!("unknown encoding {other:?}"),
+                        ));
+                    }
+                }
+            }
             Some(other) => {
-                return Err(unsupported(
+                return Err(bad(
                     "chunk_key_encoding",
-                    format!("unknown encoding {other:?}"),
+                    format!("expected an object, got {other}"),
                 ));
             }
         };
@@ -280,18 +332,30 @@ impl ArrayMeta {
         };
         let dimension_names = match val.get("dimension_names") {
             None | Some(Value::Null) => None,
-            Some(Value::Array(a)) => Some(
-                a.iter()
-                    .map(|n| match n {
-                        Value::Null => Ok(None),
-                        Value::String(s) => Ok(Some(s.clone())),
-                        other => Err(bad(
-                            "dimension_names",
-                            format!("expected string or null, got {other}"),
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
+            Some(Value::Array(a)) => {
+                if a.len() != shape.len() {
+                    return Err(bad(
+                        "dimension_names",
+                        format!(
+                            "dimension_names rank {} does not match shape rank {}",
+                            a.len(),
+                            shape.len()
+                        ),
+                    ));
+                }
+                Some(
+                    a.iter()
+                        .map(|n| match n {
+                            Value::Null => Ok(None),
+                            Value::String(s) => Ok(Some(s.clone())),
+                            other => Err(bad(
+                                "dimension_names",
+                                format!("expected string or null, got {other}"),
+                            )),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            }
             Some(_) => return Err(bad("dimension_names", "expected an array")),
         };
         Ok(Self {
@@ -316,15 +380,12 @@ impl ArrayMeta {
 
     /// Parse already-decoded Zarr v2 `.zarray` / `.zattrs` documents.
     pub fn from_v2_value(zarray: &Value, zattrs: Option<&Value>) -> Result<Self, Error> {
-        match zarray.get("zarr_format").and_then(Value::as_u64) {
-            Some(2) | None => {}
-            Some(other) => return Err(unsupported_version(other)),
-        }
+        check_zarr_format(zarray, 2)?;
         let shape = u64_vec(
             zarray.get("shape").ok_or_else(|| missing("shape"))?,
             "shape",
         )?;
-        let chunk_shape = u64_vec(
+        let chunk_shape = positive_u64_vec(
             zarray.get("chunks").ok_or_else(|| missing("chunks"))?,
             "chunks",
         )?;
@@ -344,22 +405,32 @@ impl ArrayMeta {
             _ => return Err(missing("dtype")),
         };
         let mut codecs = Vec::new();
-        if let Some(Value::Array(filters)) = zarray.get("filters") {
-            for f in filters {
-                codecs.push(codec_from_v2(f, "filters")?);
+        match zarray.get("filters") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(filters)) => {
+                for f in filters {
+                    codecs.push(codec_from_v2(f, "filters")?);
+                }
+            }
+            Some(other) => {
+                return Err(bad(
+                    "filters",
+                    format!("expected an array or null, got {other}"),
+                ));
             }
         }
         match zarray.get("compressor") {
             None | Some(Value::Null) => {}
             Some(c) => codecs.push(codec_from_v2(c, "compressor")?),
         }
-        let sep = match zarray.get("dimension_separator").and_then(Value::as_str) {
-            None | Some(".") => '.',
-            Some("/") => '/',
+        let sep = match zarray.get("dimension_separator") {
+            None => '.',
+            Some(Value::String(s)) if s == "." => '.',
+            Some(Value::String(s)) if s == "/" => '/',
             Some(other) => {
                 return Err(bad(
                     "dimension_separator",
-                    format!("must be \".\" or \"/\", got {other:?}"),
+                    format!("must be \".\" or \"/\", got {other}"),
                 ));
             }
         };
@@ -435,6 +506,59 @@ mod tests {
         );
         assert_eq!(
             ArrayMeta::from_v3(br#"{"zarr_format":3,"shape":[1]}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+
+    #[test]
+    fn rejects_zero_chunk_shape_dim_rank_mismatch_and_malformed_fields() {
+        // Zero chunk dimension in v3 and v2
+        let v3_zero = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4, 6], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [0, 3]}}
+        });
+        assert_eq!(
+            ArrayMeta::from_v3_value(&v3_zero).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+        let v2_zero = serde_json::json!({
+            "zarr_format": 2, "shape": [4, 6], "chunks": [2, 0], "dtype": "<f4"
+        });
+        assert_eq!(
+            ArrayMeta::from_v2_value(&v2_zero, None).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        // v3 dimension_names rank mismatch
+        let v3_bad_dims = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4, 6], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
+            "dimension_names": ["only_one"]
+        });
+        assert_eq!(
+            ArrayMeta::from_v3_value(&v3_bad_dims).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        // Non-string dimension_separator and non-array filters in v2
+        let v2_bad_sep = serde_json::json!({
+            "zarr_format": 2, "shape": [4], "chunks": [2], "dtype": "<f4",
+            "dimension_separator": 123
+        });
+        assert_eq!(
+            ArrayMeta::from_v2_value(&v2_bad_sep, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
+        let v2_bad_filters = serde_json::json!({
+            "zarr_format": 2, "shape": [4], "chunks": [2], "dtype": "<f4",
+            "filters": {"id": "delta"}
+        });
+        assert_eq!(
+            ArrayMeta::from_v2_value(&v2_bad_filters, None)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidMetadata
