@@ -1260,6 +1260,16 @@ enum ConfigSource {
     Absent,
 }
 
+#[derive(Debug)]
+enum RepoProbe {
+    /// `repo` was fetched and exists (authoritative Icechunk v2 repository).
+    V2(Bytes),
+    /// `repo` was probed and does not exist (legacy Icechunk v1 repository).
+    V1,
+    /// `repo` has not been probed yet (e.g. `IcechunkRef::Snapshot` resolved directly).
+    Unprobed,
+}
+
 /// Configures and opens an [`IcechunkStore`]; see [`IcechunkStore::builder`].
 pub struct IcechunkBuilder<S> {
     backing: S,
@@ -1334,12 +1344,24 @@ impl<S: Store> IcechunkBuilder<S> {
             policy,
             limits,
         } = self;
-        let (snapshot_id, repo_raw) =
+        let (snapshot_id, repo_probe) =
             IcechunkStore::resolve_with_repo(&backing, &version, &limits).await?;
         let max = limits.max_manifest_bytes();
         let vcc = match config_yaml {
             ConfigSource::Fetch => {
-                if let Some(bytes) =
+                // Probe v2 `repo` first. When a v2 `repo` object exists, its embedded
+                // RepositoryConfig (slot 9) is authoritative over any retained legacy v1
+                // `config.yaml` (never fall back to `config.yaml` in a v2 repository).
+                let v2_repo = match repo_probe {
+                    RepoProbe::V2(raw) => Some(raw),
+                    RepoProbe::V1 => None,
+                    RepoProbe::Unprobed => {
+                        get_bounded(&backing, "repo", max_raw_object_bytes(max)).await?
+                    }
+                };
+                if let Some(raw) = v2_repo {
+                    parse_repo_info_vcc(&raw, max).map_err(|e| e.or_key("repo"))?
+                } else if let Some(bytes) =
                     get_bounded(&backing, "config.yaml", MAX_CONFIG_YAML_BYTES).await?
                 {
                     let text = std::str::from_utf8(&bytes).map_err(|_| {
@@ -1347,19 +1369,7 @@ impl<S: Store> IcechunkBuilder<S> {
                     })?;
                     parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
                 } else {
-                    // Icechunk v2 embeds RepositoryConfig (including virtual_chunk_containers)
-                    // as a FlexBuffers blob in slot 9 of the `repo` FlatBuffer instead of writing
-                    // `config.yaml`.
-                    let raw = match repo_raw {
-                        Some(raw) => Some(raw),
-                        None => get_bounded(&backing, "repo", max_raw_object_bytes(max)).await?,
-                    };
-                    match raw {
-                        Some(raw) => {
-                            parse_repo_info_vcc(&raw, max).map_err(|e| e.or_key("repo"))?
-                        }
-                        None => VccPolicy::Undeclared,
-                    }
+                    VccPolicy::Undeclared
                 }
             }
             ConfigSource::Bytes(bytes) => {
@@ -1500,9 +1510,11 @@ impl<S: Store> IcechunkStore<S> {
 
     /// Resolve `version` to a snapshot id without opening the snapshot.
     ///
-    /// Branches read `refs/branch.<name>/ref.json`, then the first sequence file found with
-    /// [`Store::list_dir`], then a v2 `repo` object. Tags read `refs/tag.<name>/ref.json` (a
-    /// deletion marker makes them [`ErrorKind::NotFound`]), then the `repo` object.
+    /// Probes a v2 `repo` object first; when present, it is authoritative for branches and tags
+    /// (missing refs return [`ErrorKind::NotFound`] without falling back to legacy v1 files).
+    /// When `repo` is absent, falls back to legacy v1 `refs/branch.<name>/ref.json` (or the first
+    /// sequence file found with [`Store::list_dir`]) and `refs/tag.<name>/ref.json` (where a
+    /// deletion marker makes the tag [`ErrorKind::NotFound`]).
     pub async fn resolve(
         backing: &S,
         version: &IcechunkRef,
@@ -1517,23 +1529,31 @@ impl<S: Store> IcechunkStore<S> {
         backing: &S,
         version: &IcechunkRef,
         limits: &ReadLimits,
-    ) -> Result<(SnapshotId, Option<Bytes>), Error> {
+    ) -> Result<(SnapshotId, RepoProbe), Error> {
+        if let IcechunkRef::Snapshot(id) = version {
+            return Ok((id.clone(), RepoProbe::Unprobed));
+        }
+
         let max = limits.max_manifest_bytes();
         let raw_cap = max_raw_object_bytes(max);
-        let from_repo = || async {
-            let res: Result<Option<(SnapshotId, Option<Bytes>)>, Error> =
-                match get_bounded(backing, "repo", raw_cap).await? {
-                    Some(raw) => {
-                        let id = parse_repo_info_ref(&raw, version, max)
-                            .map_err(|e| e.or_key("repo"))?;
-                        Ok(id.map(|s| (s, Some(raw))))
-                    }
-                    None => Ok(None),
-                };
-            res
-        };
+        // Probe authoritative Icechunk v2 `repo` first. If present, never fall back to legacy
+        // v1 `refs/` files.
+        if let Some(raw) = get_bounded(backing, "repo", raw_cap).await? {
+            let id = parse_repo_info_ref(&raw, version, max)
+                .map_err(|e| e.or_key("repo"))?
+                .ok_or_else(|| {
+                    let key = match version {
+                        IcechunkRef::Branch(name) => format!("refs/branch.{name}"),
+                        IcechunkRef::Tag(name) => format!("refs/tag.{name}"),
+                        IcechunkRef::Snapshot(_) => "repo".to_string(),
+                    };
+                    Error::not_found(key)
+                })?;
+            return Ok((id, RepoProbe::V2(raw)));
+        }
+
         match version {
-            IcechunkRef::Snapshot(id) => Ok((id.clone(), None)),
+            IcechunkRef::Snapshot(id) => Ok((id.clone(), RepoProbe::V1)),
             IcechunkRef::Tag(name) => {
                 let deleted = format!("refs/tag.{name}/ref.json.deleted");
                 if get_bounded(backing, &deleted, MAX_REF_JSON_BYTES)
@@ -1543,15 +1563,15 @@ impl<S: Store> IcechunkStore<S> {
                     return Err(Error::not_found(format!("refs/tag.{name}")));
                 }
                 let key = format!("refs/tag.{name}/ref.json");
-                if let Some(bytes) = get_bounded(backing, &key, MAX_REF_JSON_BYTES).await? {
-                    return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
-                }
-                from_repo().await?.ok_or_else(|| Error::not_found(key))
+                let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
+                    .await?
+                    .ok_or_else(|| Error::not_found(&key))?;
+                Ok((parse_ref_json_snapshot(&bytes, &key)?, RepoProbe::V1))
             }
             IcechunkRef::Branch(name) => {
                 let ref_json = format!("refs/branch.{name}/ref.json");
                 if let Some(bytes) = get_bounded(backing, &ref_json, MAX_REF_JSON_BYTES).await? {
-                    return Ok((parse_ref_json_snapshot(&bytes, &ref_json)?, None));
+                    return Ok((parse_ref_json_snapshot(&bytes, &ref_json)?, RepoProbe::V1));
                 }
                 let dir = format!("refs/branch.{name}");
                 let listing = match backing.list_dir(&dir).await {
@@ -1570,16 +1590,14 @@ impl<S: Store> IcechunkStore<S> {
                             let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
                                 .await?
                                 .ok_or_else(|| Error::not_found(&key))?;
-                            return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
+                            return Ok((parse_ref_json_snapshot(&bytes, &key)?, RepoProbe::V1));
                         }
-                        from_repo().await?.ok_or_else(|| Error::not_found(dir))
+                        Err(Error::not_found(dir))
                     }
-                    None => from_repo().await?.ok_or_else(|| {
-                        Error::unsupported(format!(
-                            "cannot resolve Icechunk branch {name:?}: the store cannot list refs/ and the repository has no v2 repo object; open an explicit snapshot or tag instead"
-                        ))
-                        .with_key(dir)
-                    }),
+                    None => Err(Error::unsupported(format!(
+                        "cannot resolve Icechunk branch {name:?}: the store cannot list refs/ and the repository has no v2 repo object; open an explicit snapshot or tag instead"
+                    ))
+                    .with_key(dir)),
                 }
             }
         }

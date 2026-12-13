@@ -1942,12 +1942,13 @@ impl Store for NoListStore {
 #[test]
 fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
     let limits = ReadLimits::default();
-    // v2 `repo` file with only a "dev" branch: `main` cannot be resolved anywhere.
+    // 1. v2 `repo` file with only a "dev" branch: `main` is missing in an authoritative v2 repo,
+    //    so it must return NotFound (never Unsupported, and never touching v1 `refs/`), with
+    //    exactly one `repo` read on both unlistable and listable stores.
     let mut mem = MemoryStore::new();
     mem.insert("repo", build_icechunk_repo_v2(&[[1u8; 12]], &[("dev", 0)]));
 
-    // A store that cannot list: Unsupported, after one ref.json probe and exactly one `repo` read.
-    for list_error in [None, Some(ErrorKind::Unsupported)] {
+    for list_error in [None, Some(ErrorKind::Unsupported), Some(ErrorKind::Backend)] {
         let store = NoListStore::new(mem.clone(), list_error);
         let err = run(IcechunkStore::resolve(
             &store,
@@ -1955,24 +1956,10 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
             &limits,
         ))
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
-        assert_eq!(
-            store.gets(),
-            vec!["refs/branch.main/ref.json".to_string(), "repo".to_string()]
-        );
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+        assert_eq!(store.gets(), vec!["repo".to_string()]);
     }
-    // Other listing failures propagate instead of silently falling back.
-    let store = NoListStore::new(mem.clone(), Some(ErrorKind::Backend));
-    let err = run(IcechunkStore::resolve(
-        &store,
-        &IcechunkRef::main(),
-        &limits,
-    ))
-    .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Backend);
-    assert!(!store.gets().contains(&"repo".to_string()));
 
-    // A store that can list: NotFound, with exactly one `repo` read.
     let listing = recording(mem.clone());
     let err = run(IcechunkStore::resolve(
         &*listing,
@@ -1981,16 +1968,7 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
     ))
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
-    let calls = listing.take_calls();
-    assert_eq!(calls.iter().filter(|c| c.target() == "repo").count(), 1);
-    assert_eq!(
-        calls,
-        vec![
-            Call::Get("refs/branch.main/ref.json".into(), None),
-            Call::List("refs/branch.main".into()),
-            Call::Get("repo".into(), None),
-        ]
-    );
+    assert_eq!(listing.take_calls(), vec![Call::Get("repo".into(), None)]);
 
     // When the repo object does name the branch, the unlistable store resolves through it.
     let store = NoListStore::new(mem, None);
@@ -2004,7 +1982,54 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
         .as_str(),
         encode_crockford(&[1u8; 12])
     );
-    assert_eq!(store.gets().iter().filter(|k| *k == "repo").count(), 1);
+    assert_eq!(store.gets(), vec!["repo".to_string()]);
+
+    // 2. Pure v1 repo (no `repo` object): an unlistable store returns Unsupported after probing
+    //    `repo` and `refs/branch.main/ref.json`, and non-Unsupported listing errors propagate.
+    let empty_v1 = MemoryStore::new();
+    for list_error in [None, Some(ErrorKind::Unsupported)] {
+        let store = NoListStore::new(empty_v1.clone(), list_error);
+        let err = run(IcechunkStore::resolve(
+            &store,
+            &IcechunkRef::main(),
+            &limits,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            store.gets(),
+            vec!["repo".to_string(), "refs/branch.main/ref.json".to_string()]
+        );
+    }
+    let store = NoListStore::new(empty_v1.clone(), Some(ErrorKind::Backend));
+    let err = run(IcechunkStore::resolve(
+        &store,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Backend);
+    assert_eq!(
+        store.gets(),
+        vec!["repo".to_string(), "refs/branch.main/ref.json".to_string()]
+    );
+
+    let listing_v1 = recording(empty_v1);
+    let err = run(IcechunkStore::resolve(
+        &*listing_v1,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+    assert_eq!(
+        listing_v1.take_calls(),
+        vec![
+            Call::Get("repo".into(), None),
+            Call::Get("refs/branch.main/ref.json".into(), None),
+            Call::List("refs/branch.main".into()),
+        ]
+    );
 }
 
 // ============================================================================
@@ -3243,5 +3268,153 @@ fn synthesize_array_meta_preserves_scalar_nullable_dims_and_rejects_missing_chun
     assert_eq!(
         doc["dimension_names"],
         serde_json::json!(["lat", null, "lon"])
+    );
+}
+
+#[test]
+fn v2_repo_is_authoritative_over_retained_v1_refs_tags_and_config_yaml() {
+    let snap_v1 = [0x11u8; 12];
+    let snap_v2 = [0x22u8; 12];
+    let snap_v1_id = encode_crockford(&snap_v1);
+    let snap_v2_id = encode_crockford(&snap_v2);
+    let man_id = [0x33u8; 12];
+    let node_id = [0x44u8; 8];
+
+    // Build a v2 `repo` with branch `main` -> snap_v2 and tag `v1` -> snap_v2 (slot 1 = tags,
+    // slot 2 = branches, slot 4 = snapshots, slot 9 absent = unsaved config).
+    let mut fb = FbBuilder::new();
+    let s0 = fb.push_table(1, &[(0, FbField::Inline(&snap_v2))]);
+    let snaps_vec = fb.push_offset_vec(&[s0]);
+    let t_name = fb.push_str("v1");
+    let tag = fb.push_table(2, &[(0, FbField::Offset(t_name))]);
+    let tags_vec = fb.push_offset_vec(&[tag]);
+    let b_name = fb.push_str("main");
+    let branch = fb.push_table(2, &[(0, FbField::Offset(b_name))]);
+    let branches_vec = fb.push_offset_vec(&[branch]);
+    let root = fb.push_table(
+        5,
+        &[
+            (1, FbField::Offset(tags_vec)),
+            (2, FbField::Offset(branches_vec)),
+            (4, FbField::Offset(snaps_vec)),
+        ],
+    );
+    let repo_v2 = wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb.finish(root));
+
+    let mut mem = simple_repo(
+        snap_v2,
+        man_id,
+        node_id,
+        &[TestChunk::Virtual(
+            vec![0, 0],
+            "https://v1-stale.example/a.bin".into(),
+            0,
+            4,
+        )],
+    );
+    mem.insert("https://v1-stale.example/a.bin", vec![1, 2, 3, 4]);
+    mem.insert("repo", repo_v2);
+    // Retained legacy v1 files pointing to stale snapshots, deletion markers, and stale config.yaml:
+    mem.insert(
+        "refs/branch.main/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/branch.main/00000001.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/branch.legacy_only/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/tag.v1/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert("refs/tag.v1/ref.json.deleted", b"{}".to_vec());
+    mem.insert(
+        "refs/tag.legacy_tag/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://v1-stale.example/\n".to_vec(),
+    );
+
+    let limits = ReadLimits::default();
+    let backing = recording(mem.clone());
+
+    // Branch `main` and tag `v1` both resolve from v2 `repo` (ignoring v1 refs and tag deletion marker).
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &*backing,
+            &IcechunkRef::main(),
+            &limits
+        ))
+        .unwrap()
+        .as_str(),
+        snap_v2_id
+    );
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &*backing,
+            &IcechunkRef::tag("v1").unwrap(),
+            &limits
+        ))
+        .unwrap()
+        .as_str(),
+        snap_v2_id
+    );
+
+    // Refs present only in retained v1 files must NOT be resolved once v2 `repo` is selected.
+    for missing in [
+        IcechunkRef::branch("legacy_only").unwrap(),
+        IcechunkRef::tag("legacy_tag").unwrap(),
+    ] {
+        let err = run(IcechunkStore::resolve(&*backing, &missing, &limits)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{missing}: {err:?}");
+        // Also on an unlistable store: NotFound, never Unsupported.
+        let unlistable = NoListStore::new(mem.clone(), Some(ErrorKind::Unsupported));
+        let err = run(IcechunkStore::resolve(&unlistable, &missing, &limits)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{missing}: {err:?}");
+        assert_eq!(unlistable.gets(), vec!["repo".to_string()]);
+    }
+
+    // Retained legacy v1 `config.yaml` must NOT authorize virtual chunks when v2 `repo` exists
+    // (for Branch, Tag, and Snapshot opens alike).
+    for version in [
+        IcechunkRef::main(),
+        IcechunkRef::tag("v1").unwrap(),
+        snapshot_ref(&snap_v2),
+    ] {
+        backing.take_calls();
+        let store = open(
+            builder(&backing)
+                .version(version.clone())
+                .endpoints(prefixes(&["https://v1-stale.example/"])),
+        )
+        .unwrap();
+        let calls = backing.take_calls();
+        assert!(
+            !calls.iter().any(|c| c.target() == "config.yaml"),
+            "{version}: must not read legacy config.yaml when v2 repo exists: {calls:?}"
+        );
+        let err = get(&store, "grp/a/c/0/0").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{version}: {err:?}");
+    }
+
+    // Explicit caller `ConfigYaml::Bytes` override is still honoured on v2 repos.
+    let override_store = open(
+        builder(&backing)
+            .version(IcechunkRef::main())
+            .config_yaml(ConfigYaml::Bytes(
+                b"virtual_chunk_containers:\n  - url_prefix: https://v1-stale.example/\n",
+            ))
+            .endpoints(prefixes(&["https://v1-stale.example/"])),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&override_store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
     );
 }

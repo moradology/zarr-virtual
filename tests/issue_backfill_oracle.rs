@@ -167,7 +167,6 @@ mod icechunk_issues {
     }
 
     #[test]
-    #[ignore = "tracks #53: legacy v1 refs and config.yaml override authoritative Icechunk v2 repo metadata, and missing v2 branches can return Unsupported"]
     fn issue_53_v2_repo_overrides_legacy_v1_branch_ref() {
         let snap_v1_id = [0x11u8; 12];
         let snap_v2_id = [0x22u8; 12];
