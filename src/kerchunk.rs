@@ -468,10 +468,10 @@ impl<S: Store> Store for KerchunkStore<S> {
 
     /// Immediate leaf objects and sub-directories under `prefix`, sorted.
     ///
-    /// Reflects all readable keys in the manifest (metadata and chunks) as well as the
-    /// synthesized root `.zmetadata` when inline v2 metadata is present. Computed on demand
-    /// from `refs` without eagerly materializing a directory index at parse time. A manifest
-    /// is a complete listing, so an unknown prefix is empty rather than unlistable.
+    /// Reflects all keys present in the manifest's `refs` (metadata and chunks), matching
+    /// `fsspec`'s `ReferenceFileSystem.ls`. Computed on demand from `refs` without eagerly
+    /// materializing a directory index at parse time. A manifest is a complete listing, so an
+    /// unknown prefix is empty rather than unlistable.
     fn list_dir<'a>(
         &'a self,
         prefix: &'a str,
@@ -491,11 +491,6 @@ impl<S: Store> Store for KerchunkStore<S> {
             {
                 names.insert(first.to_string());
             }
-        }
-        if norm.is_empty()
-            && matches!(&self.meta, MetaMode::InlineV2 { entries, .. } if !entries.is_empty())
-        {
-            names.insert(".zmetadata".to_string());
         }
         let entries: Vec<String> = names.into_iter().collect();
         future::ready(Ok(Some(entries)))

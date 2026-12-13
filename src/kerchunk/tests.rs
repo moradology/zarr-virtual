@@ -257,10 +257,7 @@ fn kerchunk_lists_directories_and_synthesizes_consolidated_metadata() {
     let ks = parse(MemoryStore::new(), "refs.json", manifest).unwrap();
     assert_eq!(ks.ref_count(), 4);
     assert_eq!(ks.version(), ZarrVersion::V2);
-    assert_eq!(
-        run(ks.list_dir("")).unwrap().unwrap(),
-        vec![".zgroup", ".zmetadata", "g"]
-    );
+    assert_eq!(run(ks.list_dir("")).unwrap().unwrap(), vec![".zgroup", "g"]);
     assert_eq!(
         run(ks.list_dir("g")).unwrap().unwrap(),
         vec![".zgroup", "v"]
@@ -502,10 +499,7 @@ fn deep_metadata_key_cannot_blow_up_directory_index() {
         .limits(limits)
         .parse(manifest.as_bytes())
         .expect("on-demand list_dir should not require an eager directory index");
-    assert_eq!(
-        run(store.list_dir("")).unwrap().unwrap(),
-        vec![".zmetadata", "a"]
-    );
+    assert_eq!(run(store.list_dir("")).unwrap().unwrap(), vec!["a"]);
     let leaf_parent = "a/".repeat(400);
     assert_eq!(
         run(store.list_dir(&leaf_parent)).unwrap().unwrap(),
