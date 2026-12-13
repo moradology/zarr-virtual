@@ -2640,3 +2640,45 @@ fn parse_repo_info_ref_defaults_omitted_snapshot_index_to_zero() {
         .expect("main branch must resolve to snapshot 0");
     assert_eq!(resolved, SnapshotId::from_bytes(snap_id));
 }
+
+#[test]
+fn parse_chunk_suffix_rejects_signed_coords_and_manifest_rejects_duplicate_node_id() {
+    let v3 = ChunkKeyEncoding::Default { separator: '/' };
+    let v2 = ChunkKeyEncoding::V2 { separator: '.' };
+
+    assert_eq!(
+        parse_chunk_suffix("c/0/1", v3, 2).unwrap().as_slice(),
+        &[0u32, 1]
+    );
+    assert_eq!(
+        parse_chunk_suffix("0.1", v2, 2).unwrap().as_slice(),
+        &[0u32, 1]
+    );
+
+    // Leading '+' signs, negative signs, and whitespace must not resolve as chunk coordinates.
+    for bad in ["c/+0/+0", "c/0/+1", "c/-0/1", "c/ 0/1", "c/0/"] {
+        assert!(
+            parse_chunk_suffix(bad, v3, 2).is_none(),
+            "expected None for v3 suffix {bad:?}"
+        );
+    }
+    for bad in ["+0.0", "0.+1", "-1.0", "0."] {
+        assert!(
+            parse_chunk_suffix(bad, v2, 2).is_none(),
+            "expected None for v2 suffix {bad:?}"
+        );
+    }
+
+    // Duplicate ArrayManifest entries for the same node_id must fail closed.
+    let dup_id = [0x5Au8; 8];
+    let c0 = [TestChunk::Inline(vec![0, 0], b"first".to_vec())];
+    let c1 = [TestChunk::Inline(vec![0, 1], b"second".to_vec())];
+    let raw = build_icechunk_manifest([0x33u8; 12], &[(dup_id, &c0), (dup_id, &c1)]);
+    let err = parse_manifest_bytes(&raw, 64 * 1024)
+        .expect_err("duplicate node_id in Manifest must be rejected");
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidMetadata);
+    assert!(
+        err.to_string().contains("duplicate ArrayManifest"),
+        "unexpected error: {err}"
+    );
+}
