@@ -345,6 +345,9 @@ fn oracle_get_ranges(
     if entry.bytes.is_none() && !entry.missing_is_error && entry.key == "k/hole" {
         return Ok(None);
     }
+    if ranges.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
     for &r in ranges {
         if r.len() > cap {
             return Err(ErrorKind::LimitExceeded);
@@ -605,6 +608,7 @@ fn read_pipeline_differential_oracle_across_all_location_kinds() {
         let caps = [256u64, 12];
 
         let mut range_sets: Vec<Vec<ByteRange>> = vec![
+            vec![],
             vec![ByteRange::new(0, 4).unwrap()],
             vec![
                 ByteRange::new(0, 5).unwrap(),
