@@ -75,7 +75,6 @@ fn issue_44_consolidated_v2_enforces_max_hierarchy_nodes() {
 
 #[cfg(feature = "kerchunk")]
 #[test]
-#[ignore = "tracks #45: KerchunkStore and IcechunkStore list_dir omit chunk objects/directories, violating Store::list_dir contract"]
 fn issue_45_kerchunk_list_dir_does_not_omit_readable_chunks() {
     use zarr_virtual::{GetOptions, KerchunkStore, Store};
 

@@ -495,7 +495,6 @@ fn resolve_target_uri_relative_query_and_fragment_57() {
 /// Regression oracle for #56: Kerchunk v1 manifests with non-empty `gen` must return
 /// `ErrorKind::Unsupported` instead of silently parsing and turning generated chunks into holes.
 #[test]
-#[ignore = "tracks #56: Kerchunk v1 gen references silently become missing chunks"]
 fn kerchunk_nonempty_gen_returns_unsupported_56() {
     let manifest = br#"{
         "version": 1,

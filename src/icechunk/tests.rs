@@ -1934,7 +1934,7 @@ impl Store for NoListStore {
             None => Ok(None),
             Some(kind) => Err(Error::new(kind, "listing failed")),
         };
-        future::ready(res)
+        std::future::ready(res)
     }
 }
 
@@ -2065,6 +2065,152 @@ fn list_dir_and_hierarchy_open_agree_with_the_snapshot_hierarchy() {
     assert_eq!(walked.discovery(), Discovery::Listed);
     assert!(walked.unlistable_groups().is_empty());
     assert_eq!(walked.nodes(), own.nodes());
+}
+
+#[test]
+fn list_dir_includes_manifest_chunks_lazily_across_encodings() {
+    let (snap, man_a, man_b, man_dot, man_v2) = (
+        [0x17u8; 12],
+        [0x21u8; 12],
+        [0x22u8; 12],
+        [0x23u8; 12],
+        [0x24u8; 12],
+    );
+    let (node_slash, node_dot, node_v2) = ([1u8; 8], [2u8; 8], [3u8; 8]);
+
+    let make_arr_json = |enc: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 2],
+            "data_type": "uint8",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 1] } },
+            "chunk_key_encoding": enc,
+            "codecs": [{"name": "bytes"}],
+            "fill_value": 0
+        }))
+        .unwrap()
+    };
+
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[
+                TestArraySpec {
+                    node_id: node_slash,
+                    path: "/grp/slash".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "default", "configuration": {"separator": "/"}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_a, vec![(0, 2), (0, 2)]), (man_b, vec![(2, 4), (0, 2)])],
+                },
+                TestArraySpec {
+                    node_id: node_dot,
+                    path: "/grp/dot".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "default", "configuration": {"separator": "."}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_dot, vec![(0, 4), (0, 2)])],
+                },
+                TestArraySpec {
+                    node_id: node_v2,
+                    path: "/grp/v2slash".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "v2", "configuration": {"separator": "/"}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_v2, vec![(0, 4), (0, 2)])],
+                },
+            ],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_a)),
+        build_icechunk_manifest(
+            man_a,
+            &[(
+                node_slash,
+                &[
+                    TestChunk::Inline(vec![0, 1], vec![1]),
+                    TestChunk::Inline(vec![1, 0], vec![2]),
+                ],
+            )],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_b)),
+        build_icechunk_manifest(
+            man_b,
+            &[(node_slash, &[TestChunk::Inline(vec![3, 1], vec![3])])],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_dot)),
+        build_icechunk_manifest(
+            man_dot,
+            &[(
+                node_dot,
+                &[
+                    TestChunk::Inline(vec![0, 0], vec![4]),
+                    TestChunk::Inline(vec![2, 1], vec![5]),
+                ],
+            )],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_v2)),
+        build_icechunk_manifest(
+            man_v2,
+            &[(
+                node_v2,
+                &[
+                    TestChunk::Inline(vec![0, 1], vec![6]),
+                    TestChunk::Inline(vec![2, 0], vec![7]),
+                ],
+            )],
+        ),
+    );
+
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+    let list = |prefix: &str| run(store.list_dir(prefix)).unwrap().unwrap();
+
+    // Group listings do not load any manifests.
+    let calls_after_open = backing.call_count();
+    assert_eq!(list(""), vec!["grp", "zarr.json"]);
+    assert_eq!(list("grp"), vec!["dot", "slash", "v2slash"]);
+    assert_eq!(backing.call_count(), calls_after_open);
+
+    // Listing Default '/' array root only checks until a chunk is found (1 manifest, not 2).
+    assert_eq!(list("grp/slash"), vec!["c", "zarr.json"]);
+    assert_eq!(backing.call_count(), calls_after_open + 1);
+
+    // Listing a coordinate prefix prunes manifests by extent (only man_a covers y=0, already cached).
+    assert_eq!(list("grp/slash/c/0"), vec!["1"]);
+    assert_eq!(backing.call_count(), calls_after_open + 1);
+
+    // Listing a leaf chunk returns empty.
+    assert!(list("grp/slash/c/0/1").is_empty());
+
+    // Listing grp/slash/c loads man_b too and merges coordinates from both manifests.
+    assert_eq!(list("grp/slash/c"), vec!["0", "1", "3"]);
+    assert_eq!(list("grp/slash/c/3"), vec!["1"]);
+
+    // Default '.' encoding puts chunk leaves directly under the array.
+    assert_eq!(list("grp/dot"), vec!["c.0.0", "c.2.1", "zarr.json"]);
+
+    // V2 '/' encoding puts coordinate directories directly under the array.
+    assert_eq!(list("grp/v2slash"), vec!["0", "2", "zarr.json"]);
+    assert_eq!(list("grp/v2slash/0"), vec!["1"]);
+    assert_eq!(list("grp/v2slash/2"), vec!["0"]);
 }
 
 #[test]

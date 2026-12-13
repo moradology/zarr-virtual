@@ -17,7 +17,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::future::{self, Future};
+use std::future::Future;
 use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -506,6 +506,19 @@ impl ManifestRefEntry {
             .zip(coords.iter())
             .all(|(&(from, to), &c)| c >= from && c < to)
     }
+
+    fn may_contain_prefix(&self, prefix_coords: &[u32]) -> bool {
+        if self.extents.is_empty() {
+            return true;
+        }
+        if prefix_coords.len() > self.extents.len() {
+            return false;
+        }
+        self.extents
+            .iter()
+            .zip(prefix_coords.iter())
+            .all(|(&(from, to), &c)| c >= from && c < to)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +599,51 @@ fn parse_chunk_suffix(suffix: &str, encoding: ChunkKeyEncoding, ndim: usize) -> 
         None => CoordsBuf::Inline { buf, len },
     };
     (coords.as_slice().len() == ndim).then_some(coords)
+}
+
+fn format_chunk_suffix(coords: &[u32], encoding: ChunkKeyEncoding) -> String {
+    match encoding {
+        ChunkKeyEncoding::Default { separator } => {
+            if coords.is_empty() {
+                "c".to_string()
+            } else {
+                let mut out = String::from("c");
+                for c in coords {
+                    out.push(separator);
+                    out.push_str(&c.to_string());
+                }
+                out
+            }
+        }
+        ChunkKeyEncoding::V2 { separator } => {
+            if coords.is_empty() {
+                "0".to_string()
+            } else {
+                let mut out = String::new();
+                for (i, c) in coords.iter().enumerate() {
+                    if i > 0 {
+                        out.push(separator);
+                    }
+                    out.push_str(&c.to_string());
+                }
+                out
+            }
+        }
+    }
+}
+
+fn parse_coord_prefix(path: &str) -> Option<Vec<u32>> {
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut coords = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        coords.push(seg.parse::<u32>().ok()?);
+    }
+    Some(coords)
 }
 
 /// One node of a snapshot: its synthesized `zarr.json` and what it is.
@@ -1538,6 +1596,147 @@ impl<S: Store> IcechunkStore<S> {
         None
     }
 
+    fn array_prefix_for<'a>(&'a self, norm: &'a str) -> Option<(&'a SnapshotNode, &'a str)> {
+        if let Some(node) = self.nodes.get(norm)
+            && matches!(node.data, NodeData::Array { .. })
+        {
+            return Some((node, ""));
+        }
+        for (idx, _) in norm.rmatch_indices('/') {
+            let array_path = &norm[..idx];
+            if let Some(node) = self.nodes.get(array_path)
+                && matches!(node.data, NodeData::Array { .. })
+            {
+                return Some((node, &norm[idx + 1..]));
+            }
+        }
+        if !norm.is_empty()
+            && let Some(node) = self.nodes.get("")
+            && matches!(node.data, NodeData::Array { .. })
+        {
+            return Some((node, norm));
+        }
+        None
+    }
+
+    async fn list_array_chunks(
+        &self,
+        node: &SnapshotNode,
+        rel_subpath: &str,
+        names: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let NodeData::Array {
+            meta,
+            node_id,
+            manifests,
+        } = &node.data
+        else {
+            return Ok(());
+        };
+        if manifests.is_empty() {
+            return Ok(());
+        }
+        let ndim = meta.shape.len();
+        let encoding = meta.chunk_key;
+
+        // 0-D scalar array: single chunk directly under the array root.
+        if ndim == 0 {
+            if !rel_subpath.is_empty() {
+                return Ok(());
+            }
+            let leaf = match encoding {
+                ChunkKeyEncoding::Default { .. } => "c",
+                ChunkKeyEncoding::V2 { .. } => "0",
+            };
+            for mref in manifests {
+                let manifest = self.load_manifest(&mref.manifest_id).await?;
+                if manifest.get(node_id).is_some_and(|m| !m.is_empty()) {
+                    names.insert(leaf.to_string());
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        match encoding {
+            ChunkKeyEncoding::Default { separator: '/' } => {
+                if rel_subpath.is_empty() {
+                    for mref in manifests {
+                        let manifest = self.load_manifest(&mref.manifest_id).await?;
+                        if manifest.get(node_id).is_some_and(|m| !m.is_empty()) {
+                            names.insert("c".to_string());
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                let tail = if rel_subpath == "c" {
+                    ""
+                } else if let Some(rest) = rel_subpath.strip_prefix("c/") {
+                    rest
+                } else {
+                    return Ok(());
+                };
+                let Some(prefix_coords) = parse_coord_prefix(tail) else {
+                    return Ok(());
+                };
+                if prefix_coords.len() >= ndim {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    if !mref.may_contain_prefix(&prefix_coords) {
+                        continue;
+                    }
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim && coords.starts_with(&prefix_coords) {
+                                names.insert(coords[prefix_coords.len()].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            ChunkKeyEncoding::V2 { separator: '/' } => {
+                let Some(prefix_coords) = parse_coord_prefix(rel_subpath) else {
+                    return Ok(());
+                };
+                if prefix_coords.len() >= ndim {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    if !mref.may_contain_prefix(&prefix_coords) {
+                        continue;
+                    }
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim && coords.starts_with(&prefix_coords) {
+                                names.insert(coords[prefix_coords.len()].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            ChunkKeyEncoding::Default { .. } | ChunkKeyEncoding::V2 { .. } => {
+                if !rel_subpath.is_empty() {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim {
+                                names.insert(format_chunk_suffix(coords, encoding));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {
         if let Some(hit) = self
             .manifests
@@ -1726,11 +1925,13 @@ impl<S: Store> Store for IcechunkStore<S> {
         get_many_via(self, keys, concurrency)
     }
 
-    /// Children of a node in the snapshot: child node names, plus `zarr.json` for the node itself.
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
+    /// Immediate leaf objects and sub-directories under `prefix`, sorted.
+    ///
+    /// Includes snapshot child node names, `zarr.json` for nodes, and manifest-backed chunk
+    /// directories/objects when listing an array or a prefix inside an array's chunk tree.
+    /// Group listings perform no manifest I/O; array chunk listings load only the manifests
+    /// whose extents overlap `prefix`.
+    async fn list_dir(&self, prefix: &str) -> Result<Option<Vec<String>>, Error> {
         let norm = prefix.trim_matches('/');
         let mut names = std::collections::BTreeSet::new();
         if self.nodes.contains_key(norm) {
@@ -1748,8 +1949,11 @@ impl<S: Store> Store for IcechunkStore<S> {
                 names.insert(first.to_string());
             }
         }
-        let out: Vec<String> = names.into_iter().collect();
-        future::ready(Ok(Some(out)))
+        if let Some((node, rel_subpath)) = self.array_prefix_for(norm) {
+            self.list_array_chunks(node, rel_subpath, &mut names)
+                .await?;
+        }
+        Ok(Some(names.into_iter().collect()))
     }
 
     async fn get_external(
