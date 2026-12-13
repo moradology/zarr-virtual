@@ -462,3 +462,54 @@ fn resolve_target_uri_normalizes_dot_segments_in_relative_filesystem_bases() {
         .authorize(Origin::Local, &uri)
         .expect("normalized relative sibling path must not be rejected as traversal");
 }
+
+/// Regression oracle for #57 (part 1): RFC 3986 network-path targets (`//host/path`)
+/// against HTTP/HTTPS bases must inherit the base scheme instead of short-circuiting on `/`.
+#[test]
+#[ignore = "tracks #57: resolve_target_uri bypasses RFC 3986 //host/path resolution"]
+fn resolve_target_uri_protocol_relative_http_57() {
+    let resolved =
+        resolve_target_uri("https://cdn.example/refs/m.json", "//cdn.example/data/a.nc").unwrap();
+    assert_eq!(resolved, "https://cdn.example/data/a.nc");
+}
+
+/// Regression oracle for #57 (part 2): query-only and fragment-only targets against
+/// relative filesystem manifest paths must preserve the manifest filename.
+#[test]
+#[ignore = "tracks #57: resolve_target_uri drops relative manifest filename on ?query/#fragment"]
+fn resolve_target_uri_relative_query_and_fragment_57() {
+    assert_eq!(
+        resolve_target_uri("refs/m.json", "?rev=2").unwrap(),
+        "refs/m.json?rev=2"
+    );
+    assert_eq!(
+        resolve_target_uri("refs/m.json", "#part").unwrap(),
+        "refs/m.json#part"
+    );
+    assert_eq!(
+        resolve_target_uri("m.json", "?rev=2").unwrap(),
+        "m.json?rev=2"
+    );
+}
+
+/// Regression oracle for #56: Kerchunk v1 manifests with non-empty `gen` must return
+/// `ErrorKind::Unsupported` instead of silently parsing and turning generated chunks into holes.
+#[test]
+#[ignore = "tracks #56: Kerchunk v1 gen references silently become missing chunks"]
+fn kerchunk_nonempty_gen_returns_unsupported_56() {
+    let manifest = br#"{
+        "version": 1,
+        "refs": { ".zgroup": "{\"zarr_format\": 2}" },
+        "gen": [{
+            "key": "a/{{i}}",
+            "url": "https://example.org/data.bin",
+            "offset": "{{i}}",
+            "length": "1",
+            "dimensions": { "i": { "stop": 2 } }
+        }]
+    }"#;
+    let err = KerchunkStore::builder(MemoryStore::new())
+        .parse(manifest)
+        .expect_err("non-empty gen must be rejected as Unsupported, not silently ignored");
+    assert_eq!(err.kind(), zarr_virtual::ErrorKind::Unsupported);
+}
