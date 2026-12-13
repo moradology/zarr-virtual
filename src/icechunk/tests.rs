@@ -2875,7 +2875,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             key: &'a str,
             _opts: GetOptions<'a>,
         ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
-            future::ready(Ok(self.objects.get(key).cloned().map(GetResult::new)))
+            core::future::ready(Ok(self.objects.get(key).cloned().map(GetResult::new)))
         }
 
         fn get_external<'a>(
@@ -2886,12 +2886,15 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             if let Some(expected) = opts.if_match
                 && expected != self.etag
             {
-                return future::ready(Err(Error::new(ErrorKind::SourceChanged, "etag mismatch")));
+                return core::future::ready(Err(Error::new(
+                    ErrorKind::SourceChanged,
+                    "etag mismatch",
+                )));
             }
             if let Some(bound) = opts.if_unmodified_since
                 && self.last_modified > bound
             {
-                return future::ready(Err(Error::new(
+                return core::future::ready(Err(Error::new(
                     ErrorKind::SourceChanged,
                     "object modified after checksum_last_modified",
                 )));
@@ -2902,7 +2905,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
                 Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
                 Some(GetRange::Suffix(n)) => data.slice((8 - n.min(8)) as usize..),
             };
-            future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
+            core::future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
         }
     }
 
