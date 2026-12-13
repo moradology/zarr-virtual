@@ -111,7 +111,9 @@ impl Store for FakeStore {
 fn decode_hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             let hi = (c[0] as char).to_digit(16).unwrap();
             let lo = (c[1] as char).to_digit(16).unwrap();
