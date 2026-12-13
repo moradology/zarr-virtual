@@ -84,8 +84,8 @@ pub(crate) fn normalize_path_segments(
     rel_path: &str,
     clamp_at_root: bool,
 ) -> String {
-    let mut stack: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel_path.split('/') {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/').chain(rel_path.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -114,6 +114,12 @@ mod tests {
         assert_eq!(normalize_path_segments("a/b", "../c/./d", false), "a/c/d");
         assert_eq!(normalize_path_segments("", "../x", false), "../x");
         assert_eq!(normalize_path_segments("", "../x", true), "x");
+        // Dot segments in `base_dir` must be normalized before applying `rel_path`.
+        assert_eq!(normalize_path_segments(".", "../x", false), "../x");
+        assert_eq!(normalize_path_segments("./refs", "../../x", false), "../x");
+        assert_eq!(normalize_path_segments("a/./b", "../../x", false), "x");
+        assert_eq!(normalize_path_segments("a/b/../c", "../x", false), "a/x");
+        assert_eq!(normalize_path_segments("a/b/../c", "../../x", false), "x");
     }
 
     #[test]

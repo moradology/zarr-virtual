@@ -279,3 +279,186 @@ fn pollster_block_on<F: std::future::Future>(f: F) -> F::Output {
         Poll::Pending => panic!("future unexpectedly pending"),
     }
 }
+
+/// Pinned POSIX `posixpath.normpath(posixpath.join(dirname(manifest), target))` reference
+/// vectors (Python 3.9.6) for relative local filesystem manifest paths containing `.` and `..`.
+#[test]
+fn resolve_target_uri_normalizes_dot_segments_in_relative_filesystem_bases() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("./manifest.json", "data.nc", "data.nc"),
+        ("./manifest.json", "./data.nc", "data.nc"),
+        ("./manifest.json", "../data/a.nc", "../data/a.nc"),
+        ("./manifest.json", "../../data/a.nc", "../../data/a.nc"),
+        (
+            "./manifest.json",
+            "../../../data/a.nc",
+            "../../../data/a.nc",
+        ),
+        ("./manifest.json", "../../../../d.nc", "../../../../d.nc"),
+        ("./manifest.json", "sub/../d.nc", "d.nc"),
+        ("./manifest.json", "../d.nc?v=1", "../d.nc?v=1"),
+        ("./manifest.json", "./sub/d.nc#frag", "sub/d.nc#frag"),
+        ("./refs/manifest.json", "data.nc", "refs/data.nc"),
+        ("./refs/manifest.json", "./data.nc", "refs/data.nc"),
+        ("./refs/manifest.json", "../data/a.nc", "data/a.nc"),
+        ("./refs/manifest.json", "../../data/a.nc", "../data/a.nc"),
+        (
+            "./refs/manifest.json",
+            "../../../data/a.nc",
+            "../../data/a.nc",
+        ),
+        ("./refs/manifest.json", "../../../../d.nc", "../../../d.nc"),
+        ("./refs/manifest.json", "sub/../d.nc", "refs/d.nc"),
+        ("./refs/manifest.json", "../d.nc?v=1", "d.nc?v=1"),
+        (
+            "./refs/manifest.json",
+            "./sub/d.nc#frag",
+            "refs/sub/d.nc#frag",
+        ),
+        ("a/./b/manifest.json", "data.nc", "a/b/data.nc"),
+        ("a/./b/manifest.json", "./data.nc", "a/b/data.nc"),
+        ("a/./b/manifest.json", "../data/a.nc", "a/data/a.nc"),
+        ("a/./b/manifest.json", "../../data/a.nc", "data/a.nc"),
+        ("a/./b/manifest.json", "../../../data/a.nc", "../data/a.nc"),
+        ("a/./b/manifest.json", "../../../../d.nc", "../../d.nc"),
+        ("a/./b/manifest.json", "sub/../d.nc", "a/b/d.nc"),
+        ("a/./b/manifest.json", "../d.nc?v=1", "a/d.nc?v=1"),
+        (
+            "a/./b/manifest.json",
+            "./sub/d.nc#frag",
+            "a/b/sub/d.nc#frag",
+        ),
+        ("a/b/../c/manifest.json", "data.nc", "a/c/data.nc"),
+        ("a/b/../c/manifest.json", "./data.nc", "a/c/data.nc"),
+        ("a/b/../c/manifest.json", "../data/a.nc", "a/data/a.nc"),
+        ("a/b/../c/manifest.json", "../../data/a.nc", "data/a.nc"),
+        (
+            "a/b/../c/manifest.json",
+            "../../../data/a.nc",
+            "../data/a.nc",
+        ),
+        ("a/b/../c/manifest.json", "../../../../d.nc", "../../d.nc"),
+        ("a/b/../c/manifest.json", "sub/../d.nc", "a/c/d.nc"),
+        ("a/b/../c/manifest.json", "../d.nc?v=1", "a/d.nc?v=1"),
+        (
+            "a/b/../c/manifest.json",
+            "./sub/d.nc#frag",
+            "a/c/sub/d.nc#frag",
+        ),
+        ("./a/b/c/manifest.json", "data.nc", "a/b/c/data.nc"),
+        ("./a/b/c/manifest.json", "./data.nc", "a/b/c/data.nc"),
+        ("./a/b/c/manifest.json", "../data/a.nc", "a/b/data/a.nc"),
+        ("./a/b/c/manifest.json", "../../data/a.nc", "a/data/a.nc"),
+        ("./a/b/c/manifest.json", "../../../data/a.nc", "data/a.nc"),
+        ("./a/b/c/manifest.json", "../../../../d.nc", "../d.nc"),
+        ("./a/b/c/manifest.json", "sub/../d.nc", "a/b/c/d.nc"),
+        ("./a/b/c/manifest.json", "../d.nc?v=1", "a/b/d.nc?v=1"),
+        (
+            "./a/b/c/manifest.json",
+            "./sub/d.nc#frag",
+            "a/b/c/sub/d.nc#frag",
+        ),
+        ("../refs/manifest.json", "data.nc", "../refs/data.nc"),
+        ("../refs/manifest.json", "./data.nc", "../refs/data.nc"),
+        ("../refs/manifest.json", "../data/a.nc", "../data/a.nc"),
+        (
+            "../refs/manifest.json",
+            "../../data/a.nc",
+            "../../data/a.nc",
+        ),
+        (
+            "../refs/manifest.json",
+            "../../../data/a.nc",
+            "../../../data/a.nc",
+        ),
+        (
+            "../refs/manifest.json",
+            "../../../../d.nc",
+            "../../../../d.nc",
+        ),
+        ("../refs/manifest.json", "sub/../d.nc", "../refs/d.nc"),
+        ("../refs/manifest.json", "../d.nc?v=1", "../d.nc?v=1"),
+        (
+            "../refs/manifest.json",
+            "./sub/d.nc#frag",
+            "../refs/sub/d.nc#frag",
+        ),
+        ("a/b/../manifest.json", "data.nc", "a/data.nc"),
+        ("a/b/../manifest.json", "./data.nc", "a/data.nc"),
+        ("a/b/../manifest.json", "../data/a.nc", "data/a.nc"),
+        ("a/b/../manifest.json", "../../data/a.nc", "../data/a.nc"),
+        (
+            "a/b/../manifest.json",
+            "../../../data/a.nc",
+            "../../data/a.nc",
+        ),
+        ("a/b/../manifest.json", "../../../../d.nc", "../../../d.nc"),
+        ("a/b/../manifest.json", "sub/../d.nc", "a/d.nc"),
+        ("a/b/../manifest.json", "../d.nc?v=1", "d.nc?v=1"),
+        ("a/b/../manifest.json", "./sub/d.nc#frag", "a/sub/d.nc#frag"),
+        ("refs//sub/./manifest.json", "data.nc", "refs/sub/data.nc"),
+        ("refs//sub/./manifest.json", "./data.nc", "refs/sub/data.nc"),
+        (
+            "refs//sub/./manifest.json",
+            "../data/a.nc",
+            "refs/data/a.nc",
+        ),
+        ("refs//sub/./manifest.json", "../../data/a.nc", "data/a.nc"),
+        (
+            "refs//sub/./manifest.json",
+            "../../../data/a.nc",
+            "../data/a.nc",
+        ),
+        (
+            "refs//sub/./manifest.json",
+            "../../../../d.nc",
+            "../../d.nc",
+        ),
+        ("refs//sub/./manifest.json", "sub/../d.nc", "refs/sub/d.nc"),
+        ("refs//sub/./manifest.json", "../d.nc?v=1", "refs/d.nc?v=1"),
+        (
+            "refs//sub/./manifest.json",
+            "./sub/d.nc#frag",
+            "refs/sub/sub/d.nc#frag",
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for &(base, href, expected) in cases {
+        match resolve_target_uri(base, href) {
+            Ok(got) if got == expected => {}
+            Ok(got) => failures.push(format!(
+                "base={base:?} href={href:?}: got={got:?}, expected={expected:?}"
+            )),
+            Err(e) => failures.push(format!(
+                "base={base:?} href={href:?}: unexpected error {e}, expected={expected:?}"
+            )),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} of {} relative-filesystem POSIX vectors failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n"),
+    );
+
+    // End-to-end: a manifest at `a/b/../c/manifest.json` referencing `../d.nc` resolves
+    // cleanly to `a/d.nc` (no leftover `..`) and passes `LocalTargets::AnyPath`.
+    let manifest = br#"{"version":1,"refs":{"x/0":["../d.nc",0,4]}}"#;
+    let local_policy = EndpointPolicy::default().local_targets(zarr_virtual::LocalTargets::AnyPath);
+    let store = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri("a/b/../c/manifest.json")
+        .endpoints(local_policy.clone())
+        .parse(manifest)
+        .unwrap();
+    let loc = pollster_block_on(store.resolve("x/0")).unwrap().unwrap();
+    let ChunkLocation::External { uri, .. } = loc else {
+        panic!("expected external location");
+    };
+    assert_eq!(uri.as_ref(), "a/d.nc");
+    local_policy
+        .authorize(Origin::Local, &uri)
+        .expect("normalized relative sibling path must not be rejected as traversal");
+}
