@@ -266,6 +266,10 @@ fn kerchunk_lists_directories_and_synthesizes_consolidated_metadata() {
         run(ks.list_dir("/g/")).unwrap().unwrap(),
         vec![".zgroup", "v"]
     );
+    assert_eq!(
+        run(ks.list_dir("g/v")).unwrap().unwrap(),
+        vec![".zarray", "0"]
+    );
     // A manifest is a complete listing: unknown prefixes are empty, not unlistable.
     assert_eq!(
         run(ks.list_dir("nope")).unwrap(),
@@ -288,6 +292,31 @@ fn kerchunk_lists_directories_and_synthesizes_consolidated_metadata() {
         vec![1]
     );
     assert_eq!(get(&ks, "g/v/0").unwrap().unwrap(), vec![1]);
+}
+
+#[test]
+fn kerchunk_gen_empty_or_null_ok_nonempty_unsupported_malformed_invalid() {
+    let ok_null = br#"{"version":1,"refs":{".zgroup":"{\"zarr_format\":2}"},"gen":null}"#;
+    assert!(parse(MemoryStore::new(), "m.json", ok_null).is_ok());
+
+    let ok_empty = br#"{"version":1,"refs":{".zgroup":"{\"zarr_format\":2}"},"gen":[]}"#;
+    assert!(parse(MemoryStore::new(), "m.json", ok_empty).is_ok());
+
+    let unsupported = br#"{"version":1,"refs":{},"gen":[{"key":"a/{{i}}"}]}"#;
+    assert_eq!(
+        parse(MemoryStore::new(), "m.json", unsupported)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+
+    let malformed = br#"{"version":1,"refs":{},"gen":{"key":"a/0"}}"#;
+    assert_eq!(
+        parse(MemoryStore::new(), "m.json", malformed)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidMetadata
+    );
 }
 
 #[test]
@@ -461,24 +490,20 @@ fn duplicate_normalized_ref_keys_are_rejected() {
 
 #[test]
 fn deep_metadata_key_cannot_blow_up_directory_index() {
-    // One metadata key of 400 single-letter components: the manifest is ~800 bytes but a
-    // naive index would retain ~160 KB of parent paths.
+    // One metadata key of 400 single-letter components: the manifest is ~800 bytes and must not
+    // eagerly materialize ~160 KB of parent paths in a directory index at parse time.
     let key = format!("{}.zattrs", "a/".repeat(400));
     let manifest = format!(r#"{{"version":1,"refs":{{"{key}":"{{}}"}}}}"#);
     let limits = ReadLimits::default().with_max_kerchunk_manifest_bytes(manifest.len());
-    let err = KerchunkStore::builder(MemoryStore::new())
+    let store = KerchunkStore::builder(MemoryStore::new())
         .limits(limits)
         .parse(manifest.as_bytes())
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-
-    // The same key is fine under a limit that covers the index.
-    let roomy = ReadLimits::default().with_max_kerchunk_manifest_bytes(1 << 20);
-    assert!(
-        KerchunkStore::builder(MemoryStore::new())
-            .limits(roomy)
-            .parse(manifest.as_bytes())
-            .is_ok()
+        .expect("on-demand list_dir should not require an eager directory index");
+    assert_eq!(run(store.list_dir("")).unwrap().unwrap(), vec!["a"]);
+    let leaf_parent = "a/".repeat(400);
+    assert_eq!(
+        run(store.list_dir(&leaf_parent)).unwrap().unwrap(),
+        vec![".zattrs"]
     );
 }
 
