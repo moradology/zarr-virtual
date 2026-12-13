@@ -335,6 +335,20 @@ fn relative_targets_resolve_against_manifest_location() {
         resolve_target_uri("https://h.example/m.json", "s3://b/k").unwrap(),
         "s3://b/k"
     );
+    // Relative targets with `://` inside query/fragment must still resolve against the manifest.
+    assert_eq!(
+        resolve_target_uri("https://h.example/a/b/m.json", "../c.nc?origin=https://x").unwrap(),
+        "https://h.example/a/c.nc?origin=https://x"
+    );
+    // GDAL `/vsi*` remote manifests must preserve their origin and never collapse `://` or `/`.
+    assert_eq!(
+        resolve_target_uri("/vsicurl/https://h.example/a/b/m.json", "../c.nc").unwrap(),
+        "/vsicurl/https://h.example/a/c.nc"
+    );
+    assert_eq!(
+        resolve_target_uri("/vsis3/bucket/a/b/m.json", "../../../../c.nc").unwrap(),
+        "/vsis3/bucket/c.nc"
+    );
     assert_eq!(
         resolve_target_uri("m.json", "  ").unwrap_err().kind(),
         ErrorKind::InvalidMetadata
