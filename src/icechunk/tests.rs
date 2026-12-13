@@ -2782,7 +2782,8 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             (1, FbField::Offset(arrs_vec)),
         ],
     );
-    let manifest = crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &fb.finish(root));
+    let manifest =
+        crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &fb.finish(root));
 
     let arr_json = br#"{
         "zarr_format": 3,
@@ -2900,9 +2901,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
         ErrorKind::SourceChanged
     );
     assert_eq!(
-        run(stale_lm.get_many(&["arr/c/1"], 1))
-            .unwrap_err()
-            .kind(),
+        run(stale_lm.get_many(&["arr/c/1"], 1)).unwrap_err().kind(),
         ErrorKind::SourceChanged
     );
 }
@@ -2970,10 +2969,7 @@ fn malformed_chunk_refs_and_missing_required_fb_fields_are_rejected() {
     let branches = fb.push_offset_vec(&[branch]);
     let root = fb.push_table(
         5,
-        &[
-            (2, FbField::Offset(branches)),
-            (4, FbField::Offset(snaps)),
-        ],
+        &[(2, FbField::Offset(branches)), (4, FbField::Offset(snaps))],
     );
     let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb.finish(root));
     assert_eq!(

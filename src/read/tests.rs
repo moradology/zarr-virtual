@@ -767,14 +767,46 @@ fn ranged_store_slices_pass_validators_through_and_reject_stale_ones() {
         ErrorKind::SourceChanged
     );
 
-    // Semantics change: a zero-length range inside a known extent never reaches the backend,
-    // so even a stale validator cannot be checked and the read is empty.
+    // Unconditional zero-length range inside a known extent still never reaches the backend.
     rec.take_calls();
-    let empty = read(&store, "arr/c/0/0", bounded(3, 3).with_if_match("rev-1"))
-        .unwrap()
-        .unwrap();
+    let empty = read(&store, "arr/c/0/0", bounded(3, 3)).unwrap().unwrap();
     assert!(empty.bytes.is_empty());
     assert_eq!(rec.call_count(), 0);
+
+    // Conditional zero-length range consults the backend to enforce `if_match`.
+    assert_eq!(
+        kind_of(read(
+            &store,
+            "arr/c/0/0",
+            bounded(3, 3).with_if_match("rev-1")
+        )),
+        ErrorKind::SourceChanged
+    );
+    let empty_fresh = read(&store, "arr/c/0/0", bounded(3, 3).with_if_match("rev-2"))
+        .unwrap()
+        .unwrap();
+    assert!(empty_fresh.bytes.is_empty());
+    assert_eq!(empty_fresh.total_size, Some(8));
+    assert_eq!(empty_fresh.validator.as_deref(), Some("rev-2"));
+    assert_eq!(
+        kind_of(read_ranges(
+            &store,
+            "arr/c/0/0",
+            &[br(3, 0), br(8, 0)],
+            GetOptions::default().with_if_match("rev-1")
+        )),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(
+        read_ranges(
+            &store,
+            "arr/c/0/0",
+            &[br(3, 0), br(8, 0)],
+            GetOptions::default().with_if_match("rev-2")
+        )
+        .unwrap(),
+        Some(vec![vec![], vec![]])
+    );
 
     // Batched ranges: stale validator rejected; matching validator returns translated slices
     // from one coalesced backend call.
@@ -1358,27 +1390,36 @@ fn empty_ranges_inside_known_extents_never_touch_the_backend() {
     let rec = store.inner();
 
     for key in ["store_slice", "ext_slice", "inline"] {
-        for opts in [bounded(3, 3), bounded(3, 3).with_if_match("rev-x")] {
-            let got = read(&store, key, opts).unwrap().unwrap();
-            assert!(got.bytes.is_empty(), "{key}");
-            assert_eq!(got.total_size, Some(8), "{key}");
-        }
-        for opts in [
-            GetOptions::default(),
-            GetOptions::default().with_if_match("rev-x"),
-        ] {
-            assert_eq!(
-                read_ranges(&store, key, &[br(3, 0), br(8, 0)], opts).unwrap(),
-                Some(vec![vec![], vec![]]),
-                "{key}"
-            );
-        }
+        let got = read(&store, key, bounded(3, 3)).unwrap().unwrap();
+        assert!(got.bytes.is_empty(), "{key}");
+        assert_eq!(got.total_size, Some(8), "{key}");
+        assert_eq!(
+            read_ranges(&store, key, &[br(3, 0), br(8, 0)], GetOptions::default()).unwrap(),
+            Some(vec![vec![], vec![]]),
+            "{key}"
+        );
         assert_eq!(
             read_ranges(&store, key, &[], GetOptions::default()).unwrap(),
             Some(vec![])
         );
         assert_eq!(size(&store, key).unwrap(), Some(8), "{key}");
     }
+    // Inline chunks have no backend target, so even conditional empty reads stay zero-I/O.
+    let got = read(&store, "inline", bounded(3, 3).with_if_match("rev-x"))
+        .unwrap()
+        .unwrap();
+    assert!(got.bytes.is_empty());
+    assert_eq!(got.total_size, Some(8));
+    assert_eq!(
+        read_ranges(
+            &store,
+            "inline",
+            &[br(3, 0), br(8, 0)],
+            GetOptions::default().with_if_match("rev-x")
+        )
+        .unwrap(),
+        Some(vec![vec![], vec![]])
+    );
     // Zero-length locations: empty on every path.
     for key in ["empty_slice", "empty_ext"] {
         assert_eq!(get(&store, key).unwrap(), Some(vec![]), "{key}");

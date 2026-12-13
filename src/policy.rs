@@ -824,12 +824,32 @@ mod tests {
         let p = EndpointPolicy::default().local_targets(LocalTargets::Under(vec!["/data/".into()]));
         assert!(p.authorize(Origin::Local, "/data/a.nc").is_ok());
         assert!(p.authorize(Origin::Local, "file:///data/a.nc").is_ok());
-        assert!(p.authorize(Origin::Local, "file://localhost/data/a.nc").is_ok());
-        assert!(p.authorize(Origin::Local, "FILE://LOCALHOST/data/a.nc").is_ok());
-        assert!(p.authorize(Origin::Local, "file://attacker.example/data/a.nc").is_err());
-        assert!(p.authorize(Origin::Local, "file://127.0.0.1/data/a.nc").is_err());
-        assert!(any_local().authorize(Origin::Local, "file://attacker.example/data/a.nc").is_err());
-        assert!(any_local().authorize(Origin::Local, "file://localhost/data/a.nc").is_ok());
+        assert!(
+            p.authorize(Origin::Local, "file://localhost/data/a.nc")
+                .is_ok()
+        );
+        assert!(
+            p.authorize(Origin::Local, "FILE://LOCALHOST/data/a.nc")
+                .is_ok()
+        );
+        assert!(
+            p.authorize(Origin::Local, "file://attacker.example/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            p.authorize(Origin::Local, "file://127.0.0.1/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            any_local()
+                .authorize(Origin::Local, "file://attacker.example/data/a.nc")
+                .is_err()
+        );
+        assert!(
+            any_local()
+                .authorize(Origin::Local, "file://localhost/data/a.nc")
+                .is_ok()
+        );
         assert!(p.authorize(Origin::Local, "/etc/passwd").is_err());
         assert!(p.authorize(Origin::Local, "file:///etc/passwd").is_err());
         assert!(p.authorize(Origin::Local, "/database/x").is_err());

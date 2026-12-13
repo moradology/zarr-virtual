@@ -633,19 +633,13 @@ fn zero_length_ranges_agree_across_read_paths_without_backend_reads() {
         ReadLimits::default(),
     )
     .unwrap();
-    let validated = GetOptions::default().with_if_match("\"v1\"");
+    // Unconditional zero-length reads never touch the backend.
     for key in ["a/0", "a/1"] {
         assert_eq!(get(&store, key).unwrap(), Some(Vec::new()));
-        let res = get_with(&store, key, validated).unwrap().unwrap();
-        assert_eq!((res.bytes.len(), res.total_size), (0, Some(0)));
         assert_eq!(size(&store, key).unwrap(), Some(0));
         assert_eq!(
             get_ranges(&store, key, &[br(0, 0), br(0, 0)], GetOptions::default()).unwrap(),
             Some(vec![Vec::new(), Vec::new()])
-        );
-        assert_eq!(
-            get_ranges(&store, key, &[br(0, 0)], validated).unwrap(),
-            Some(vec![Vec::new()])
         );
         assert_eq!(get_many(&store, &[key]).unwrap(), vec![Some(Vec::new())]);
         // A non-empty range past the known (empty) extent is invalid, also without reading.
@@ -659,6 +653,25 @@ fn zero_length_ranges_agree_across_read_paths_without_backend_reads() {
         vec![Some(Vec::new()), Some(Vec::new())]
     );
     assert_eq!(store.inner().call_count(), 0);
+
+    // Conditional zero-length reads consult the backend to enforce `if_match` (#59).
+    let validated = GetOptions::default().with_if_match("\"v1\"");
+    let res = get_with(&store, "a/0", validated).unwrap().unwrap();
+    assert_eq!((res.bytes.len(), res.total_size), (0, Some(0)));
+    assert_eq!(
+        get_ranges(&store, "a/0", &[br(0, 0)], validated).unwrap(),
+        Some(vec![Vec::new()])
+    );
+    assert_eq!(
+        get_with(&store, "a/1", validated).unwrap_err().kind(),
+        ErrorKind::Backend
+    );
+    assert_eq!(
+        get_ranges(&store, "a/1", &[br(0, 0)], validated)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Backend
+    );
 }
 
 #[test]

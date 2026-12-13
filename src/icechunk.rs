@@ -924,7 +924,9 @@ fn parse_repo_info_ref(
         .ok_or_else(|| fb_err("Repo missing snapshots"))?;
     let lookup = |vec_slot: usize, name: &str| -> Result<Option<SnapshotId>, Error> {
         for r in root.get_table_vec(vec_slot)? {
-            let ref_name = r.get_str(0)?.ok_or_else(|| fb_err("Repo Ref missing name"))?;
+            let ref_name = r
+                .get_str(0)?
+                .ok_or_else(|| fb_err("Repo Ref missing name"))?;
             if ref_name == name {
                 // FlatBuffers omits scalar fields equal to their schema default (`0`).
                 let idx = r.get_u32(1, 0)? as usize;

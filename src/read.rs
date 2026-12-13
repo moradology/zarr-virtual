@@ -10,8 +10,9 @@
 //!   that is missing is an error: the manifest vouched for it.
 //! - **Cap.** [`ReadLimits::max_chunk_bytes`] (lowered by [`GetOptions::max_bytes`]) applies to
 //!   the bytes each request materialises, never at resolution.
-//! - **Empty ranges.** A zero-length range inside a location of known extent returns empty bytes
-//!   without a backend call.
+//! - **Empty ranges.** An unconditional zero-length range inside a location of known extent
+//!   returns empty bytes without a backend call; when a conditional validator (`if_match` or
+//!   `if_unmodified_since`) is set, the backend is still consulted.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -298,14 +299,18 @@ async fn read_slice<S: Store + ?Sized>(
 ) -> Result<Option<GetResult>, Error> {
     let sub = sub_range(key, slice.len(), opts.range)?;
     check_cap(key, sub.len(), cap)?;
-    if sub.is_empty() {
+    if sub.is_empty() && !has_validator(&opts) {
         return Ok(Some(
             GetResult::new(Bytes::new()).with_total_size(slice.len()),
         ));
     }
-    let abs = absolute(slice, sub);
+    let req_range = if sub.is_empty() {
+        GetRange::Suffix(0)
+    } else {
+        GetRange::Bounded(absolute(slice, sub))
+    };
     let req = GetOptions {
-        range: Some(GetRange::Bounded(abs)),
+        range: Some(req_range),
         if_match: opts.if_match,
         if_unmodified_since: opts.if_unmodified_since,
         max_bytes: Some(cap),
@@ -316,7 +321,7 @@ async fn read_slice<S: Store + ?Sized>(
         .await
         .map_err(|e| target_error(key, name, e))?
         .ok_or_else(|| missing_target(key, name))?;
-    let bytes = check_len(name, res.bytes, abs.len()).map_err(|e| e.with_key(key))?;
+    let bytes = check_len(name, res.bytes, sub.len()).map_err(|e| e.with_key(key))?;
     Ok(Some(GetResult {
         bytes,
         total_size: Some(slice.len()),
@@ -407,6 +412,18 @@ async fn read_slice_ranges<S: Store + ?Sized>(
         .filter(|r| !r.is_empty())
         .collect();
     let mut fetched = if wanted.is_empty() {
+        if has_validator(&opts) && !absolute_ranges.is_empty() {
+            let req = GetOptions {
+                range: Some(GetRange::Suffix(0)),
+                ..opts
+            };
+            let res = target
+                .get(ctx, req)
+                .await
+                .map_err(|e| target_error(key, name, e))?
+                .ok_or_else(|| missing_target(key, name))?;
+            check_len(name, res.bytes, 0).map_err(|e| e.with_key(key))?;
+        }
         Vec::new()
     } else {
         let got = target
