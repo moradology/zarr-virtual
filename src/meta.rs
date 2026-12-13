@@ -129,10 +129,25 @@ fn unsupported(feature: &str, detail: String) -> Error {
     )
 }
 
-pub(crate) fn object_map(v: &Value) -> BTreeMap<String, Value> {
-    v.as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
+pub(crate) fn parse_v3_attributes(val: &Value) -> Result<BTreeMap<String, Value>, Error> {
+    match val.get("attributes") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(m)) => Ok(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Some(other) => Err(bad(
+            "attributes",
+            format!("expected a JSON object or null, got {other}"),
+        )),
+    }
+}
+
+pub(crate) fn parse_v2_zattrs(zattrs: Option<&Value>) -> Result<BTreeMap<String, Value>, Error> {
+    match zattrs {
+        None => Ok(BTreeMap::new()),
+        Some(Value::Object(m)) => Ok(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Some(other) => Err(Error::invalid_metadata(format!(
+            ".zattrs must be a JSON object, got {other}"
+        ))),
+    }
 }
 
 fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
@@ -157,8 +172,13 @@ fn positive_u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
     Ok(dims)
 }
 
-fn check_zarr_format(val: &Value, expected: u64) -> Result<(), Error> {
-    match val.get("zarr_format") {
+pub(crate) fn check_zarr_format(val: &Value, expected: u64) -> Result<(), Error> {
+    let Some(obj) = val.as_object() else {
+        return Err(Error::invalid_metadata(format!(
+            "Zarr metadata document must be a JSON object, got {val}"
+        )));
+    };
+    match obj.get("zarr_format") {
         None => Ok(()),
         Some(v) => match v.as_u64() {
             Some(n) if n == expected => Ok(()),
@@ -367,7 +387,7 @@ impl ArrayMeta {
             codecs,
             chunk_key,
             dimension_names,
-            attributes: val.get("attributes").map(object_map).unwrap_or_default(),
+            attributes: parse_v3_attributes(val)?,
         })
     }
 
@@ -434,7 +454,7 @@ impl ArrayMeta {
                 ));
             }
         };
-        let attributes = zattrs.map(object_map).unwrap_or_default();
+        let attributes = parse_v2_zattrs(zattrs)?;
         let dimension_names = attributes
             .get("_ARRAY_DIMENSIONS")
             .and_then(Value::as_array)

@@ -8,7 +8,9 @@ use serde_json::Value;
 use crate::error::{Error, ErrorKind};
 use crate::limits::ReadLimits;
 use crate::memory::normalize_path;
-use crate::meta::{ArrayMeta, GroupMeta, ZarrVersion, object_map};
+use crate::meta::{
+    ArrayMeta, GroupMeta, ZarrVersion, check_zarr_format, parse_v2_zattrs, parse_v3_attributes,
+};
 use crate::store::{GetOptions, Store};
 
 /// One node in a Zarr hierarchy: either a group or an array.
@@ -57,11 +59,23 @@ fn join_path(prefix: &str, child: &str) -> String {
     }
 }
 
+fn validate_v2_group_value(v: &Value) -> Result<(), Error> {
+    check_zarr_format(v, 2)
+}
+
 fn validate_v2_group(raw: &[u8]) -> Result<(), Error> {
     let v: Value = serde_json::from_slice(raw)?;
-    match v.get("zarr_format").and_then(Value::as_u64) {
-        Some(2) | None => Ok(()),
-        Some(other) => Err(unsupported_version(other)),
+    validate_v2_group_value(&v)
+}
+
+fn v3_node_type<'a>(val: &'a Value, path: &str) -> Result<&'a str, Error> {
+    check_zarr_format(val, 3)?;
+    match val.get("node_type") {
+        None => Ok("group"),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(other) => Err(Error::invalid_metadata(format!(
+            "unexpected v3 node_type {other} at {path:?}"
+        ))),
     }
 }
 
@@ -155,10 +169,10 @@ impl ZarrHierarchy {
         if let Some(raw) = fetch(store, ".zgroup", limits).await? {
             validate_v2_group(&raw)?;
             let (attrs, zattrs_len) = match fetch(store, ".zattrs", limits).await? {
-                Some(bytes) => (
-                    object_map(&serde_json::from_slice::<Value>(&bytes)?),
-                    bytes.len(),
-                ),
+                Some(bytes) => {
+                    let v: Value = serde_json::from_slice(&bytes)?;
+                    (parse_v2_zattrs(Some(&v))?, bytes.len())
+                }
                 None => (BTreeMap::new(), 0),
             };
             let mut nodes = BTreeMap::new();
@@ -179,7 +193,26 @@ impl ZarrHierarchy {
     /// A consolidated v2 hierarchy from `.zmetadata` bytes.
     fn open_v2_consolidated(raw: &[u8]) -> Result<Self, Error> {
         let cons: Value = serde_json::from_slice(raw)?;
-        let meta_map = cons
+        let obj = cons
+            .as_object()
+            .ok_or_else(|| Error::invalid_metadata(".zmetadata must be a JSON object"))?;
+        match obj.get("zarr_consolidated_format") {
+            Some(v) => match v.as_u64() {
+                Some(1) => {}
+                Some(other) => return Err(unsupported_version(other)),
+                None => {
+                    return Err(Error::invalid_metadata(format!(
+                        ".zmetadata zarr_consolidated_format must be integer 1, got {v}"
+                    )));
+                }
+            },
+            None => {
+                return Err(Error::invalid_metadata(
+                    ".zmetadata is missing \"zarr_consolidated_format\"",
+                ));
+            }
+        }
+        let meta_map = obj
             .get("metadata")
             .and_then(Value::as_object)
             .ok_or_else(|| Error::invalid_metadata(".zmetadata is missing \"metadata\""))?;
@@ -192,15 +225,7 @@ impl ZarrHierarchy {
         root_bytes: usize,
         limits: &ReadLimits,
     ) -> Result<Self, Error> {
-        match root_val.get("zarr_format").and_then(Value::as_u64) {
-            Some(3) | None => {}
-            Some(other) => return Err(unsupported_version(other)),
-        }
-        match root_val
-            .get("node_type")
-            .and_then(Value::as_str)
-            .unwrap_or("group")
-        {
+        match v3_node_type(root_val, "")? {
             "array" => {
                 let meta = ArrayMeta::from_v3_value(root_val)?;
                 return Ok(Self::root_array_of(ZarrVersion::V3, meta));
@@ -215,12 +240,7 @@ impl ZarrHierarchy {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             String::new(),
-            ZarrNode::Group(GroupMeta::new(
-                root_val
-                    .get("attributes")
-                    .map(object_map)
-                    .unwrap_or_default(),
-            )),
+            ZarrNode::Group(GroupMeta::new(parse_v3_attributes(root_val)?)),
         );
         if let Some(cons) = root_val.get("consolidated_metadata")
             && cons.get("kind").and_then(Value::as_str) == Some("inline")
@@ -231,17 +251,12 @@ impl ZarrHierarchy {
                 if path.is_empty() {
                     continue;
                 }
-                match entry
-                    .get("node_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("group")
-                {
+                match v3_node_type(entry, raw_path)? {
                     "array" => {
                         nodes.insert(path, ZarrNode::Array(ArrayMeta::from_v3_value(entry)?));
                     }
                     "group" => {
-                        let attributes =
-                            entry.get("attributes").map(object_map).unwrap_or_default();
+                        let attributes = parse_v3_attributes(entry)?;
                         nodes.insert(path, ZarrNode::Group(GroupMeta::new(attributes)));
                     }
                     other => {
@@ -268,15 +283,15 @@ impl ZarrHierarchy {
     where
         I: IntoIterator<Item = (&'a str, &'a Value)>,
     {
-        let mut zgroups: BTreeSet<String> = BTreeSet::new();
+        let mut zgroups: BTreeMap<String, &Value> = BTreeMap::new();
         let mut zarrays: BTreeMap<String, &Value> = BTreeMap::new();
         let mut zattrs: BTreeMap<String, &Value> = BTreeMap::new();
         for (key, val) in entries {
             let trimmed = key.trim_start_matches('/');
             if trimmed == ".zgroup" {
-                zgroups.insert(String::new());
+                zgroups.insert(String::new(), val);
             } else if let Some(prefix) = trimmed.strip_suffix("/.zgroup") {
-                zgroups.insert(normalize_path(prefix).to_string());
+                zgroups.insert(normalize_path(prefix).to_string(), val);
             } else if trimmed == ".zarray" {
                 zarrays.insert(String::new(), val);
             } else if let Some(prefix) = trimmed.strip_suffix("/.zarray") {
@@ -288,15 +303,17 @@ impl ZarrHierarchy {
             }
         }
         let mut nodes = BTreeMap::new();
-        for path in zgroups {
-            let attributes = zattrs
-                .get(&path)
-                .copied()
-                .map(object_map)
-                .unwrap_or_default();
-            nodes.insert(path, ZarrNode::Group(GroupMeta::new(attributes)));
+        for (path, zgroup) in &zgroups {
+            validate_v2_group_value(zgroup)?;
+            let attributes = parse_v2_zattrs(zattrs.get(path).copied())?;
+            nodes.insert(path.clone(), ZarrNode::Group(GroupMeta::new(attributes)));
         }
         for (path, zarray) in zarrays {
+            if zgroups.contains_key(&path) {
+                return Err(Error::invalid_metadata(format!(
+                    "conflicting .zgroup and .zarray metadata at {path:?}"
+                )));
+            }
             let meta = ArrayMeta::from_v2_value(zarray, zattrs.get(&path).copied())?;
             nodes.insert(path, ZarrNode::Array(meta));
         }
@@ -421,11 +438,7 @@ async fn walk_group<S: Store + ?Sized>(
                     };
                     charge(raw.len(), nodes.len())?;
                     let val: Value = serde_json::from_slice(&raw)?;
-                    match val
-                        .get("node_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("group")
-                    {
+                    match v3_node_type(&val, &child_path)? {
                         "array" => {
                             nodes.insert(
                                 child_path,
@@ -433,8 +446,7 @@ async fn walk_group<S: Store + ?Sized>(
                             );
                         }
                         "group" => {
-                            let attributes =
-                                val.get("attributes").map(object_map).unwrap_or_default();
+                            let attributes = parse_v3_attributes(&val)?;
                             nodes.insert(
                                 child_path.clone(),
                                 ZarrNode::Group(GroupMeta::new(attributes)),
@@ -469,7 +481,10 @@ async fn walk_group<S: Store + ?Sized>(
                     } else {
                         validate_v2_group(raw)?;
                         let attributes = match zattrs {
-                            Some(b) => object_map(&serde_json::from_slice::<Value>(&b)?),
+                            Some(b) => {
+                                let v: Value = serde_json::from_slice(&b)?;
+                                parse_v2_zattrs(Some(&v))?
+                            }
                             None => BTreeMap::new(),
                         };
                         nodes.insert(
@@ -606,5 +621,62 @@ mod tests {
         );
         let err = block_on(ZarrHierarchy::open(&v3, &none)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn rejects_malformed_group_consolidated_and_attribute_metadata() {
+        let mut s = MemoryStore::new();
+        s.insert(".zgroup", br#"{"zarr_format":"2"}"#.to_vec());
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::InvalidMetadata);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            ".zmetadata",
+            br#"{"zarr_consolidated_format":2,"metadata":{".zgroup":{"zarr_format":2}}}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::Unsupported);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            ".zmetadata",
+            br#"{"zarr_consolidated_format":1,"metadata":{".zgroup":{"zarr_format":99}}}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::Unsupported);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            ".zmetadata",
+            br#"{"zarr_consolidated_format":1,"metadata":{".zgroup":{"zarr_format":2},".zarray":{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<u1","compressor":null}}}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::InvalidMetadata);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":123}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::InvalidMetadata);
+
+        let mut s = MemoryStore::new();
+        s.insert("zarr.json", br#"[]"#.to_vec());
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::InvalidMetadata);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group","attributes":[]}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::InvalidMetadata);
+
+        let mut s = MemoryStore::new();
+        s.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        s.insert(
+            "sub/zarr.json",
+            br#"{"zarr_format":99,"node_type":"group"}"#.to_vec(),
+        );
+        assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::Unsupported);
     }
 }
