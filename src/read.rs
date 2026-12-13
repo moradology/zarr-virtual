@@ -420,6 +420,9 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
         }
         _ => (None, None),
     };
+    if ranges.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
     if let Some(total) = extent {
         for &r in ranges {
             sub_range(key, total, Some(GetRange::Bounded(r)))?;

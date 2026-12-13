@@ -322,6 +322,10 @@ pub trait Store: MaybeSend + MaybeSync {
     /// [`GetOptions::range`] is ignored; `if_match` and `max_bytes` apply to every range. The
     /// default issues one bounded [`get`](Self::get) per range (four at a time); remote backends
     /// override it to coalesce adjacent ranges into fewer requests.
+    ///
+    /// When `ranges` is empty, implementations may return `Ok(Some(Vec::new()))` without querying
+    /// the backend for target existence or validators (virtual stores still resolve `key` and
+    /// authorize external targets first).
     fn get_ranges<'a>(
         &'a self,
         key: &'a str,
