@@ -12,7 +12,6 @@ use zarr_virtual::{
 };
 
 #[test]
-#[ignore = "tracks #41: EndpointPolicy (LocalTargets::Under) accepts file://<remote-host>/<path> URIs"]
 fn issue_41_endpoint_policy_rejects_remote_host_file_uri() {
     let policy = EndpointPolicy::allow_local_under(["/data"]);
     let err = policy

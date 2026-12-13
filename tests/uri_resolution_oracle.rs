@@ -466,7 +466,6 @@ fn resolve_target_uri_normalizes_dot_segments_in_relative_filesystem_bases() {
 /// Regression oracle for #57 (part 1): RFC 3986 network-path targets (`//host/path`)
 /// against HTTP/HTTPS bases must inherit the base scheme instead of short-circuiting on `/`.
 #[test]
-#[ignore = "tracks #57: resolve_target_uri bypasses RFC 3986 //host/path resolution"]
 fn resolve_target_uri_protocol_relative_http_57() {
     let resolved =
         resolve_target_uri("https://cdn.example/refs/m.json", "//cdn.example/data/a.nc").unwrap();
@@ -476,7 +475,6 @@ fn resolve_target_uri_protocol_relative_http_57() {
 /// Regression oracle for #57 (part 2): query-only and fragment-only targets against
 /// relative filesystem manifest paths must preserve the manifest filename.
 #[test]
-#[ignore = "tracks #57: resolve_target_uri drops relative manifest filename on ?query/#fragment"]
 fn resolve_target_uri_relative_query_and_fragment_57() {
     assert_eq!(
         resolve_target_uri("refs/m.json", "?rev=2").unwrap(),

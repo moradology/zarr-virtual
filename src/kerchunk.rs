@@ -749,7 +749,11 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Er
     }
     // Any explicit URI scheme or absolute filesystem / VSI path passes through untouched so
     // `is_remote_uri` and `EndpointPolicy::authorize` can enforce origin and SSRF rules accurately.
-    if classify_uri_scheme(trimmed).is_some() || trimmed.starts_with('/') {
+    // Network-path references (`//host/path`) are resolved against HTTP(S) bases per RFC 3986 §5.2
+    // and otherwise pass through untouched.
+    if classify_uri_scheme(trimmed).is_some()
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
         return Ok(trimmed.to_string());
     }
 
@@ -759,16 +763,34 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Er
         return Ok(resolved);
     }
 
-    // Relative local filesystem manifest path: resolve relative to parent directory.
+    if trimmed.starts_with("//") {
+        return Ok(trimmed.to_string());
+    }
+
+    // Relative local filesystem manifest path: resolve relative to parent directory, or preserve
+    // the manifest filename for query-only / fragment-only targets per RFC 3986 §5.2.2.
     let (target_path, target_suffix) = match trimmed.find(['?', '#']) {
         Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
         None => (trimmed, ""),
     };
-    let manifest_base = manifest_uri
-        .split(['?', '#'])
+    let manifest_trimmed = manifest_uri.trim();
+    let manifest_no_frag = manifest_trimmed
+        .split('#')
         .next()
-        .unwrap_or(manifest_uri)
-        .trim();
+        .unwrap_or(manifest_trimmed);
+    let (manifest_base, manifest_query) = match manifest_no_frag.find('?') {
+        Some(idx) => (&manifest_no_frag[..idx], Some(&manifest_no_frag[idx..])),
+        None => (manifest_no_frag, None),
+    };
+    if target_path.is_empty() {
+        let norm = normalize_rel_segments("", manifest_base, false);
+        let q = if target_suffix.starts_with('?') {
+            ""
+        } else {
+            manifest_query.unwrap_or("")
+        };
+        return Ok(format!("{norm}{q}{target_suffix}"));
+    }
     let parent = match manifest_base.rfind('/') {
         Some(idx) => &manifest_base[..=idx],
         None => "",
