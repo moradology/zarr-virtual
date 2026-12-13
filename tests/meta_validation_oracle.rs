@@ -394,7 +394,10 @@ fn v3_accepts_shorthand_chunk_key_encoding_58() {
     doc_def["chunk_key_encoding"] = json!("default");
     let meta_def = ArrayMeta::from_v3_value(&doc_def)
         .expect("shorthand chunk_key_encoding=\"default\" is valid Zarr v3");
-    assert_eq!(meta_def.chunk_key, ChunkKeyEncoding::Default { separator: '/' });
+    assert_eq!(
+        meta_def.chunk_key,
+        ChunkKeyEncoding::Default { separator: '/' }
+    );
 
     let mut doc_v2 = valid_v3_doc(&[4, 4], &[2, 2]);
     doc_v2["chunk_key_encoding"] = json!("v2");
