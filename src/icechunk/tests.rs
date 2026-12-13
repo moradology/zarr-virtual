@@ -2682,3 +2682,63 @@ fn parse_chunk_suffix_rejects_signed_coords_and_manifest_rejects_duplicate_node_
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn icechunk_group_validation_and_canonical_chunk_coords() {
+    // Leading zeros in chunk coordinates must not alias canonical chunks.
+    assert!(parse_chunk_suffix("c/0/1", ChunkKeyEncoding::Default { separator: '/' }, 2).is_some());
+    assert!(
+        parse_chunk_suffix("c/00/1", ChunkKeyEncoding::Default { separator: '/' }, 2).is_none()
+    );
+    assert!(
+        parse_chunk_suffix("c/0/01", ChunkKeyEncoding::Default { separator: '/' }, 2).is_none()
+    );
+    assert!(parse_chunk_suffix("01.0", ChunkKeyEncoding::V2 { separator: '.' }, 2).is_none());
+
+    // Group user_data must reject non-objects, wrong zarr_format/node_type, non-object attributes,
+    // and unknown mandatory extensions.
+    assert!(parse_group_meta(b"[]").is_err());
+    assert!(parse_group_meta(b"42").is_err());
+    assert!(parse_group_meta(br#"{"zarr_format":99,"node_type":"group"}"#).is_err());
+    assert!(parse_group_meta(br#"{"zarr_format":3,"node_type":"array"}"#).is_err());
+    assert!(
+        parse_group_meta(br#"{"zarr_format":3,"node_type":"group","attributes":[1]}"#).is_err()
+    );
+    assert!(
+        parse_group_meta(br#"{"zarr_format":3,"node_type":"group","attributes":null}"#)
+            .unwrap()
+            .attributes
+            .is_empty()
+    );
+    assert!(parse_group_meta(
+        br#"{"zarr_format":3,"node_type":"group","attributes":{},"custom_ext":{"must_understand":true}}"#
+    )
+    .is_err());
+    let valid =
+        parse_group_meta(br#"{"zarr_format":3,"node_type":"group","attributes":{"title":"ok"}}"#)
+            .unwrap();
+    assert_eq!(
+        valid.attributes.get("title"),
+        Some(&serde_json::json!("ok"))
+    );
+
+    // synthesize_array_meta must not silently overwrite present-but-invalid zarr_format/node_type.
+    assert!(
+        synthesize_array_meta(
+            br#"{"zarr_format":"3","data_type":"float32","fill_value":0.0}"#,
+            &[4],
+            &[1],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        synthesize_array_meta(
+            br#"{"zarr_format":3,"node_type":"group","data_type":"float32","fill_value":0.0}"#,
+            &[4],
+            &[1],
+            None
+        )
+        .is_err()
+    );
+}

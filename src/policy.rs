@@ -503,8 +503,9 @@ fn strip_file_scheme(uri: &str) -> &str {
 }
 
 /// Extract the raw host slice of an `http(s)://` (or `/vsicurl/http(s)://`) URI, with userinfo,
-/// port, IPv6 brackets and trailing dots removed. Returns `None` for other schemes.
-fn http_host_raw(uri: &str) -> Option<&str> {
+/// port, IPv6 brackets and trailing dots removed, plus whether the host was bracketed (`[...]`).
+/// Returns `None` for other schemes.
+fn http_host_raw(uri: &str) -> Option<(&str, bool)> {
     let t = uri.trim();
     let t = t.strip_prefix("/vsicurl/").unwrap_or(t);
     if classify_uri_scheme(t) != Some(UriSchemeClass::Http) {
@@ -513,12 +514,12 @@ fn http_host_raw(uri: &str) -> Option<&str> {
     let after = &t[t.find("://")? + 3..];
     let authority = after.split(['/', '?', '#', '\\']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
+    let (host, bracketed) = if let Some(rest) = host_port.strip_prefix('[') {
+        (rest.split(']').next().unwrap_or(rest), true)
     } else {
-        host_port.split(':').next().unwrap_or(host_port)
+        (host_port.split(':').next().unwrap_or(host_port), false)
     };
-    Some(host.trim_end_matches('.'))
+    Some((host.trim_end_matches('.'), bracketed))
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -534,9 +535,20 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 /// literal (see [`is_private_network_addr`]), `localhost` / `*.localhost`, or a well-known cloud
 /// metadata hostname. Object-store URIs (`s3://bucket`) name buckets, not hosts, and return `false`.
 fn targets_private_network(uri: &str) -> bool {
-    let Some(raw_host) = http_host_raw(uri) else {
+    let Some((raw_host, bracketed)) = http_host_raw(uri) else {
         return false;
     };
+    // For bracketed IPv6 literals, strip any `%<zone>` BEFORE percent-decoding so a zone ID
+    // starting with two hex digits (e.g. `[::1%67]` or `[::1%3a8.8.8.8]`) cannot be decoded into
+    // the address text and bypass private-network blocking. Fail closed if a bracketed host does
+    // not parse as an IPv6 address.
+    if bracketed {
+        let v6_raw = raw_host.split('%').next().unwrap_or(raw_host);
+        return match v6_raw.parse::<Ipv6Addr>() {
+            Ok(v6) => is_private_network_addr(IpAddr::V6(v6)),
+            Err(_) => true,
+        };
+    }
     let decoded = percent_decode_host(raw_host);
     let host = decoded.trim_end_matches('.');
     if host.is_empty()
@@ -972,6 +984,11 @@ mod tests {
         for blocked in [
             "http://[::1%25lo0]/x",
             "http://[fe80::1%25eth0]/x",
+            "http://[::1%67]/x",
+            "http://[fd00:ec2::254%67]/latest/meta-data",
+            "/vsicurl/http://[fe80::1%67]/x",
+            "http://[::1%3a8.8.8.8]/x",
+            "http://[::ffff:127.0.0.1%41]/x",
             "http://[64:ff9b::169.254.169.254]/latest/meta-data",
             "http://[2002:7f00:0001::1]/x",
             "http://127.0.0.1%00.example.com/x",

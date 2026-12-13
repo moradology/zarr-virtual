@@ -565,7 +565,10 @@ fn parse_chunk_suffix(suffix: &str, encoding: ChunkKeyEncoding, ndim: usize) -> 
     let mut len = 0usize;
     let mut heap: Option<Vec<u32>> = None;
     for s in tail.split(separator) {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
             return None;
         }
         let v = s.parse::<u32>().ok()?;
@@ -627,10 +630,12 @@ fn synthesize_array_meta(
     let obj = val
         .as_object_mut()
         .ok_or_else(|| Error::invalid_metadata("Icechunk array user_data must be a JSON object"))?;
-    if obj.get("zarr_format").and_then(Value::as_u64).is_none() {
+    if !obj.contains_key("zarr_format") {
         obj.insert("zarr_format".into(), serde_json::json!(3));
     }
-    obj.insert("node_type".into(), serde_json::json!("array"));
+    if !obj.contains_key("node_type") {
+        obj.insert("node_type".into(), serde_json::json!("array"));
+    }
     if !obj.contains_key("shape") && !shape.is_empty() {
         obj.insert("shape".into(), serde_json::json!(shape));
     }
@@ -668,21 +673,37 @@ fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, Error> {
         return Ok(GroupMeta::default());
     }
     let val: Value = serde_json::from_slice(user_data)?;
-    let attrs = if let Some(a) = val.get("attributes").and_then(Value::as_object) {
-        a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    } else if let Some(obj) = val.as_object() {
-        obj.iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "zarr_format" | "node_type" | "consolidated_metadata"
-                )
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| Error::invalid_metadata("Icechunk group user_data must be a JSON object"))?;
+    let is_zarr_v3_doc = obj.contains_key("zarr_format")
+        || obj.contains_key("node_type")
+        || obj.contains_key("attributes");
+    if obj.contains_key("zarr_format") {
+        crate::meta::check_zarr_format(&val, 3)?;
+    }
+    if let Some(nt) = obj.get("node_type")
+        && nt.as_str() != Some("group")
+    {
+        return Err(Error::invalid_metadata(format!(
+            "Icechunk group user_data has invalid node_type {nt}"
+        )));
+    }
+    if is_zarr_v3_doc {
+        crate::meta::check_v3_group_extensions(&val)?;
+        let attrs = crate::meta::parse_v3_attributes(&val)?;
+        return Ok(GroupMeta::new(attrs));
+    }
+    let attrs = obj
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "zarr_format" | "node_type" | "consolidated_metadata"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     Ok(GroupMeta::new(attrs))
 }
 
@@ -861,7 +882,11 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
             } else {
                 continue;
             };
-            chunks.insert(coords.into_boxed_slice(), payload);
+            if chunks.insert(coords.into_boxed_slice(), payload).is_some() {
+                return Err(fb_err(
+                    "duplicate ChunkRef coordinates in Icechunk ArrayManifest",
+                ));
+            }
         }
         out.insert(node_id, chunks);
     }
