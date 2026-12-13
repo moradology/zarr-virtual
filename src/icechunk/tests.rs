@@ -2682,3 +2682,315 @@ fn parse_chunk_suffix_rejects_signed_coords_and_manifest_rejects_duplicate_node_
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
+    #[derive(Debug)]
+    struct ChecksumBacking {
+        objects: HashMap<String, Bytes>,
+        etag: &'static str,
+        last_modified: u64,
+    }
+
+    impl Store for ChecksumBacking {
+        fn origin(&self) -> Origin {
+            Origin::Local
+        }
+
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+            _opts: GetOptions<'a>,
+        ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+            future::ready(Ok(self.objects.get(key).cloned().map(GetResult::new)))
+        }
+
+        fn get_external<'a>(
+            &'a self,
+            _uri: &'a AuthorizedUri,
+            opts: GetOptions<'a>,
+        ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+            if let Some(expected) = opts.if_match
+                && expected != self.etag
+            {
+                return future::ready(Err(Error::new(ErrorKind::SourceChanged, "etag mismatch")));
+            }
+            if let Some(bound) = opts.if_unmodified_since
+                && self.last_modified > bound
+            {
+                return future::ready(Err(Error::new(
+                    ErrorKind::SourceChanged,
+                    "object modified after checksum_last_modified",
+                )));
+            }
+            let data = Bytes::from_static(b"01234567");
+            let slice = match opts.range {
+                None => data,
+                Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
+                Some(GetRange::Suffix(n)) => data.slice((8 - n.min(8)) as usize..),
+            };
+            future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
+        }
+    }
+
+    let snap_id = [0x12u8; 12];
+    let man_id = [0x34u8; 12];
+    let node_id = [0x56u8; 8];
+    let snap_b32 = encode_crockford(&snap_id);
+    let man_b32 = encode_crockford(&man_id);
+
+    let mut fb = FbBuilder::new();
+    let idx0 = fb.push_u32_vec(&[0]);
+    let loc0 = fb.push_str("https://data.example.com/a.bin");
+    let etag0 = fb.push_str("\"etag-v1\"");
+    let cref0 = fb.push_table(
+        7,
+        &[
+            (0, FbField::Offset(idx0)),
+            (2, FbField::U64(0)),
+            (3, FbField::U64(4)),
+            (5, FbField::Offset(loc0)),
+            (6, FbField::Offset(etag0)),
+        ],
+    );
+    let idx1 = fb.push_u32_vec(&[1]);
+    let loc1 = fb.push_str("https://data.example.com/a.bin");
+    let lm_bytes = 1_700_000_000u32.to_le_bytes();
+    let cref1 = fb.push_table(
+        8,
+        &[
+            (0, FbField::Offset(idx1)),
+            (2, FbField::U64(4)),
+            (3, FbField::U64(4)),
+            (5, FbField::Offset(loc1)),
+            (7, FbField::Inline(&lm_bytes)),
+        ],
+    );
+    let crefs_vec = fb.push_offset_vec(&[cref0, cref1]);
+    let arr_tab = fb.push_table(
+        2,
+        &[
+            (0, FbField::Inline(&node_id)),
+            (1, FbField::Offset(crefs_vec)),
+        ],
+    );
+    let arrs_vec = fb.push_offset_vec(&[arr_tab]);
+    let root = fb.push_table(
+        2,
+        &[
+            (0, FbField::Inline(&man_id)),
+            (1, FbField::Offset(arrs_vec)),
+        ],
+    );
+    let manifest = crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &fb.finish(root));
+
+    let arr_json = br#"{
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8],
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let snap = crate::fixture::build_icechunk_snapshot(
+        snap_id,
+        br#"{"zarr_format":3,"node_type":"group"}"#,
+        &[crate::fixture::IcechunkArraySpec {
+            node_id,
+            path: "/arr".into(),
+            zarr_json: arr_json.to_vec(),
+            shape: vec![(8, 2)],
+            dim_names: vec!["x".into()],
+            manifests: vec![(man_id, vec![(0, 2)])],
+        }],
+    );
+
+    let make_store = |etag: &'static str, last_modified: u64| {
+        let mut objects = HashMap::new();
+        objects.insert(
+            "refs/branch.main/ref.json".into(),
+            Bytes::from(format!(r#"{{"snapshot":"{snap_b32}"}}"#)),
+        );
+        objects.insert(format!("snapshots/{snap_b32}"), Bytes::from(snap.clone()));
+        objects.insert(
+            format!("manifests/{man_b32}"),
+            Bytes::from(manifest.clone()),
+        );
+        let policy = EndpointPolicy::allow_prefixes(["https://data.example.com/"])
+            .unwrap()
+            .local_targets(LocalTargets::AnyPath);
+        run(IcechunkStore::builder(ChecksumBacking {
+            objects,
+            etag,
+            last_modified,
+        })
+        .version(IcechunkRef::main())
+        .undeclared_containers(UndeclaredContainers::EndpointPolicyOnly)
+        .endpoints(policy)
+        .open())
+        .unwrap()
+    };
+
+    // Matching etag and last_modified succeed on get, get_ranges, and get_many.
+    let fresh = make_store("\"etag-v1\"", 1_700_000_000);
+    assert_eq!(
+        &run(fresh.get("arr/c/0", GetOptions::default()))
+            .unwrap()
+            .unwrap()
+            .bytes[..],
+        b"0123"
+    );
+    assert_eq!(
+        &run(fresh.get("arr/c/1", GetOptions::default()))
+            .unwrap()
+            .unwrap()
+            .bytes[..],
+        b"4567"
+    );
+    assert_eq!(
+        run(fresh.get_ranges("arr/c/1", &[br(0, 2), br(2, 2)], GetOptions::default()))
+            .unwrap()
+            .unwrap(),
+        vec![Bytes::from_static(b"45"), Bytes::from_static(b"67")]
+    );
+    assert_eq!(
+        run(fresh.get_many(&["arr/c/0", "arr/c/1"], 2)).unwrap(),
+        vec![
+            Some(Bytes::from_static(b"0123")),
+            Some(Bytes::from_static(b"4567")),
+        ]
+    );
+    // Conflicting caller if_match fails immediately with SourceChanged.
+    assert_eq!(
+        run(fresh.get("arr/c/0", GetOptions::default().with_if_match("\"other\"")))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+
+    // Stale etag fails across get_ranges and get_many (cannot bypass via get_external_ranges).
+    let stale_etag = make_store("\"etag-v2\"", 1_700_000_000);
+    assert_eq!(
+        run(stale_etag.get_ranges("arr/c/0", &[br(0, 2)], GetOptions::default()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(
+        run(stale_etag.get_many(&["arr/c/0"], 1))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+
+    // Stale last_modified fails across get, get_ranges, and get_many.
+    let stale_lm = make_store("\"etag-v1\"", 1_700_000_001);
+    assert_eq!(
+        run(stale_lm.get("arr/c/1", GetOptions::default()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(
+        run(stale_lm.get_ranges("arr/c/1", &[br(0, 2)], GetOptions::default()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(
+        run(stale_lm.get_many(&["arr/c/1"], 1))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+}
+
+#[test]
+fn malformed_chunk_refs_and_missing_required_fb_fields_are_rejected() {
+    let man_id = [0x99u8; 12];
+    let node_id = [0xAAu8; 8];
+
+    // 1. Conflicting payloads (inline + virtual) in ChunkRef -> InvalidMetadata.
+    let mut fb = FbBuilder::new();
+    let ip = fb.push_u32_vec(&[0]);
+    let inline = fb.push_bytes(b"abc");
+    let loc = fb.push_str("https://data.example.com/a.bin");
+    let cref = fb.push_table(
+        6,
+        &[
+            (0, FbField::Offset(ip)),
+            (1, FbField::Offset(inline)),
+            (5, FbField::Offset(loc)),
+        ],
+    );
+    let crefs = fb.push_offset_vec(&[cref]);
+    let arr = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&node_id)), (1, FbField::Offset(crefs))],
+    );
+    let arrs = fb.push_offset_vec(&[arr]);
+    let root = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&man_id)), (1, FbField::Offset(arrs))],
+    );
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &fb.finish(root));
+    assert_eq!(
+        parse_manifest_bytes(&raw, 64 * 1024).unwrap_err().kind(),
+        ErrorKind::InvalidMetadata
+    );
+
+    // 2. Missing ChunkRef.index (slot 0) -> InvalidMetadata (not 0-D []).
+    let mut fb = FbBuilder::new();
+    let inline = fb.push_bytes(b"abc");
+    let cref = fb.push_table(2, &[(1, FbField::Offset(inline))]);
+    let crefs = fb.push_offset_vec(&[cref]);
+    let arr = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&node_id)), (1, FbField::Offset(crefs))],
+    );
+    let arrs = fb.push_offset_vec(&[arr]);
+    let root = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&man_id)), (1, FbField::Offset(arrs))],
+    );
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, false, &fb.finish(root));
+    assert_eq!(
+        parse_manifest_bytes(&raw, 64 * 1024).unwrap_err().kind(),
+        ErrorKind::InvalidMetadata
+    );
+
+    // 3. Repo SnapshotInfo missing required id (slot 0) -> InvalidMetadata (not Ok(None)).
+    let mut fb = FbBuilder::new();
+    let bad_snap = fb.push_table(1, &[]);
+    let snaps = fb.push_offset_vec(&[bad_snap]);
+    let bname = fb.push_str("main");
+    let branch = fb.push_table(2, &[(0, FbField::Offset(bname))]);
+    let branches = fb.push_offset_vec(&[branch]);
+    let root = fb.push_table(
+        5,
+        &[
+            (2, FbField::Offset(branches)),
+            (4, FbField::Offset(snaps)),
+        ],
+    );
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb.finish(root));
+    assert_eq!(
+        parse_repo_info_ref(&raw, &IcechunkRef::main(), 64 * 1024)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidMetadata
+    );
+
+    // 4. Repo missing required snapshots vector (slot 4) -> InvalidMetadata.
+    let mut fb = FbBuilder::new();
+    let root = fb.push_table(5, &[]);
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb.finish(root));
+    assert_eq!(
+        parse_repo_info_ref(&raw, &IcechunkRef::main(), 64 * 1024)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidMetadata
+    );
+}

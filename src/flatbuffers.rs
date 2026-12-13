@@ -135,6 +135,14 @@ impl<'a> FbTable<'a> {
         }
     }
 
+    /// Read a `u32` scalar field, returning `None` if absent from the vtable.
+    pub(crate) fn get_u32_opt(&self, slot: usize) -> Result<Option<u32>, FbError> {
+        match self.field_pos(slot)? {
+            Some(p) => read_u32_le(self.buf, p).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Read a `u64` scalar field, returning `default` if absent.
     pub(crate) fn get_u64(&self, slot: usize, default: u64) -> Result<u64, FbError> {
         match self.field_pos(slot)? {
@@ -212,24 +220,26 @@ impl<'a> FbTable<'a> {
             .map(|(_, s)| s))
     }
 
-    /// Read a vector of `u32` values (empty if absent).
-    pub(crate) fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, FbError> {
+    /// Read a vector of `u32` values, returning `None` if the field is absent from the vtable.
+    pub(crate) fn get_u32_vec_opt(&self, slot: usize) -> Result<Option<Vec<u32>>, FbError> {
         let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        Ok(slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect())
+        Ok(Some(
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect(),
+        ))
     }
 
-    /// Read a vector of nested tables (empty if absent).
-    pub(crate) fn get_table_vec(&self, slot: usize) -> Result<Vec<Self>, FbError> {
+    /// Read a vector of nested tables, returning `None` if the field is absent from the vtable.
+    pub(crate) fn get_table_vec_opt(&self, slot: usize) -> Result<Option<Vec<Self>>, FbError> {
         let Some((base, elem_slice)) = self.follow_vec_bytes(slot, 4, "table vec")? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let mut out = Vec::with_capacity(elem_slice.len() / 4);
         for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
@@ -240,7 +250,12 @@ impl<'a> FbTable<'a> {
                 .ok_or_else(|| FbError::new("FlatBuffers element offset overflow"))?;
             out.push(Self::at(self.buf, tbl_pos)?);
         }
-        Ok(out)
+        Ok(Some(out))
+    }
+
+    /// Read a vector of nested tables (empty if absent).
+    pub(crate) fn get_table_vec(&self, slot: usize) -> Result<Vec<Self>, FbError> {
+        Ok(self.get_table_vec_opt(slot)?.unwrap_or_default())
     }
 
     /// Read a vector of fixed-size inline structs as byte slices (empty if absent).

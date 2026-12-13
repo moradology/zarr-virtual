@@ -32,8 +32,8 @@ use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, ChunkKeyEncoding, GroupMeta};
 use crate::policy::{AuthorizedUri, EndpointPolicy, uri_prefix_matches};
 use crate::read::{
-    ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
-    get_via,
+    ChunkValidator, ReadCtx, ResolvedChunk, VirtualParts, get_external_ranges_via,
+    get_external_via, get_many_via, get_ranges_via, get_via,
 };
 use crate::store::{
     ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, MaybeSend, Origin, Store,
@@ -521,6 +521,7 @@ enum DecodedChunkRef {
         location: Arc<str>,
         offset: u64,
         length: u64,
+        checksum: Option<ChunkValidator>,
     },
 }
 
@@ -709,7 +710,10 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
     let snapshot_id = SnapshotId::from_bytes(id_bytes);
 
     let mut nodes = BTreeMap::new();
-    for node_tab in root.get_table_vec(2)? {
+    let node_tabs = root
+        .get_table_vec_opt(2)?
+        .ok_or_else(|| fb_err("Snapshot missing nodes"))?;
+    for node_tab in node_tabs {
         let node_id = node_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("NodeSnapshot missing id"))?;
@@ -720,7 +724,9 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
         if nodes.contains_key(&path) {
             return Err(fb_err(format!("duplicate node path {path:?} in snapshot")));
         }
-        let user_data = node_tab.get_bytes_vec(2)?.unwrap_or(&[]);
+        let user_data = node_tab
+            .get_bytes_vec(2)?
+            .ok_or_else(|| fb_err("NodeSnapshot missing user_data"))?;
         let node = match node_tab.get_u8(3, 0)? {
             1 => {
                 // NodeData::Array
@@ -811,7 +817,10 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
 
-    for arr_tab in root.get_table_vec(1)? {
+    let arr_tabs = root
+        .get_table_vec_opt(1)?
+        .ok_or_else(|| fb_err("Manifest missing arrays"))?;
+    for arr_tab in arr_tabs {
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
@@ -822,11 +831,32 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
             )));
         }
         let mut chunks = HashMap::new();
-        for cref in arr_tab.get_table_vec(1)? {
-            let coords = cref.get_u32_vec(0)?;
-            let payload = if let Some(inline) = cref.get_bytes_vec(1)? {
+        let cref_tabs = arr_tab
+            .get_table_vec_opt(1)?
+            .ok_or_else(|| fb_err("ArrayManifest missing refs"))?;
+        for cref in cref_tabs {
+            let coords = cref
+                .get_u32_vec_opt(0)?
+                .ok_or_else(|| fb_err("ChunkRef missing index"))?;
+            let inline = cref.get_bytes_vec(1)?;
+            let native = cref.get_bytes_inline::<12>(4)?;
+            let virtual_loc = cref.get_str(5)?;
+            let compressed_loc = cref.get_bytes_vec(8)?;
+            let payload_count = usize::from(inline.is_some())
+                + usize::from(native.is_some())
+                + usize::from(virtual_loc.is_some())
+                + usize::from(compressed_loc.is_some());
+            if payload_count == 0 {
+                return Err(fb_err(format!("ChunkRef at {coords:?} has no payload")));
+            }
+            if payload_count > 1 {
+                return Err(fb_err(format!(
+                    "ChunkRef at {coords:?} specifies multiple conflicting payloads"
+                )));
+            }
+            let payload = if let Some(inline) = inline {
                 DecodedChunkRef::Inline(Bytes::copy_from_slice(inline))
-            } else if let Some(cid) = cref.get_bytes_inline::<12>(4)? {
+            } else if let Some(cid) = native {
                 let key = match native_intern.get(&cid) {
                     Some(k) => Arc::clone(k),
                     None => {
@@ -840,7 +870,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
                 }
-            } else if let Some(loc) = cref.get_str(5)? {
+            } else if let Some(loc) = virtual_loc {
                 let location = match virtual_intern.get(loc) {
                     Some(u) => Arc::clone(u),
                     None => {
@@ -849,17 +879,28 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                         u
                     }
                 };
+                let etag = cref.get_str(6)?;
+                let last_mod = cref.get_u32_opt(7)?.filter(|&ts| ts != 0);
+                let checksum = match (etag, last_mod) {
+                    (Some(_), Some(_)) => {
+                        return Err(fb_err(format!(
+                            "ChunkRef at {coords:?} specifies both checksum_etag and checksum_last_modified"
+                        )));
+                    }
+                    (Some(e), None) => Some(ChunkValidator::Etag(Arc::from(e))),
+                    (None, Some(ts)) => Some(ChunkValidator::LastModified(u64::from(ts))),
+                    (None, None) => None,
+                };
                 DecodedChunkRef::Virtual {
                     location,
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
+                    checksum,
                 }
-            } else if cref.get_bytes_vec(8)?.is_some() {
+            } else {
                 return Err(Error::unsupported(format!(
                     "Icechunk compressed location dictionary at chunk {coords:?} (supported: plain location strings, native chunk refs, inline chunks)"
                 )));
-            } else {
-                continue;
             };
             chunks.insert(coords.into_boxed_slice(), payload);
         }
@@ -878,18 +919,22 @@ fn parse_repo_info_ref(
 ) -> Result<Option<SnapshotId>, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_REPO, max_bytes)?;
     let root = FbTable::root(&decoded)?;
-    let snap_tabs = root.get_table_vec(4)?;
+    let snap_tabs = root
+        .get_table_vec_opt(4)?
+        .ok_or_else(|| fb_err("Repo missing snapshots"))?;
     let lookup = |vec_slot: usize, name: &str| -> Result<Option<SnapshotId>, Error> {
         for r in root.get_table_vec(vec_slot)? {
-            if r.get_str(0)? == Some(name) {
+            let ref_name = r.get_str(0)?.ok_or_else(|| fb_err("Repo Ref missing name"))?;
+            if ref_name == name {
                 // FlatBuffers omits scalar fields equal to their schema default (`0`).
                 let idx = r.get_u32(1, 0)? as usize;
                 let Some(s) = snap_tabs.get(idx) else {
                     return Err(fb_err("Repo Ref snapshot_index out of bounds"));
                 };
-                if let Some(id_bytes) = s.get_bytes_inline::<12>(0)? {
-                    return Ok(Some(SnapshotId::from_bytes(id_bytes)));
-                }
+                let id_bytes = s
+                    .get_bytes_inline::<12>(0)?
+                    .ok_or_else(|| fb_err("Repo SnapshotInfo missing id"))?;
+                return Ok(Some(SnapshotId::from_bytes(id_bytes)));
             }
         }
         Ok(None)
@@ -1618,17 +1663,17 @@ impl<S: Store> IcechunkStore<S> {
         }
     }
 
-    async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
+    async fn locate_resolved(&self, key: &str) -> Result<Option<ResolvedChunk>, Error> {
         let norm = key.trim_matches('/');
         if norm == "zarr.json" || norm.ends_with("/zarr.json") {
             let node_path = norm
                 .strip_suffix("zarr.json")
                 .unwrap_or("")
                 .trim_end_matches('/');
-            return Ok(self
-                .nodes
-                .get(node_path)
-                .map(|n| ChunkLocation::Inline(n.zarr_json.clone())));
+            return Ok(self.nodes.get(node_path).map(|n| ResolvedChunk {
+                loc: ChunkLocation::Inline(n.zarr_json.clone()),
+                validator: None,
+            }));
         }
         let Some(cref) = self.lookup_chunk_ref(key).await? else {
             return Ok(None);
@@ -1642,27 +1687,41 @@ impl<S: Store> IcechunkStore<S> {
             })
         };
         Ok(Some(match cref {
-            DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
+            DecodedChunkRef::Inline(b) => ResolvedChunk {
+                loc: ChunkLocation::Inline(b),
+                validator: None,
+            },
             DecodedChunkRef::Native {
                 key,
                 offset,
                 length,
-            } => ChunkLocation::Store {
-                key,
-                range: Some(range(offset, length)?),
+            } => ResolvedChunk {
+                loc: ChunkLocation::Store {
+                    key,
+                    range: Some(range(offset, length)?),
+                },
+                validator: None,
             },
             DecodedChunkRef::Virtual {
                 location,
                 offset,
                 length,
+                checksum,
             } => {
                 self.check_container(&location)?;
-                ChunkLocation::External {
-                    range: Some(range(offset, length)?),
-                    uri: location,
+                ResolvedChunk {
+                    loc: ChunkLocation::External {
+                        range: Some(range(offset, length)?),
+                        uri: location,
+                    },
+                    validator: checksum,
                 }
             }
         }))
+    }
+
+    async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
+        Ok(self.locate_resolved(key).await?.map(|r| r.loc))
     }
 }
 
@@ -1693,6 +1752,21 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
             policy: &self.policy,
             limits: &self.limits,
         }
+    }
+
+    fn resolve_chunk<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<ResolvedChunk>, Error>> + MaybeSend {
+        self.locate_resolved(key)
+    }
+
+    async fn resolve_chunks(&self, keys: &[&str]) -> Result<Vec<Option<ResolvedChunk>>, Error> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            out.push(self.locate_resolved(key).await?);
+        }
+        Ok(out)
     }
 }
 
