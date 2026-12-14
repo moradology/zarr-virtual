@@ -303,14 +303,71 @@ fn flex_read_uint(buf: &[u8], off: usize, width: usize) -> Result<usize, FbError
     }
 }
 
-fn flex_read_key_at(buf: &[u8], start: usize) -> Result<&str, FbError> {
-    let tail = buf
-        .get(start..)
-        .ok_or_else(|| FbError::new("FlexBuffers key offset out of bounds"))?;
-    let nul = tail
+/// Shared work budget for decoding FlexBuffers map keys.
+///
+/// Map keys are NUL-terminated and addressed by offset, so a hostile payload can point many
+/// entries (or many aliased maps) at overlapping spans of one long, late-terminated key and make
+/// naive decoding quadratic. Each validated key span is memoized by its start offset, and every
+/// fresh byte scanned plus every entry visited is charged against a budget of `buf.len()`. Honest
+/// encoders write each key once and each map entry occupies distinct bytes, so well-formed
+/// payloads never come close to the budget.
+#[derive(Debug)]
+pub(crate) struct FlexKeyScan<'a> {
+    remaining: usize,
+    memo: std::collections::HashMap<usize, &'a str>,
+}
+
+impl<'a> FlexKeyScan<'a> {
+    /// A fresh budget for decoding keys of `buf`.
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self {
+            remaining: buf.len(),
+            memo: std::collections::HashMap::new(),
+        }
+    }
+
+    fn charge(&mut self, cost: usize) -> Result<(), FbError> {
+        self.remaining = self.remaining.checked_sub(cost).ok_or_else(|| {
+            FbError::new("FlexBuffers map keys exceed scan budget (aliased or overlapping keys)")
+        })?;
+        Ok(())
+    }
+
+    fn key_at(&mut self, buf: &'a [u8], start: usize) -> Result<&'a str, FbError> {
+        if let Some(key) = self.memo.get(&start) {
+            return Ok(key);
+        }
+        let tail = buf
+            .get(start..)
+            .ok_or_else(|| FbError::new("FlexBuffers key offset out of bounds"))?;
+        // Never scan further than the remaining budget allows.
+        let window = &tail[..tail.len().min(self.remaining)];
+        let nul = match window.iter().position(|&b| b == 0) {
+            Some(nul) => nul,
+            None if window.len() < tail.len() => {
+                return Err(FbError::new(
+                    "FlexBuffers map keys exceed scan budget (aliased or overlapping keys)",
+                ));
+            }
+            None => return Err(FbError::new("FlexBuffers key missing NUL terminator")),
+        };
+        self.charge(nul)?;
+        let key = flex_read_key_at(buf, start, nul)?;
+        self.memo.insert(start, key);
+        Ok(key)
+    }
+}
+
+fn flex_find_nul(buf: &[u8], start: usize) -> Result<usize, FbError> {
+    buf.get(start..)
+        .ok_or_else(|| FbError::new("FlexBuffers key offset out of bounds"))?
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| FbError::new("FlexBuffers key missing NUL terminator"))?;
+        .ok_or_else(|| FbError::new("FlexBuffers key missing NUL terminator"))
+}
+
+fn flex_read_key_at(buf: &[u8], start: usize, nul: usize) -> Result<&str, FbError> {
+    let tail = &buf[start..];
     std::str::from_utf8(&tail[..nul])
         .map_err(|e| FbError::new(format!("FlexBuffers key is not valid UTF-8: {e}")))
 }
@@ -375,7 +432,8 @@ impl<'a> FlexRef<'a> {
         match self.ftype() {
             FBT_KEY => {
                 let start = self.follow_indirect()?;
-                flex_read_key_at(self.buf, start).map(Some)
+                let nul = flex_find_nul(self.buf, start)?;
+                flex_read_key_at(self.buf, start, nul).map(Some)
             }
             FBT_STRING => {
                 let start = self.follow_indirect()?;
@@ -397,7 +455,13 @@ impl<'a> FlexRef<'a> {
     }
 
     /// Read all `(key, value)` entries if this value is a FlexBuffers map, or `None` otherwise.
-    pub(crate) fn map_entries(&self) -> Result<Option<Vec<(&'a str, Self)>>, FbError> {
+    ///
+    /// Key decoding and entry visits are charged against `scan`; share one [`FlexKeyScan`]
+    /// across every map decoded from the same payload.
+    pub(crate) fn map_entries(
+        &self,
+        scan: &mut FlexKeyScan<'a>,
+    ) -> Result<Option<Vec<(&'a str, Self)>>, FbError> {
         if self.ftype() != FBT_MAP {
             return Ok(None);
         }
@@ -438,6 +502,7 @@ impl<'a> FlexRef<'a> {
         {
             return Err(FbError::new("FlexBuffers map types vector out of bounds"));
         }
+        scan.charge(mlen)?;
         let mut out = Vec::with_capacity(mlen);
         for i in 0..mlen {
             let k_pos = keys_off + i * keys_bw;
@@ -445,7 +510,7 @@ impl<'a> FlexRef<'a> {
             let k_start = k_pos
                 .checked_sub(k_rel)
                 .ok_or_else(|| FbError::new("FlexBuffers map key pointer out of bounds"))?;
-            let key = flex_read_key_at(self.buf, k_start)?;
+            let key = scan.key_at(self.buf, k_start)?;
             let val_pt = self.buf[types_off + i];
             out.push((
                 key,
@@ -493,5 +558,159 @@ impl<'a> FlexRef<'a> {
             });
         }
         Ok(Some(out))
+    }
+}
+
+/// Minimal FlexBuffers encoder for tests (all widths 4 bytes), able to express hostile layouts
+/// such as aliased key pointers that real encoders never produce.
+#[cfg(test)]
+pub(crate) mod flex_test {
+    /// Packed type of a 4-byte-wide indirect map child.
+    pub(crate) const MAP: u8 = (super::FBT_MAP << 2) | 2;
+    /// Packed type of a string whose length prefix is 4 bytes.
+    pub(crate) const STRING: u8 = (super::FBT_STRING << 2) | 2;
+    /// Packed type of `Null`.
+    pub(crate) const NULL: u8 = super::FBT_NULL << 2;
+
+    #[derive(Default)]
+    pub(crate) struct Flex {
+        pub(crate) buf: Vec<u8>,
+    }
+
+    impl Flex {
+        fn u32(&mut self, v: usize) {
+            self.buf
+                .extend_from_slice(&u32::try_from(v).unwrap().to_le_bytes());
+        }
+
+        /// Append a NUL-terminated key; returns its start offset.
+        pub(crate) fn key(&mut self, s: &str) -> usize {
+            let p = self.buf.len();
+            self.buf.extend_from_slice(s.as_bytes());
+            self.buf.push(0);
+            p
+        }
+
+        /// Append a length-prefixed string; returns its payload offset.
+        pub(crate) fn string(&mut self, s: &str) -> usize {
+            self.u32(s.len());
+            self.key(s)
+        }
+
+        /// Append a map of `(key_offset, packed_type, target_offset)`; returns its vector offset.
+        /// Keys are written in the order given (callers keep them sorted for honest maps).
+        pub(crate) fn map(&mut self, entries: &[(usize, u8, usize)]) -> usize {
+            self.u32(entries.len());
+            let keys_off = self.buf.len();
+            for &(k, _, _) in entries {
+                let p = self.buf.len();
+                self.u32(p - k);
+            }
+            let p = self.buf.len();
+            self.u32(p - keys_off);
+            self.u32(4);
+            self.u32(entries.len());
+            let vec_off = self.buf.len();
+            for &(_, ty, target) in entries {
+                let p = self.buf.len();
+                self.u32(if ty == NULL { 0 } else { p - target });
+            }
+            for &(_, ty, _) in entries {
+                self.buf.push(ty);
+            }
+            vec_off
+        }
+
+        /// Finish with a root map at `root`.
+        pub(crate) fn finish(mut self, root: usize) -> Vec<u8> {
+            let p = self.buf.len();
+            self.u32(p - root);
+            self.buf.push(MAP);
+            self.buf.push(4);
+            self.buf
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flex_test::{Flex, MAP, STRING};
+    use super::*;
+
+    #[test]
+    fn flex_map_entries_decodes_honest_map_and_memoizes_shared_keys() {
+        let mut f = Flex::default();
+        let k = f.key("url_prefix");
+        let s = f.string("s3://a/");
+        let inner_a = f.map(&[(k, STRING, s)]);
+        let inner_b = f.map(&[(k, STRING, s)]); // shares the key string, like real encoders
+        let ka = f.key("a");
+        let kb = f.key("b");
+        let root = f.map(&[(ka, MAP, inner_a), (kb, MAP, inner_b)]);
+        let buf = f.finish(root);
+
+        let mut scan = FlexKeyScan::new(&buf);
+        let entries = FlexRef::root(&buf)
+            .unwrap()
+            .map_entries(&mut scan)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries.iter().map(|e| e.0).collect::<Vec<_>>(), ["a", "b"]);
+        for (_, v) in entries {
+            let fields = v.map_entries(&mut scan).unwrap().unwrap();
+            assert_eq!(fields[0].0, "url_prefix");
+            assert_eq!(fields[0].1.as_str().unwrap(), Some("s3://a/"));
+        }
+    }
+
+    /// zarr-virtual#51: many entries pointing into one long, late-terminated key used to cost
+    /// `entries * key_len` byte scans. The shared budget must refuse it after O(buf.len()) work.
+    #[test]
+    fn flex_map_entries_rejects_aliased_overlapping_keys_in_linear_time() {
+        const KEY_LEN: usize = 1 << 20;
+        const ENTRIES: usize = 1 << 16;
+        let mut f = Flex::default();
+        let long = f.key(&"a".repeat(KEY_LEN));
+        let entries: Vec<_> = (0..ENTRIES)
+            .map(|i| (long + i, super::flex_test::NULL, 0))
+            .collect();
+        let root = f.map(&entries);
+        let buf = f.finish(root);
+
+        let start = std::time::Instant::now();
+        let err = FlexRef::root(&buf)
+            .unwrap()
+            .map_entries(&mut FlexKeyScan::new(&buf))
+            .expect_err("overlapping aliased keys must exhaust the scan budget");
+        assert!(err.into_detail().contains("scan budget"));
+        // Unbounded, this is ~6.9e10 byte comparisons; bounded, it is ~1.3e6.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "key scanning is not linear: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Aliasing one map from many parents must not multiply work past the shared budget either.
+    #[test]
+    fn flex_shared_scan_budget_bounds_repeatedly_aliased_maps() {
+        let mut f = Flex::default();
+        let k = f.key("k");
+        let inner = f.map(&vec![(k, super::flex_test::NULL, 0); 64]);
+        let ka = f.key("a");
+        let root = f.map(&vec![(ka, MAP, inner); 4096]);
+        let buf = f.finish(root);
+
+        let mut scan = FlexKeyScan::new(&buf);
+        let parents = FlexRef::root(&buf)
+            .unwrap()
+            .map_entries(&mut scan)
+            .unwrap()
+            .unwrap();
+        let err = parents
+            .iter()
+            .try_for_each(|(_, v)| v.map_entries(&mut scan).map(drop))
+            .expect_err("re-walking one aliased map thousands of times must exhaust the budget");
+        assert!(err.into_detail().contains("scan budget"));
     }
 }
