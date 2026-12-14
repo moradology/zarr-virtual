@@ -363,6 +363,56 @@ fn explicit_config_yaml_override_takes_precedence_over_v2_repo_config() {
     });
 }
 
+#[test]
+fn v2_repo_slot_9_overrides_retained_legacy_v1_config_yaml() {
+    block_on(async {
+        let mut backing = FakeStore::from_fixture(
+            SINGLE_VCC_REPO_HEX,
+            SINGLE_VCC_SNAP_ID,
+            SINGLE_VCC_SNAP_HEX,
+            SINGLE_VCC_MAN_ID,
+            SINGLE_VCC_MAN_HEX,
+        );
+        // Retained legacy v1 config.yaml allows evil.example.com and omits data.example.com.
+        backing.objects.insert(
+            "config.yaml".into(),
+            Bytes::from_static(
+                b"virtual_chunk_containers:\n  - url_prefix: https://evil.example.com/v2/\n",
+            ),
+        );
+
+        for version in [
+            IcechunkRef::main(),
+            IcechunkRef::tag("v1").unwrap(),
+            IcechunkRef::snapshot(SINGLE_VCC_SNAP_ID).unwrap(),
+        ] {
+            let store = IcechunkStore::builder(backing.clone())
+                .version(version)
+                .endpoints(permissive_policy())
+                .open()
+                .await
+                .unwrap();
+
+            // Authoritative v2 repo slot 9 allows data.example.com (`v/c/0`) and denies
+            // evil.example.com (`v/c/1`), ignoring the retained legacy v1 config.yaml.
+            assert_eq!(
+                &store
+                    .get("v/c/0", GetOptions::default())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .bytes[..],
+                b"DATA"
+            );
+            let denied = store
+                .get("v/c/1", GetOptions::default())
+                .await
+                .expect_err("stale v1 config.yaml must not override v2 repo slot 9");
+            assert_eq!(denied.kind(), ErrorKind::Forbidden);
+        }
+    });
+}
+
 // Official `icechunk 2.4.2` (`zarr 3.4.2`) `spec_version=2` fixtures:
 const UNSAVED_SNAP_ID: &str = "0XYSK4PYJX7QF4CXDJ2G";
 const UNSAVED_MAN_ID: &str = "9T5HCF9RGT24R4KF99TG";
