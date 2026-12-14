@@ -15,7 +15,7 @@
 //!   the [`EndpointPolicy`].
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::Read as _;
@@ -23,6 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
@@ -1912,7 +1913,50 @@ impl<S: Store> IcechunkStore<S> {
         Ok(chunks)
     }
 
-    async fn lookup_chunk_ref(&self, key: &str) -> Result<Option<DecodedChunkRef>, Error> {
+    /// Distinct manifest ids (first-seen order) that a batch of chunk keys may consult.
+    fn batch_manifest_ids(&self, keys: &[&str]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for key in keys {
+            let Some((_, node, coords)) = self.parse_chunk_key(key) else {
+                continue;
+            };
+            let NodeData::Array { manifests, .. } = &node.data else {
+                continue;
+            };
+            for mref in manifests {
+                if mref.contains(coords.as_slice()) && seen.insert(mref.manifest_id.as_str()) {
+                    ids.push(mref.manifest_id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Load every manifest a batch needs, each once, at most `concurrency` at a time. The result
+    /// is held for the whole batch, so it is reused even when the shared cache is disabled.
+    async fn preload_manifests(
+        &self,
+        keys: &[&str],
+        concurrency: usize,
+    ) -> Result<HashMap<String, Arc<NodeChunkMap>>, Error> {
+        let ids = self.batch_manifest_ids(keys);
+        // Index rather than iterate so the future stays `Send` (rust-lang/rust#102211).
+        stream::iter(0..ids.len())
+            .map(|i| {
+                let id = &ids[i];
+                async move { Ok::<_, Error>((id.clone(), self.load_manifest(id).await?)) }
+            })
+            .buffer_unordered(concurrency.max(1))
+            .try_collect()
+            .await
+    }
+
+    async fn lookup_chunk_ref(
+        &self,
+        key: &str,
+        local: Option<&HashMap<String, Arc<NodeChunkMap>>>,
+    ) -> Result<Option<DecodedChunkRef>, Error> {
         let Some((_, node, coords)) = self.parse_chunk_key(key) else {
             return Ok(None);
         };
@@ -1927,7 +1971,10 @@ impl<S: Store> IcechunkStore<S> {
             if !mref.contains(coords_slice) {
                 continue;
             }
-            let manifest = self.load_manifest(&mref.manifest_id).await?;
+            let manifest = match local.and_then(|m| m.get(&mref.manifest_id)) {
+                Some(m) => Arc::clone(m),
+                None => self.load_manifest(&mref.manifest_id).await?,
+            };
             if let Some(cref) = manifest.get(node_id).and_then(|m| m.get(coords_slice)) {
                 return Ok(Some(cref.clone()));
             }
@@ -1961,7 +2008,11 @@ impl<S: Store> IcechunkStore<S> {
         }
     }
 
-    async fn locate_resolved(&self, key: &str) -> Result<Option<ResolvedChunk>, Error> {
+    async fn locate_resolved(
+        &self,
+        key: &str,
+        local: Option<&HashMap<String, Arc<NodeChunkMap>>>,
+    ) -> Result<Option<ResolvedChunk>, Error> {
         let norm = key.trim_matches('/');
         if norm == "zarr.json" || norm.ends_with("/zarr.json") {
             let node_path = norm
@@ -1973,7 +2024,7 @@ impl<S: Store> IcechunkStore<S> {
                 validator: None,
             }));
         }
-        let Some(cref) = self.lookup_chunk_ref(key).await? else {
+        let Some(cref) = self.lookup_chunk_ref(key, local).await? else {
             return Ok(None);
         };
         let range = |offset: u64, length: u64| {
@@ -2019,7 +2070,7 @@ impl<S: Store> IcechunkStore<S> {
     }
 
     async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
-        Ok(self.locate_resolved(key).await?.map(|r| r.loc))
+        Ok(self.locate_resolved(key, None).await?.map(|r| r.loc))
     }
 }
 
@@ -2031,13 +2082,10 @@ impl<S: Store> ChunkResolver for IcechunkStore<S> {
         self.locate(key)
     }
 
-    /// Sequential so each manifest is fetched once per batch, then served from the cache.
+    /// Each distinct manifest is fetched once per batch (concurrently), independent of the cache.
     async fn resolve_many(&self, keys: &[&str]) -> Result<Vec<Option<ChunkLocation>>, Error> {
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            out.push(self.locate(key).await?);
-        }
-        Ok(out)
+        let resolved = VirtualParts::resolve_chunks(self, keys, 16).await?;
+        Ok(resolved.into_iter().map(|r| r.map(|r| r.loc)).collect())
     }
 }
 
@@ -2056,13 +2104,18 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
         &'a self,
         key: &'a str,
     ) -> impl Future<Output = Result<Option<ResolvedChunk>, Error>> + MaybeSend {
-        self.locate_resolved(key)
+        self.locate_resolved(key, None)
     }
 
-    async fn resolve_chunks(&self, keys: &[&str]) -> Result<Vec<Option<ResolvedChunk>>, Error> {
+    async fn resolve_chunks(
+        &self,
+        keys: &[&str],
+        concurrency: usize,
+    ) -> Result<Vec<Option<ResolvedChunk>>, Error> {
+        let local = self.preload_manifests(keys, concurrency).await?;
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            out.push(self.locate_resolved(key).await?);
+            out.push(self.locate_resolved(key, Some(&local)).await?);
         }
         Ok(out)
     }

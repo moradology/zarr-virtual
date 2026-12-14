@@ -3676,3 +3676,72 @@ fn parse_vcc_policy_ignores_nested_prefix_keys() {
         }
     }
 }
+
+/// A batch spanning two manifests fetches each exactly once, even with the shared cache off.
+#[test]
+fn get_many_loads_each_distinct_manifest_once_even_with_zero_cache() {
+    let (snap, node) = ([21u8; 12], [22u8; 8]);
+    let (m1, m2) = ([23u8; 12], [24u8; 12]);
+    let zarr_json = serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "data_type": "uint8",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap();
+    // 4x4 chunk grid; manifest 1 owns chunk rows 0..2, manifest 2 rows 2..4.
+    let chunks = |rows: std::ops::Range<u32>| -> Vec<TestChunk> {
+        rows.flat_map(|i| {
+            (0..4u32).map(move |j| TestChunk::Inline(vec![i, j], vec![(i * 4 + j) as u8]))
+        })
+        .collect()
+    };
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/a".into(),
+                zarr_json,
+                shape: vec![(8, 4), (8, 4)],
+                dim_names: vec!["y".into(), "x".into()],
+                manifests: vec![(m1, vec![(0, 2), (0, 4)]), (m2, vec![(2, 4), (0, 4)])],
+            }],
+        ),
+    );
+    for (id, rows) in [(m1, 0..2), (m2, 2..4)] {
+        mem.insert(
+            format!("manifests/{}", encode_crockford(&id)),
+            build_test_manifest(id, node, &chunks(rows)),
+        );
+    }
+    let backing = recording(mem);
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .limits(ReadLimits::default().with_max_cached_manifests(0)),
+    )
+    .unwrap();
+    backing.take_calls();
+
+    let keys: Vec<String> = (0..4)
+        .flat_map(|i| (0..4).map(move |j| format!("a/c/{i}/{j}")))
+        .collect();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let out = run(store.get_many(&refs, 4)).unwrap();
+    for (n, v) in out.iter().enumerate() {
+        assert_eq!(v.as_deref(), Some(&[n as u8][..]));
+    }
+    let manifest_gets = backing
+        .take_calls()
+        .iter()
+        .filter(|c| c.target().starts_with("manifests/"))
+        .count();
+    assert_eq!(manifest_gets, 2);
+}

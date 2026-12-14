@@ -251,15 +251,16 @@ impl Target<'_> {
             // `get_external_ranges` carries no validators, so honour `if_match` /
             // `if_unmodified_since` range by range.
             Self::External(u) if has_validator(&opts) => {
-                let mut out = Vec::with_capacity(ranges.len());
-                for r in ranges {
-                    let req = opts.with_range(GetRange::Bounded(*r));
-                    match ctx.backing.get_external(u, req).await? {
-                        Some(res) => out.push(res.bytes),
-                        None => return Ok(None),
-                    }
-                }
-                Ok(Some(out))
+                // Index rather than iterate `ranges` so the future stays `Send` (rust-lang/rust#102211).
+                let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
+                    .map(|i| {
+                        ctx.backing
+                            .get_external(u, opts.with_range(GetRange::Bounded(ranges[i])))
+                    })
+                    .buffered(4)
+                    .try_collect()
+                    .await?;
+                Ok(results.into_iter().map(|r| r.map(|r| r.bytes)).collect())
             }
             Self::External(u) => ctx.backing.get_external_ranges(u, ranges).await,
         }
@@ -830,6 +831,7 @@ pub(crate) trait VirtualParts: ChunkResolver {
     fn resolve_chunks<'a>(
         &'a self,
         keys: &'a [&'a str],
+        _concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Option<ResolvedChunk>>, Error>> + MaybeSend {
         async move {
             Ok(self
@@ -882,7 +884,7 @@ pub(crate) async fn get_many_via<T: VirtualParts + ?Sized>(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let locs = this.resolve_chunks(keys).await?;
+    let locs = this.resolve_chunks(keys, concurrency).await?;
     read_many_resolved(&this.ctx(), locs, keys, concurrency).await
 }
 

@@ -459,12 +459,18 @@ pub trait Store: MaybeSend + MaybeSync {
         ranges: &'a [ByteRange],
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         async move {
-            let mut out = Vec::with_capacity(ranges.len());
-            for r in ranges {
-                let opts = GetOptions::default().with_range(GetRange::Bounded(*r));
-                let Some(res) = self.get_external(uri, opts).await? else {
-                    return Ok(None);
-                };
+            // Index rather than iterate `ranges` so the future stays `Send` (rust-lang/rust#102211).
+            let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
+                .map(|i| {
+                    let opts = GetOptions::default().with_range(GetRange::Bounded(ranges[i]));
+                    self.get_external(uri, opts)
+                })
+                .buffered(4)
+                .try_collect()
+                .await?;
+            let mut out = Vec::with_capacity(results.len());
+            for (res, r) in results.into_iter().zip(ranges) {
+                let Some(res) = res else { return Ok(None) };
                 out.push(check_len(uri.as_str(), res.bytes, r.len())?);
             }
             Ok(Some(out))
