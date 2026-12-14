@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
@@ -16,10 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [thales, arm64-mini]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -41,9 +46,11 @@ jobs:
       - run: cargo package
 
   docsrs:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps --all-features
@@ -51,9 +58,11 @@ jobs:
           RUSTDOCFLAGS: "--cfg docsrs -D warnings"
 
   wasm32:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -65,9 +74,11 @@ jobs:
       - run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
 
   msrv:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets
@@ -76,23 +87,26 @@ jobs:
 
   semver:
     if: github.event_name == 'pull_request'
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           baseline-rev: ${{ github.event.pull_request.base.sha }}
 
   fuzz-smoke:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         target: [kerchunk_policy, icechunk_snapshot]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:

@@ -1,0 +1,18 @@
+zarr-virtual
+Copyright (c) 2026 Nathan Zimmerman
+Licensed under the MIT License (see LICENSE).
+
+Extracted from cogzilla (https://github.com/moradology/cogzilla).
+
+This crate is an independent, clean-room reader for the following formats. It contains no code,
+schema files, or documentation copied from these projects; the names are used only to identify
+the formats it reads.
+
+- Icechunk on-disk format (spec v1 and v2), designed by Earthmover PBC and published at
+  https://github.com/earth-mover/icechunk under the Apache License 2.0.
+- Kerchunk reference specification (version 1), from the fsspec/kerchunk project
+  (https://github.com/fsspec/kerchunk), MIT License.
+- Zarr storage specifications v2 and v3 (https://zarr-specs.readthedocs.io).
+
+"Icechunk" is used here descriptively. This project is not affiliated with or endorsed by
+Earthmover PBC.

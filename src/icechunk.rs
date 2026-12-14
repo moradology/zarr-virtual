@@ -26,7 +26,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
-use crate::flatbuffers::{FbError, FbTable, FlexRef, read_u32_le, read_u64_le};
+use crate::flatbuffers::{FbError, FbTable, FlexKeyScan, FlexRef, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
 use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, ChunkKeyEncoding, GroupMeta};
@@ -1106,23 +1106,36 @@ fn validate_vcc_prefix(value: &str, source: &str) -> Result<(), Error> {
 }
 
 /// Extract `url_prefix` (or `prefix`) from one FlexBuffers virtual chunk container map.
-fn flex_container_prefix(
-    container: FlexRef<'_>,
+///
+/// Repeated prefix keys are ambiguous (different readers could pick different values), so they
+/// are rejected rather than resolved first-wins.
+fn flex_container_prefix<'a>(
+    container: FlexRef<'a>,
     fallback_key: Option<&str>,
+    scan: &mut FlexKeyScan<'a>,
 ) -> Result<String, Error> {
-    let fields = container.map_entries()?.ok_or_else(|| {
+    let fields = container.map_entries(scan)?.ok_or_else(|| {
         Error::invalid_metadata("repo config virtual_chunk_containers entry must be a map")
     })?;
+    let mut found: Option<(&str, FlexRef<'a>)> = None;
     for (k, v) in fields {
         if matches!(k, "url_prefix" | "prefix") {
-            let s = v.as_str()?.ok_or_else(|| {
-                Error::invalid_metadata(
-                    "repo config virtual chunk container url_prefix must be a string",
-                )
-            })?;
-            validate_vcc_prefix(s, "repo")?;
-            return Ok(s.to_string());
+            if let Some((prev, _)) = found {
+                return Err(Error::invalid_metadata(format!(
+                    "repo config virtual chunk container declares {prev:?} and {k:?}; expected exactly one url_prefix"
+                )));
+            }
+            found = Some((k, v));
         }
+    }
+    if let Some((_, v)) = found {
+        let s = v.as_str()?.ok_or_else(|| {
+            Error::invalid_metadata(
+                "repo config virtual chunk container url_prefix must be a string",
+            )
+        })?;
+        validate_vcc_prefix(s, "repo")?;
+        return Ok(s.to_string());
     }
     if let Some(key) = fallback_key {
         validate_vcc_prefix(key, "repo")?;
@@ -1139,30 +1152,38 @@ fn parse_vcc_from_flexbuffer(fb: &[u8]) -> Result<VccPolicy, Error> {
     if fb.is_empty() {
         return Ok(VccPolicy::Undeclared);
     }
+    // One key-scan budget for the whole payload, so aliased maps cannot multiply the work.
+    let mut scan = FlexKeyScan::new(fb);
     let root = FlexRef::root(fb)?;
     let entries = root
-        .map_entries()?
+        .map_entries(&mut scan)?
         .ok_or_else(|| Error::invalid_metadata("repo config FlexBuffers root must be a map"))?;
-    let Some((_, vcc_val)) = entries
+    let mut vcc = entries
         .into_iter()
-        .find(|(k, _)| *k == "virtual_chunk_containers")
-    else {
+        .filter(|(k, _)| *k == "virtual_chunk_containers")
+        .map(|(_, v)| v);
+    let Some(vcc_val) = vcc.next() else {
         return Ok(VccPolicy::Undeclared);
     };
+    if vcc.next().is_some() {
+        return Err(Error::invalid_metadata(
+            "repo config declares virtual_chunk_containers more than once",
+        ));
+    }
     if vcc_val.is_null() {
         return Ok(VccPolicy::Declared(Vec::new()));
     }
-    if let Some(map) = vcc_val.map_entries()? {
+    if let Some(map) = vcc_val.map_entries(&mut scan)? {
         let mut prefixes = Vec::with_capacity(map.len());
         for (map_key, container) in map {
-            prefixes.push(flex_container_prefix(container, Some(map_key))?);
+            prefixes.push(flex_container_prefix(container, Some(map_key), &mut scan)?);
         }
         return Ok(VccPolicy::Declared(prefixes));
     }
     if let Some(vec) = vcc_val.vec_entries()? {
         let mut prefixes = Vec::with_capacity(vec.len());
         for container in vec {
-            prefixes.push(flex_container_prefix(container, None)?);
+            prefixes.push(flex_container_prefix(container, None, &mut scan)?);
         }
         return Ok(VccPolicy::Declared(prefixes));
     }
@@ -1190,6 +1211,10 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
     let mut declared = false;
     let mut in_vcc = false;
     let mut vcc_indent = 0usize;
+    // Indentation of container entries (direct children of `virtual_chunk_containers:`).
+    let mut entry_indent: Option<usize> = None;
+    // Column of the current entry's own fields; only `url_prefix`/`prefix` there count.
+    let mut field_col: Option<usize> = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1204,6 +1229,8 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
             }
             declared = true;
             vcc_indent = indent;
+            entry_indent = None;
+            field_col = None;
             let value: String = strip_yaml_comment(rest)
                 .chars()
                 .filter(|c| !c.is_whitespace())
@@ -1231,6 +1258,31 @@ fn parse_vcc_policy(text: &str) -> Result<VccPolicy, Error> {
             return Err(Error::unsupported(
                 "flow-style virtual chunk container entries in config.yaml cannot be read",
             ));
+        }
+        // Column where the text after any leading `- ` markers starts.
+        let content_col = indent + (trimmed.len() - after_dash.len());
+        let entry = *entry_indent.get_or_insert(indent);
+        let candidate = if indent < entry {
+            return Err(Error::unsupported(
+                "inconsistent indentation under virtual_chunk_containers in config.yaml",
+            ));
+        } else if indent == entry {
+            // A new container entry. Sequence form (`- url_prefix: ...`) may carry its first
+            // field on the same line; mapping form (`name:`) opens a nested block.
+            field_col = if trimmed.starts_with('-') && !after_dash.is_empty() {
+                Some(content_col)
+            } else {
+                None
+            };
+            trimmed.starts_with('-')
+        } else {
+            // A line inside the current entry. The first one fixes the entry's field column;
+            // anything deeper (e.g. `store.s3.prefix`) belongs to a nested sub-block.
+            let col = *field_col.get_or_insert(content_col);
+            !trimmed.starts_with('-') && indent == col
+        };
+        if !candidate {
+            continue;
         }
         if let Some(val) = after_dash
             .strip_prefix("url_prefix:")

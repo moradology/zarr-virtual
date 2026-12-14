@@ -1,14 +1,31 @@
 # `zarr-virtual`
 
-**Read-only, sans-IO Icechunk v1/v2 and Kerchunk v1 virtual Zarr store resolver in pure Rust.** No `tokio`, no `object_store`, no AWS SDK, no Arrow, and `#![forbid(unsafe_code)]`. Builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+Read-only resolver for virtual Zarr stores in pure Rust: Icechunk repositories (on-disk spec v1 and v2) and Kerchunk v1 reference manifests. It is sans-IO: you supply a small async `Store` for byte access, and the crate turns Zarr keys into inline bytes, byte ranges or authorized external reads.
 
-Not yet published to crates.io.
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+
+- No `tokio`, `object_store`, cloud SDKs or Arrow. Dependencies: `serde_json`, `bytes`, `futures-util`, plus `base64` (Kerchunk) and `ruzstd` (Icechunk).
+- `#![forbid(unsafe_code)]`; builds for `wasm32-unknown-unknown`.
+- MSRV: Rust 1.88.
 
 ## Why it exists
 
-The official `icechunk` crate is a full transactional read/write engine that pulls in `object_store` and cloud SDK stacks. If you only need to *read* Icechunk snapshots/manifests or Kerchunk reference JSON in a browser, edge worker, or custom HTTP client, `zarr-virtual` lets you implement one small async `Store` trait (two required methods: `get` and `origin`) and resolves chunk keys to byte ranges without dragging in a storage stack.
+The official `icechunk` crate is a full transactional read/write engine built on `object_store` and cloud SDKs. If you only need to *read* Icechunk snapshots and manifests, or Kerchunk reference JSON, from a browser, an edge worker or your own HTTP client, `zarr-virtual` asks you to implement one trait with two required methods (`get` and `origin`). It does not bring a storage stack with it.
 
-Dependencies: `serde_json`, `bytes`, `futures-util`, `base64` (Kerchunk), and `ruzstd` (zstd-compressed Icechunk metadata).
+## Install
+
+The crate is not yet on crates.io. Depend on it from Git:
+
+```toml
+[dependencies]
+zarr-virtual = { git = "https://github.com/moradology/zarr-virtual" }
+```
+
+Run the bundled example (an in-memory Kerchunk store):
+
+```sh
+cargo run --example kerchunk_quickstart
+```
 
 ## Example (Kerchunk)
 
@@ -78,7 +95,7 @@ Every external target goes through one `EndpointPolicy` before any backend read:
 - Remote-origin stores (a remote backend, or a Kerchunk manifest loaded from a remote URI) never reach local targets (`file://`, bare and relative paths, unknown schemes).
 - `RemoteTargets::PublicOnly` (default) refuses loopback / private / link-local / CGNAT / metadata hosts; `RemoteTargets::Prefixes` is an allowlist matched at clean boundaries, where a match is an explicit authorization; `RemoteTargets::Unrestricted` turns the check off.
 - `LocalTargets::Forbidden` (default) refuses local targets; `AnyPath` allows traversal-free paths; `Under(roots)` confines them to filesystem roots.
-- Icechunk repositories must declare `virtual_chunk_containers`; with none declared, virtual chunks are refused unless you opt in with `UndeclaredContainers::EndpointPolicyOnly`. An explicitly empty declaration refuses everything, and a declaration the scanner cannot read is an error, not an empty allowlist.
+- Icechunk repositories must declare `virtual_chunk_containers`; with none declared, virtual chunks are refused unless you opt in with `UndeclaredContainers::EndpointPolicyOnly`. An explicitly empty declaration refuses everything, and a declaration the scanner cannot read is an error, not an empty allowlist. Only each container's own `url_prefix` counts; prefixes inside nested settings (such as a store's `prefix:`) are ignored, and duplicate keys are rejected.
 
 The crate does no I/O, so network adapters must still check *resolved* addresses (`policy::is_private_network_addr`), authorize each redirect hop (`EndpointPolicy::authorize_redirect`) or disable redirects, and should stop transfers that exceed `GetOptions::max_bytes` early.
 
@@ -97,20 +114,18 @@ MSRV: Rust 1.88.
 
 - **Read-only.** If you need commits, transactions, or writes, use the official `icechunk` crate.
 - **No chunk codecs or sharding.** This resolves and fetches raw chunk bytes and array metadata JSON; decode them with `zarrs`, `blosc-decode`, etc.
-- **Hand-written FlatBuffer parser.** Icechunk is still evolving; compressed location dictionaries and non-regular chunk grids currently return an error of kind `ErrorKind::Unsupported`.
+- **Not a full Icechunk client.** The FlatBuffer and FlexBuffers parsers are hand-written and track the published format. Compressed location dictionaries and non-regular chunk grids return `ErrorKind::Unsupported`.
+
+## Testing
+
+```sh
+cargo test --all-features
+cargo test --doc --all-features
+tests/oracle/run.sh   # differential oracle; needs `uv` and network access
+```
+
+The oracle generates fixtures with pinned reference implementations (fsspec's `ReferenceFileSystem` and the Python `icechunk` package, writing on-disk spec v1 and v2) and checks that `zarr-virtual` returns the same bytes. CI runs it on every pull request. Releases are tagged only after the oracle passes on the tagged commit.
 
 ## License
 
-[MIT](LICENSE)
-
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/zarr-virtual/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
+[MIT](LICENSE). See [NOTICE](NOTICE) for format attribution. This crate is an independent implementation of the Icechunk and Kerchunk formats and is not affiliated with their maintainers.

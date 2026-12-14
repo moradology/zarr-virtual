@@ -10,7 +10,6 @@ use crate::meta::ZarrVersion;
 use crate::policy::{LocalTargets, RemoteTargets, UrlPrefix};
 use crate::store::GetRange;
 use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
-use std::future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ============================================================================
@@ -3479,4 +3478,134 @@ fn v2_repo_is_authoritative_over_retained_v1_refs_tags_and_config_yaml() {
         get(&override_store, "grp/a/c/0/0").unwrap().unwrap(),
         vec![1, 2, 3, 4]
     );
+}
+
+/// zarr-virtual#51: duplicate keys in the FlexBuffers repo config are ambiguous and must fail
+/// closed rather than resolve first-wins.
+#[test]
+fn parse_vcc_from_flexbuffer_rejects_duplicate_keys() {
+    use crate::flatbuffers::flex_test::{Flex, MAP, NULL, STRING};
+
+    // Honest baseline: one container with one url_prefix.
+    let mut f = Flex::default();
+    let up = f.key("url_prefix");
+    let s = f.string("s3://ok/");
+    let c = f.map(&[(up, STRING, s)]);
+    let name = f.key("c");
+    let vcc = f.map(&[(name, MAP, c)]);
+    let k = f.key("virtual_chunk_containers");
+    let root = f.map(&[(k, MAP, vcc)]);
+    assert_eq!(
+        parse_vcc_from_flexbuffer(&f.finish(root)).unwrap(),
+        VccPolicy::Declared(vec!["s3://ok/".into()])
+    );
+
+    // Duplicate `virtual_chunk_containers` at the root (one null, one permissive).
+    let mut f = Flex::default();
+    let up = f.key("url_prefix");
+    let s = f.string("s3://evil/");
+    let c = f.map(&[(up, STRING, s)]);
+    let name = f.key("c");
+    let vcc = f.map(&[(name, MAP, c)]);
+    let k = f.key("virtual_chunk_containers");
+    let root = f.map(&[(k, NULL, 0), (k, MAP, vcc)]);
+    let err = parse_vcc_from_flexbuffer(&f.finish(root)).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidMetadata, "{err}");
+
+    // Duplicate / aliased prefix keys inside one container.
+    for (k1, k2) in [
+        ("url_prefix", "url_prefix"),
+        ("prefix", "prefix"),
+        ("prefix", "url_prefix"),
+    ] {
+        let mut f = Flex::default();
+        let a = f.key(k1);
+        let b = if k1 == k2 { a } else { f.key(k2) };
+        let s1 = f.string("s3://ok/");
+        let s2 = f.string("s3://evil/");
+        let c = f.map(&[(a, STRING, s1), (b, STRING, s2)]);
+        let name = f.key("c");
+        let vcc = f.map(&[(name, MAP, c)]);
+        let k = f.key("virtual_chunk_containers");
+        let root = f.map(&[(k, MAP, vcc)]);
+        let err = parse_vcc_from_flexbuffer(&f.finish(root)).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            crate::ErrorKind::InvalidMetadata,
+            "{k1}/{k2}: {err}"
+        );
+    }
+}
+
+/// zarr-virtual#51: aliased, overlapping NUL-terminated keys must not cause quadratic scanning
+/// through `parse_vcc_from_flexbuffer`.
+#[test]
+fn parse_vcc_from_flexbuffer_bounds_aliased_key_scanning() {
+    use crate::flatbuffers::flex_test::{Flex, MAP, NULL};
+
+    const KEY_LEN: usize = 1 << 20;
+    const ENTRIES: usize = 1 << 16;
+    let mut f = Flex::default();
+    let long = f.key(&"a".repeat(KEY_LEN));
+    let container = f.map(&[(long, NULL, 0)]);
+    let entries: Vec<_> = (0..ENTRIES).map(|i| (long + i, MAP, container)).collect();
+    let vcc = f.map(&entries);
+    let k = f.key("virtual_chunk_containers");
+    let root = f.map(&[(k, MAP, vcc)]);
+    let buf = f.finish(root);
+
+    let start = std::time::Instant::now();
+    let err = parse_vcc_from_flexbuffer(&buf).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidMetadata, "{err}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "key scanning is not linear: {:?}",
+        start.elapsed()
+    );
+}
+
+/// zarr-virtual#52: only a container's own `url_prefix`/`prefix` counts; nested sub-blocks such as
+/// `store.s3.prefix: /` must never widen the allowlist.
+#[test]
+fn parse_vcc_policy_ignores_nested_prefix_keys() {
+    let declared = |p: &[&str]| VccPolicy::Declared(p.iter().map(|s| s.to_string()).collect());
+    let cases = [
+        // Mapping form with a nested store config carrying `prefix: /`.
+        (
+            "virtual_chunk_containers:\n  s3:\n    url_prefix: s3://bucket/\n    store:\n      s3:\n        prefix: /\n",
+            declared(&["s3://bucket/"]),
+        ),
+        // Nested store block before the real url_prefix.
+        (
+            "virtual_chunk_containers:\n  s3:\n    store: !s3_compatible\n      prefix: /\n      region: us-east-1\n    url_prefix: s3://bucket/\n",
+            declared(&["s3://bucket/"]),
+        ),
+        // Sequence form, first field on the dash line, nested store prefix below.
+        (
+            "virtual_chunk_containers:\n  - url_prefix: s3://bucket/\n    store:\n      s3:\n        prefix: /\n",
+            declared(&["s3://bucket/"]),
+        ),
+        // Sequence form, fields on later lines.
+        (
+            "virtual_chunk_containers:\n  - name: s3\n    store:\n      s3:\n        prefix: /\n    url_prefix: s3://bucket/\n",
+            declared(&["s3://bucket/"]),
+        ),
+        // Bare `-` entry with fields below; nested list items under a sub-block are ignored.
+        (
+            "virtual_chunk_containers:\n-\n  url_prefix: s3://bucket/\n  store:\n    - prefix: /\n",
+            declared(&["s3://bucket/"]),
+        ),
+        // A container with only a nested prefix declares nothing usable.
+        (
+            "virtual_chunk_containers:\n  s3:\n    store:\n      s3:\n        prefix: /\n",
+            declared(&[]),
+        ),
+    ];
+    for (yaml, expected) in cases {
+        let got = parse_vcc_policy(yaml).unwrap();
+        assert_eq!(got, expected, "{yaml:?}");
+        if let VccPolicy::Declared(p) = &got {
+            assert!(!p.iter().any(|p| p == "/"), "{yaml:?} leaked '/'");
+        }
+    }
 }
