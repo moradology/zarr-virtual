@@ -181,12 +181,37 @@ async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
                 );
             }
         }
+        // Object-valued references: fsspec serves `json.dumps(obj)`, zarr-virtual a compact
+        // serialization, so only the JSON content is comparable (with numbers, and the bare
+        // `NaN` / `Infinity` tokens of zarr-virtual#83, kept exactly as written).
+        let json_keys: Vec<&str> = exp["json_keys"]
+            .as_array()
+            .map(|a| a.iter().map(|k| k.as_str().unwrap()).collect())
+            .unwrap_or_default();
         for c in exp["cases"].as_array().unwrap() {
             let key = c["key"].as_str().unwrap();
             let (start, end) = (c["start"].as_i64(), c["end"].as_i64());
             let len = full[key];
             let want = c["bytes"].as_str().map(str::to_owned);
             let case = format!("kerchunk/{name}/{key} [{start:?}..{end:?}]");
+            if json_keys.contains(&key) {
+                let got = read_range(&store, key, None).await;
+                let canon = |b: &[u8]| canonical_json(b).unwrap_or_else(|| "<unparseable>".into());
+                mismatch(
+                    mismatches,
+                    &case,
+                    "metadata json",
+                    canon(&unhex(
+                        want.as_deref().expect("object reference is present"),
+                    )),
+                    got.as_ref()
+                        .ok()
+                        .and_then(|o| o.as_deref())
+                        .map_or_else(|| show(&got), canon),
+                );
+                checked += 1;
+                continue;
+            }
             let range = match (start, end) {
                 (None, None) => None,
                 (Some(s), None) if s < 0 => Some(GetRange::Suffix(s.unsigned_abs())),
@@ -231,7 +256,11 @@ async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
         }
 
         // Batched reads (`get_many`, `get_ranges`) must agree with the single-read oracle.
-        let keys: Vec<&str> = full.keys().map(String::as_str).collect();
+        let keys: Vec<&str> = full
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !json_keys.contains(k))
+            .collect();
         let many = store.get_many(&keys, 4).await.unwrap();
         for (&k, got) in keys.iter().zip(many) {
             let c = exp["cases"]
@@ -290,6 +319,61 @@ async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
                 None => "<none>".into(),
             };
             mismatch(mismatches, &case, "listing", want, got);
+            checked += 1;
+        }
+
+        // Decoded metadata, against what zarr-python reads from the same documents. Non-finite
+        // floats are spelled as Zarr's strings on both sides (zarr-virtual#83).
+        let Some(want_nodes) = exp["nodes"].as_object() else {
+            continue;
+        };
+        let h = match store.open_hierarchy().await {
+            Ok(h) => h,
+            Err(e) => {
+                mismatches.push(format!("kerchunk/{name}: open_hierarchy: {e}"));
+                continue;
+            }
+        };
+        let mut want_paths: Vec<&str> = want_nodes.keys().map(String::as_str).collect();
+        want_paths.sort();
+        let got_paths: Vec<&str> = h.nodes().keys().map(String::as_str).collect();
+        mismatch(
+            mismatches,
+            &format!("kerchunk/{name}"),
+            "node paths",
+            format!("{want_paths:?}"),
+            format!("{got_paths:?}"),
+        );
+        for (path, n) in want_nodes {
+            let case = format!("kerchunk/{name}/{path:?}");
+            let (kind, attrs, fill) = match h.node(path) {
+                Some(ZarrNode::Array(a)) => ("array", Some(&a.attributes), a.fill_value.clone()),
+                Some(ZarrNode::Group(g)) => ("group", Some(&g.attributes), None),
+                _ => ("<absent>", None, None),
+            };
+            mismatch(
+                mismatches,
+                &case,
+                "kind",
+                n["kind"].as_str().unwrap().into(),
+                kind.into(),
+            );
+            mismatch(
+                mismatches,
+                &case,
+                "attributes",
+                n["attrs"].to_string(),
+                attrs.map_or("<absent>".into(), |a| serde_json::json!(a).to_string()),
+            );
+            if kind == "array" {
+                mismatch(
+                    mismatches,
+                    &case,
+                    "fill_value",
+                    n["fill_value"].to_string(),
+                    fill.unwrap_or(Value::Null).to_string(),
+                );
+            }
             checked += 1;
         }
     }

@@ -529,3 +529,157 @@ fn synthesized_v2_consolidated_zmetadata_is_cached() {
         "cached Bytes should share buffer"
     );
 }
+
+// zarr-virtual#83: zarr-python (Python's `json`) writes non-finite floats as bare tokens.
+#[test]
+fn bare_non_finite_tokens_are_accepted_decoded_and_served_verbatim() {
+    use serde_json::json;
+    // Exactly the text zarr-python 3.4.2 writes for `{"valid_range": [nan, inf, -inf]}`.
+    let zattrs = "{\n  \"valid_range\": [\n    NaN,\n    Infinity,\n    -Infinity\n  ],\n  \"s\": \"NaN\",\n  \"big\": 123456789012345678901234567890\n}";
+    // As `json.dump` writes a manifest: text references are JSON strings, object-valued
+    // references carry the bare tokens in the manifest itself.
+    let manifest = format!(
+        r#"{{"version": 1, "refs": {{
+            ".zgroup": "{{\"zarr_format\":2}}",
+            ".zattrs": {zattrs_str},
+            "t/.zarray": {{"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8", "compressor": null, "fill_value": NaN, "order": "C", "filters": null}},
+            "t/.zattrs": {{"lo": -Infinity, "hi": [Infinity, "Infinity"], "name": "-Infinity"}},
+            "t/0": "NaN"
+        }}}}"#,
+        zattrs_str = serde_json::to_string(zattrs).unwrap()
+    );
+    let ks = parse(MemoryStore::new(), "refs.json", manifest.as_bytes()).unwrap();
+
+    // Bytes are served as written (text references) or with the tokens still bare (objects).
+    assert_eq!(get(&ks, ".zattrs").unwrap().unwrap(), zattrs.as_bytes());
+    assert_eq!(
+        String::from_utf8(get(&ks, "t/.zattrs").unwrap().unwrap()).unwrap(),
+        r#"{"hi":[Infinity,"Infinity"],"lo":-Infinity,"name":"-Infinity"}"#
+    );
+    assert!(
+        String::from_utf8(get(&ks, "t/.zarray").unwrap().unwrap())
+            .unwrap()
+            .contains(r#""fill_value":NaN,"#)
+    );
+    // A chunk that happens to spell a token is data, not metadata.
+    assert_eq!(get(&ks, "t/0").unwrap().unwrap(), b"NaN");
+
+    // The typed view spells them as Zarr's strings.
+    let check = |h: &ZarrHierarchy| {
+        assert_eq!(
+            json!(h.group("").unwrap().attributes),
+            json!({"valid_range": ["NaN", "Infinity", "-Infinity"], "s": "NaN", "big": 1.2345678901234568e29})
+        );
+        let t = h.array("t").unwrap();
+        assert_eq!(
+            json!(t.attributes),
+            json!({"lo": "-Infinity", "hi": ["Infinity", "Infinity"], "name": "-Infinity"})
+        );
+        assert_eq!(t.fill_value, Some(json!("NaN")));
+    };
+    check(&run(ks.open_hierarchy()).unwrap());
+
+    // The synthesized `.zmetadata` splices the documents in as they are served.
+    let consolidated = get(&ks, ".zmetadata").unwrap().unwrap();
+    let text = String::from_utf8(consolidated.clone()).unwrap();
+    assert!(text.starts_with(r#"{"metadata":{".zattrs":{"#), "{text}");
+    assert!(
+        text.ends_with(r#"},"zarr_consolidated_format":1}"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"".zattrs":{zattrs},".zgroup":{{"zarr_format":2}},"t/.zarray":"#
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#""t/.zattrs":{"hi":[Infinity,"Infinity"],"lo":-Infinity,"name":"-Infinity"}"#
+        ),
+        "{text}"
+    );
+    let mut mem = MemoryStore::new();
+    mem.insert(".zmetadata", consolidated);
+    check(&run(ZarrHierarchy::open(&mem, &ReadLimits::default())).unwrap());
+
+    // Metadata outside the manifest goes through the same parser when the hierarchy is walked.
+    let mut mem = MemoryStore::new();
+    mem.insert("meta/zattrs.json", zattrs.as_bytes().to_vec());
+    let external =
+        br#"{"version":1,"refs":{".zgroup":"{\"zarr_format\":2}",".zattrs":["meta/zattrs.json"]}}"#;
+    let ks = KerchunkStore::builder(mem)
+        .manifest_uri("refs.json")
+        .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+        .parse(external)
+        .unwrap();
+    let h = run(ks.open_hierarchy()).unwrap();
+    assert_eq!(
+        h.group("").unwrap().attributes["valid_range"],
+        json!(["NaN", "Infinity", "-Infinity"])
+    );
+}
+
+#[test]
+fn non_finite_tokens_are_only_values_of_metadata_and_nothing_else_is_relaxed() {
+    let wrap = |refs: &str| {
+        format!(r#"{{"version":1,"refs":{{".zgroup":"{{\"zarr_format\":2}}",{refs}}}}}"#)
+    };
+    let kind = |manifest: &str| {
+        parse(MemoryStore::new(), "refs.json", manifest.as_bytes())
+            .map(|_| ())
+            .map_err(|e| e.kind())
+    };
+    assert_eq!(kind(&wrap(r#"".zattrs":{"a":NaN}"#)), Ok(()));
+    assert_eq!(
+        kind(&wrap(r#"".zattrs":"{\"a\":[NaN,-Infinity]}""#)),
+        Ok(())
+    );
+
+    for bad in [
+        // A token is never a reference, a reference part, or a template.
+        wrap(r#""a/0":NaN"#),
+        wrap(r#""a/0":Infinity"#),
+        wrap(r#""a/0":[NaN]"#),
+        wrap(r#""a/0":[NaN,0,1]"#),
+        wrap(r#""a/0":["x.bin",NaN,1]"#),
+        wrap(r#""a/0":["x.bin",0,Infinity]"#),
+        wrap(r#""a/.zattrs":NaN"#),
+        wrap(r#""a/0":{"a":NaN}"#),
+        r#"{"version":NaN,"refs":{}}"#.to_string(),
+        r#"{"version":1,"refs":NaN}"#.to_string(),
+        r#"{"version":1,"templates":{"u":NaN},"refs":{}}"#.to_string(),
+        // Anything Python's `json.loads` refuses is still refused, in the manifest ...
+        wrap(r#"".zattrs":{"a":nan}"#),
+        wrap(r#"".zattrs":{"a":+Infinity}"#),
+        wrap(r#"".zattrs":{"a":-NaN}"#),
+        wrap(r#"".zattrs":{"a":NaNfoo}"#),
+        wrap(r#"".zattrs":{"a":Infinity1}"#),
+        wrap(r#"".zattrs":{NaN:1}"#),
+        wrap(r#"".zattrs":{"a":NaN,}"#),
+        wrap(r#"".zattrs":{"a":[NaN NaN]}"#),
+        // ... and in inline metadata documents.
+        wrap(r#"".zattrs":"{\"a\":nan}""#),
+        wrap(r#"".zattrs":"{\"a\":+Infinity}""#),
+        wrap(r#"".zattrs":"{\"a\":NaNfoo}""#),
+        wrap(r#"".zattrs":"{\"a\":Infinity1}""#),
+        wrap(r#"".zattrs":"{NaN:1}""#),
+        wrap(r#"".zattrs":"{\"a\":NaN,}""#),
+        wrap(r#"".zattrs":"{\"a\":NaN} x""#),
+    ] {
+        assert_eq!(kind(&bad), Err(ErrorKind::InvalidMetadata), "{bad}");
+    }
+    // Structural members cannot be non-finite even where the JSON is accepted: such metadata
+    // parses, and is refused when the hierarchy is opened, like any other bad value.
+    for refs in [
+        r#""t/.zarray":{"zarr_format":2,"shape":[NaN],"chunks":[1],"dtype":"|u1","compressor":null}"#,
+        r#""t/.zarray":"{\"zarr_format\":NaN}""#,
+    ] {
+        let ks = parse(MemoryStore::new(), "refs.json", wrap(refs).as_bytes()).unwrap();
+        assert_eq!(
+            run(ks.open_hierarchy()).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata,
+            "{refs}"
+        );
+    }
+}

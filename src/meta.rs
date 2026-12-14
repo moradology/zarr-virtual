@@ -644,7 +644,7 @@ impl ArrayMeta {
 
     /// Parse a Zarr v3 `zarr.json` array document.
     pub fn from_v3(bytes: &[u8]) -> Result<Self, Error> {
-        Self::from_v3_value(&serde_json::from_slice(bytes)?)
+        Self::from_v3_value(&crate::json_lenient::from_slice(bytes)?)
     }
 
     /// Parse an already-decoded Zarr v3 array document.
@@ -685,8 +685,8 @@ impl ArrayMeta {
 
     /// Parse a Zarr v2 `.zarray` document with optional `.zattrs` bytes.
     pub fn from_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, Error> {
-        let zarray: Value = serde_json::from_slice(zarray)?;
-        let zattrs: Option<Value> = zattrs.map(serde_json::from_slice).transpose()?;
+        let zarray: Value = crate::json_lenient::from_slice(zarray)?;
+        let zattrs: Option<Value> = zattrs.map(crate::json_lenient::from_slice).transpose()?;
         Self::from_v2_value(&zarray, zattrs.as_ref())
     }
 

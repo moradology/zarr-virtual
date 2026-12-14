@@ -218,6 +218,39 @@ pub enum IcechunkTestChunk {
     Native(Vec<u32>, [u8; 12], u64, u64),
     /// Virtual chunk reference pointing at an external URI + byte range.
     Virtual(Vec<u32>, String, u64, u64),
+    /// Spec-v2 virtual chunk reference whose location is stored in `compressed_location`
+    /// (slot 8) as the given bytes: normally a Zstd frame compressed against the manifest's
+    /// location dictionary (see [`build_icechunk_manifest_with`]).
+    VirtualCompressed(Vec<u32>, Vec<u8>, u64, u64),
+}
+
+/// Spec-v2 manifest-level fields for [`build_icechunk_manifest_with`]. The default omits both,
+/// like every manifest without compressed locations.
+#[derive(Debug, Clone, Default)]
+pub struct IcechunkManifestExtras {
+    /// `Manifest.location_dictionary` (slot 2): a trained Zstd dictionary.
+    pub location_dictionary: Option<Vec<u8>>,
+    /// `Manifest.compression_algorithm` (slot 3); absent means the schema default `1`.
+    pub compression_algorithm: Option<u8>,
+}
+
+/// A single-segment Zstd frame holding `data` (at most 255 bytes) as one raw block. It decodes
+/// to `data` whatever dictionary is loaded; with `dictionary_id` the frame header names that
+/// dictionary, as frames written by libzstd do.
+pub fn zstd_raw_frame(data: &[u8], dictionary_id: Option<u32>) -> Vec<u8> {
+    assert!(data.len() <= 255, "zstd_raw_frame holds at most 255 bytes");
+    let len = data.len() as u8;
+    let mut out = vec![0x28, 0xB5, 0x2F, 0xFD];
+    // Frame_Header_Descriptor: Single_Segment (bit 5), Dictionary_ID_Flag 3 = 4-byte id.
+    out.push(0x20 | if dictionary_id.is_some() { 0b11 } else { 0 });
+    if let Some(id) = dictionary_id {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out.push(len); // Frame_Content_Size
+    // Block_Header: Last_Block, Block_Type 0 (raw), Block_Size.
+    out.extend_from_slice(&((u32::from(len) << 3) | 1).to_le_bytes()[..3]);
+    out.extend_from_slice(data);
+    out
 }
 
 /// Manifest reference entry for [`IcechunkArraySpec`]: `(manifest_id, chunk_index_ranges)`.
@@ -266,6 +299,15 @@ pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec
 pub fn build_icechunk_manifest(
     id: [u8; 12],
     arrays: &[([u8; 8], &[IcechunkTestChunk])],
+) -> Vec<u8> {
+    build_icechunk_manifest_with(id, arrays, &IcechunkManifestExtras::default())
+}
+
+/// [`build_icechunk_manifest`] plus the spec-v2 manifest-level `extras`.
+pub fn build_icechunk_manifest_with(
+    id: [u8; 12],
+    arrays: &[([u8; 8], &[IcechunkTestChunk])],
+    extras: &IcechunkManifestExtras,
 ) -> Vec<u8> {
     let mut fb = FbBuilder::new();
     let mut shared: Vec<(*const Vec<u8>, usize)> = Vec::new();
@@ -318,6 +360,19 @@ pub fn build_icechunk_manifest(
                             ],
                         )
                     }
+                    IcechunkTestChunk::VirtualCompressed(idx, compressed, off, len) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let cp = fb.push_bytes(compressed);
+                        fb.push_table(
+                            9,
+                            &[
+                                (0, FbField::Offset(ip)),
+                                (2, FbField::U64(*off)),
+                                (3, FbField::U64(*len)),
+                                (8, FbField::Offset(cp)),
+                            ],
+                        )
+                    }
                 })
                 .collect();
             let crefs_vec = fb.push_offset_vec(&cref_tabs);
@@ -331,10 +386,20 @@ pub fn build_icechunk_manifest(
         })
         .collect();
     let arrs_vec = fb.push_offset_vec(&arr_tabs);
-    let root = fb.push_table(
-        2,
-        &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))],
-    );
+    let dictionary = extras
+        .location_dictionary
+        .as_deref()
+        .map(|d| fb.push_bytes(d));
+    let mut fields = vec![(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))];
+    if let Some(d) = dictionary {
+        fields.push((2, FbField::Offset(d)));
+    }
+    if let Some(a) = extras.compression_algorithm {
+        fields.push((3, FbField::U8(a)));
+    }
+    // Two slots unless a spec-v2 field is present, like a manifest written before spec v2.
+    let slots = if fields.len() > 2 { 4 } else { 2 };
+    let root = fb.push_table(slots, &fields);
     wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
 }
 

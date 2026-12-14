@@ -23,6 +23,13 @@ with open(os.path.join(obj_dir, "blob.bin"), "wb") as f: f.write(BLOB)
 ENC_FILES = {"sp ace.bin": "sp ace.bin", "pct%25.bin": "pct%.bin", "p%q.bin": "p%q.bin"}
 for i, name in enumerate(ENC_FILES.values()):
     with open(os.path.join(obj_dir, name), "wb") as f: f.write(bytes([i + 1] * 8))
+# zarr-virtual#83: from 1000 virtual refs in a manifest, icechunk 2.x spec v2 stores each
+# location Zstd-compressed against a per-manifest dictionary (`ChunkRef.compressed_location`).
+MANY = 1200
+MANY_FILES = [f"many/part-{j:05d}/blob {j}.bin" for j in range(37)]  # the space gets URL-encoded
+for j, name in enumerate(MANY_FILES):
+    os.makedirs(os.path.dirname(os.path.join(obj_dir, name)), exist_ok=True)
+    with open(os.path.join(obj_dir, name), "wb") as f: f.write(bytes((i * 7 + j) % 256 for i in range(1024)))
 HUGE = 123456789012345678901234567890  # not representable as f64: must round-trip textually
 BEYOND_F64 = 10**400  # exceeds f64::MAX: serde_json::Value cannot hold it at all
 RAW_VALUE_KEY = {"$serde_json::private::RawValue": "123"}  # serde_json's raw_value marker key
@@ -59,6 +66,10 @@ v.attrs["raw_value_key"] = RAW_VALUE_KEY
 enc = g.create_array("enc", shape=(6,), chunks=(2,), dtype="u1", fill_value=0, compressors=None)
 for i, written in enumerate(ENC_FILES):
     s.store.set_virtual_ref(f"enc/c/{i}", prefix + written, offset=1, length=2)
+many = g.create_array("many", shape=(MANY,), chunks=(1,), dtype="u1", fill_value=0, compressors=None)
+for i in range(MANY):
+    s.store.set_virtual_ref(f"many/c/{i}", prefix + MANY_FILES[i % len(MANY_FILES)].replace(" ", "%20"),
+                            offset=(i * 5) % 1000, length=1)
 c1 = s.commit("first")
 repo.create_tag("v1", c1)
 
@@ -73,6 +84,16 @@ repo.create_branch("dev", c1)
 # objects); spec v2 keeps refs inside the `repo` object and accepts any name. (`p%q` is valid in
 # both, but object_store percent-encodes it on a local spec-v1 filesystem, which the oracle's
 # literal-path FsStore does not emulate.)
+# The oracle must keep exercising compressed locations: with spec v2 the manifest holding
+# `many` carries a trained Zstd dictionary; with spec v1 no manifest ever does.
+import glob, zstandard
+ZSTD_DICT_MAGIC = bytes([0x37, 0xA4, 0x30, 0xEC])
+with_dict = 0
+for path in glob.glob(os.path.join(repo_dir, "manifests", "*")):
+    with open(path, "rb") as f: raw = f.read()
+    body = zstandard.ZstdDecompressor().decompressobj().decompress(raw[39:]) if raw[38] == 1 else raw[39:]
+    with_dict += ZSTD_DICT_MAGIC in body
+assert (with_dict > 0) == (spec == 2), f"spec {spec}: {with_dict} manifests with a location dictionary"
 EXTRA_REFS = [("branch", "a..b", c1), ("tag", "a b", c2)]
 if spec == 2:
     EXTRA_REFS += [("branch", "feature/x", c2), ("tag", "rel/1.0", c1), ("tag", "p%q", c2)]
@@ -113,7 +134,7 @@ def dump(session):
                     entry["ranges"].append({"suffix": sfx, "bytes": r.to_bytes().hex()})
             res.append(entry)
         # keys that must be absent: hole chunks inside the grid
-        for k in ["temp/c/1/0", "temp/c/0/1", "sub/big/c/2", "virt/c/5", "nothing/zarr.json"]:
+        for k in ["temp/c/1/0", "temp/c/0/1", "sub/big/c/2", "virt/c/5", "nothing/zarr.json", f"many/c/{MANY}"]:
             if k not in ks:
                 assert await st.get(k, proto) is None, k
                 res.append({"key": k, "bytes": None, "ranges": []})

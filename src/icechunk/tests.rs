@@ -1,8 +1,9 @@
 use super::*;
 use crate::fixture::{
-    FbBuilder, FbField, IcechunkArraySpec as TestArraySpec, IcechunkTestChunk as TestChunk,
-    build_icechunk_manifest, build_icechunk_repo_v2,
-    build_icechunk_snapshot as build_test_snapshot, wrap_icechunk_binary,
+    FbBuilder, FbField, IcechunkArraySpec as TestArraySpec, IcechunkManifestExtras,
+    IcechunkTestChunk as TestChunk, build_icechunk_manifest, build_icechunk_manifest_with,
+    build_icechunk_repo_v2, build_icechunk_snapshot as build_test_snapshot, wrap_icechunk_binary,
+    zstd_raw_frame,
 };
 use crate::hierarchy::Discovery;
 use crate::memory::MemoryStore;
@@ -4390,4 +4391,482 @@ fn malformed_or_too_deep_user_data_is_rejected() {
             "array {shown}"
         );
     }
+}
+
+// ============================================================================
+// Spec-v2 compressed virtual chunk locations (zarr-virtual#83)
+// ============================================================================
+
+/// A manifest file exactly as `icechunk 2.4.1` wrote it (spec v2): twelve virtual refs to five
+/// `s3://zv-fixture-bucket/zarr-virtual/issue-83/year=<2000 + i % 5>/part-<i % 5:05>.nc` objects
+/// (`offset = 100 * i`, `length = 10 + i`), each location a Zstd frame compressed against the
+/// manifest's 256-byte trained dictionary. Written with
+/// `ManifestVirtualChunkLocationCompressionConfig(min_num_chunks=4, dictionary_max_size_bytes=256,
+/// dictionary_max_training_samples=64, compression_level=3)`; the defaults only differ in size
+/// (compression from 1000 refs, 16 KiB dictionary).
+const REAL_COMPRESSED_MANIFEST_HEX: &[&str] = &[
+    "494345f09fa78a4348554e4b69632d322e342e312020202020202020202020202020202002020128b52ffd60c0044511",
+    "00f699604600b1366b843b273293fd6ba60cc1e94f8034411a4a05ae0aae67c9eabb02c294f62c3e16bc6d177fc7389c",
+    "64b28388d15df7b32f6b0b53bdd5cb5e874277899b75fab14dca144e0055004500aacc722a1caa0d2b6845adb5d26de8",
+    "8d2cb4e0a8240504a7f27ac168166225c2b7c3e2651e6b4348503c94362e4e82a7ffa1a79a8b1c3c3220c080c5c0c00d",
+    "2ebfe86d7be8d2a287b1b06af06f0135ba9409edd05643a15632a7efde7b3b72142f78dfbd2805a3c8cae07da98e55ba",
+    "5c2d2f462cc9b135d38da348e3912c98d59f4d351c5831c53e98626107d1667a30020441301441d0c18b052459987135",
+    "195733123e7525733231292974acb12431b45eba191acf4bf95c29a61faa023f1e0ad37ffa477e967ffb59ced347c484",
+    "3fe769e929f954e76bc9d7d7d7180f4a3d08e74325d50c0f94ff2206a4d1157e92466092b6ce79e28322382508a037a6",
+    "f903184071981db6ba982dbf47878df54c6fbe8501909aa33acf1ff3fb4238127f809313119b9f967b37108d9e7f3455",
+    "01526247c4064ba8e14c6d8828282848f9e8f002119121f31220d35c0b321a1220615060e226be0926d8b003df58707e",
+    "4305f7059d733d77c320fca9440a282d5b40c43d9c1517d9818c5e638892a4446076fc27c16bd65a95499a246038bca1",
+    "7200b359120705135b9937ee9c558f7dca902dd0382841885ecdadf4032e869352d8eca86ae0e33510f20fe29b621dfe",
+    "c38268110978b822435ab037f5af10cc2ea552279ab41baa0a",
+];
+
+fn real_compressed_manifest() -> Vec<u8> {
+    let hex = REAL_COMPRESSED_MANIFEST_HEX.concat();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn real_location(i: u32) -> String {
+    format!(
+        "s3://zv-fixture-bucket/zarr-virtual/issue-83/year={}/part-{:05}.nc",
+        2000 + i % 5,
+        i % 5
+    )
+}
+
+/// The dictionary and the compressed location of chunk `[i]`, lifted out of the real manifest.
+fn real_dictionary_and_frames() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let (spec, decoded) =
+        unwrap_icechunk_file(&real_compressed_manifest(), FILE_TYPE_MANIFEST, 1 << 20).unwrap();
+    assert_eq!(spec, 2);
+    let root = FbTable::root(&decoded).unwrap();
+    let dictionary = root.get_bytes_vec(2).unwrap().unwrap().to_vec();
+    let arrays = root.get_table_vec_opt(1).unwrap().unwrap();
+    let mut frames = vec![Vec::new(); 12];
+    for cref in arrays[0].get_table_vec_opt(1).unwrap().unwrap() {
+        let i = cref.get_u32_vec_opt(0).unwrap().unwrap()[0] as usize;
+        assert!(cref.get_str(5).unwrap().is_none(), "plain location present");
+        frames[i] = cref.get_bytes_vec(8).unwrap().unwrap().to_vec();
+    }
+    (dictionary, frames)
+}
+
+fn virtual_parts(chunk: &DecodedChunkRef) -> (&Arc<str>, u64, u64) {
+    match chunk {
+        DecodedChunkRef::Virtual {
+            location,
+            offset,
+            length,
+            checksum: None,
+        } => (location, *offset, *length),
+        other => panic!("not a plain virtual ref: {other:?}"),
+    }
+}
+
+/// Parse a one-array manifest of `chunks` with the given spec-v2 `extras`.
+fn parse_compressed(
+    chunks: &[TestChunk],
+    extras: &IcechunkManifestExtras,
+) -> Result<HashMap<Box<[u32]>, DecodedChunkRef>, Error> {
+    let node = [7u8; 8];
+    let raw = build_icechunk_manifest_with([9u8; 12], &[(node, chunks)], extras);
+    parse_manifest_bytes(&raw, 8 << 20).map(|mut m| m.chunks.remove(&node).unwrap())
+}
+
+fn with_dictionary(dictionary: &[u8]) -> IcechunkManifestExtras {
+    IcechunkManifestExtras {
+        location_dictionary: Some(dictionary.to_vec()),
+        compression_algorithm: None,
+    }
+}
+
+/// Parse a manifest whose only chunk is the compressed location `frame`.
+fn parse_one_frame(frame: &[u8], dictionary: &[u8]) -> Result<String, Error> {
+    let chunks = [TestChunk::VirtualCompressed(vec![0], frame.to_vec(), 3, 4)];
+    let parsed = parse_compressed(&chunks, &with_dictionary(dictionary))?;
+    let (location, offset, length) = virtual_parts(&parsed[&[0u32][..]]);
+    assert_eq!((offset, length), (3, 4));
+    Ok(location.to_string())
+}
+
+/// A multi-block Zstd frame with a `window_descriptor` byte and no declared content size.
+fn zstd_windowed_frame(window_descriptor: u8, blocks: &[(u8, u32, &[u8])]) -> Vec<u8> {
+    let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, window_descriptor];
+    for (i, (block_type, size, body)) in blocks.iter().enumerate() {
+        let last = u32::from(i + 1 == blocks.len());
+        out.extend_from_slice(
+            &((size << 3) | (u32::from(*block_type) << 1) | last).to_le_bytes()[..3],
+        );
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+const BLOCK_RAW: u8 = 0;
+const BLOCK_RLE: u8 = 1;
+
+#[test]
+fn real_icechunk_2_4_1_compressed_locations_decode() {
+    let parsed = parse_manifest_bytes(&real_compressed_manifest(), 1 << 20).unwrap();
+    assert_eq!(parsed.chunks.len(), 1);
+    let chunks = parsed.chunks.values().next().unwrap();
+    assert_eq!(chunks.len(), 12);
+    for i in 0..12u32 {
+        let (location, offset, length) = virtual_parts(&chunks[&[i][..]]);
+        assert_eq!(&**location, real_location(i), "chunk {i}");
+        assert_eq!((offset, length), (100 * u64::from(i), 10 + u64::from(i)));
+    }
+    // Chunks in the same object compress to the same bytes and share one decoded string.
+    let (a, _, _) = virtual_parts(&chunks[&[1u32][..]]);
+    let (b, _, _) = virtual_parts(&chunks[&[6u32][..]]);
+    assert!(Arc::ptr_eq(a, b));
+}
+
+#[test]
+fn compressed_locations_read_through_the_store_and_obey_containers() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let (node, mid, snap) = ([3u8; 8], [4u8; 12], [5u8; 12]);
+    // Chunk 0: a real dictionary-compressed `s3://` location. Chunk 1: a `file://` location
+    // with an escaped space, which must be percent-decoded exactly like a plain one. Chunk 2:
+    // outside every declared container.
+    let chunks = [
+        TestChunk::VirtualCompressed(vec![0], frames[0].clone(), 1, 2),
+        TestChunk::VirtualCompressed(
+            vec![1],
+            zstd_raw_frame(b"file:///data/sp%20ace.bin", None),
+            0,
+            3,
+        ),
+        TestChunk::VirtualCompressed(
+            vec![2],
+            zstd_raw_frame(b"s3://other-bucket/x.nc", None),
+            0,
+            1,
+        ),
+    ];
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            b"{}",
+            &[TestArraySpec {
+                node_id: node,
+                path: "/v".into(),
+                zarr_json: br#"{"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#
+                    .to_vec(),
+                shape: vec![(3, 3)],
+                dim_names: vec![],
+                manifests: vec![(mid, vec![(0, 3)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&mid)),
+        build_icechunk_manifest_with(mid, &[(node, &chunks)], &with_dictionary(&dictionary)),
+    );
+    mem.insert(real_location(0), b"0123456789".to_vec());
+    mem.insert("file:///data/sp ace.bin", b"abcdef".to_vec());
+    mem.insert("s3://other-bucket/x.nc", b"z".to_vec());
+    let backing = recording(mem);
+    let config = "virtual_chunk_containers:\n  - url_prefix: \"s3://zv-fixture-bucket/\"\n  - url_prefix: \"file:///data/\"\n";
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .config_yaml(ConfigYaml::Bytes(config.as_bytes()))
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath)),
+    )
+    .unwrap();
+    backing.take_calls();
+
+    assert_eq!(get(&store, "v/c/0").unwrap(), Some(b"12".to_vec()));
+    assert_eq!(get(&store, "v/c/1").unwrap(), Some(b"abc".to_vec()));
+    let targets: Vec<String> = backing
+        .take_calls()
+        .iter()
+        .filter(|c| is_external(c))
+        .map(|c| c.target().to_string())
+        .collect();
+    assert_eq!(
+        targets,
+        [real_location(0), "file:///data/sp ace.bin".to_string()]
+    );
+
+    assert_eq!(
+        get(&store, "v/c/2").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert!(!backing.take_calls().iter().any(is_external));
+}
+
+#[test]
+fn compressed_location_frames_may_omit_the_dictionary_id() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let id = u32::from_le_bytes(dictionary[4..8].try_into().unwrap());
+    // The real frames name the dictionary; Zstd also accepts frames that do not.
+    assert_eq!(&frames[0][5..9], &id.to_le_bytes());
+    assert_eq!(
+        parse_one_frame(&frames[0], &dictionary).unwrap(),
+        real_location(0)
+    );
+    for named in [None, Some(id)] {
+        let frame = zstd_raw_frame(b"s3://bucket/plain.nc", named);
+        assert_eq!(
+            parse_one_frame(&frame, &dictionary).unwrap(),
+            "s3://bucket/plain.nc"
+        );
+    }
+    // Concatenated and skippable frames decode like `ZSTD_decompress`.
+    let mut multi = zstd_raw_frame(b"s3://bucket/", None);
+    multi.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]);
+    multi.extend_from_slice(&zstd_raw_frame(b"two.nc", Some(id)));
+    assert_eq!(
+        parse_one_frame(&multi, &dictionary).unwrap(),
+        "s3://bucket/two.nc"
+    );
+
+    // A frame compressed against some other dictionary is refused, not misdecoded.
+    let other = zstd_raw_frame(b"s3://bucket/plain.nc", Some(id ^ 1));
+    let err = parse_one_frame(&other, &dictionary).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
+}
+
+#[test]
+fn compressed_locations_need_a_usable_dictionary() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let chunks = [TestChunk::VirtualCompressed(
+        vec![0],
+        frames[0].clone(),
+        0,
+        1,
+    )];
+    let parse = |location_dictionary: Option<Vec<u8>>, compression_algorithm| {
+        parse_compressed(
+            &chunks,
+            &IcechunkManifestExtras {
+                location_dictionary,
+                compression_algorithm,
+            },
+        )
+        .map(|_| ())
+    };
+    let kind = |r: Result<(), Error>| r.unwrap_err().kind();
+    parse(Some(dictionary.clone()), None).unwrap();
+    parse(Some(dictionary.clone()), Some(1)).unwrap();
+    // No dictionary, or a manifest that says its locations are not compressed.
+    assert_eq!(kind(parse(None, None)), ErrorKind::InvalidMetadata);
+    assert_eq!(kind(parse(None, Some(1))), ErrorKind::InvalidMetadata);
+    assert_eq!(
+        kind(parse(Some(dictionary.clone()), Some(0))),
+        ErrorKind::InvalidMetadata
+    );
+    // A compression algorithm from some later spec.
+    assert_eq!(
+        kind(parse(Some(dictionary.clone()), Some(2))),
+        ErrorKind::Unsupported
+    );
+    // Raw-content dictionaries (no Zstd dictionary magic) are not something Icechunk writes.
+    assert_eq!(
+        kind(parse(Some(b"s3://bucket/raw-content".to_vec()), None)),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        kind(parse(Some(Vec::new()), None)),
+        ErrorKind::InvalidMetadata
+    );
+    // Oversized dictionary: refused by size before it is even parsed.
+    let mut huge = dictionary.clone();
+    huge.resize(MAX_LOCATION_DICTIONARY_BYTES + 1, b'a');
+    let err = parse(Some(huge), None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err}");
+    assert_eq!(
+        err.limit_exceeded(),
+        Some((
+            MAX_LOCATION_DICTIONARY_BYTES as u64 + 1,
+            MAX_LOCATION_DICTIONARY_BYTES as u64
+        ))
+    );
+
+    // An unused, even unusable, dictionary costs nothing: it is only built for a compressed ref.
+    let plain = [TestChunk::Virtual(vec![0], "s3://bucket/k".into(), 0, 1)];
+    for extras in [
+        with_dictionary(b"garbage"),
+        IcechunkManifestExtras {
+            location_dictionary: None,
+            compression_algorithm: Some(9),
+        },
+    ] {
+        parse_compressed(&plain, &extras).unwrap();
+    }
+
+    // A ref carrying both a plain and a compressed location is ambiguous.
+    let mut fb = FbBuilder::new();
+    let (ip, lp, cp) = (
+        fb.push_u32_vec(&[0]),
+        fb.push_str("s3://bucket/k"),
+        fb.push_bytes(&frames[0]),
+    );
+    let cref = fb.push_table(
+        9,
+        &[
+            (0, FbField::Offset(ip)),
+            (5, FbField::Offset(lp)),
+            (8, FbField::Offset(cp)),
+        ],
+    );
+    let crefs = fb.push_offset_vec(&[cref]);
+    let arr = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&[7u8; 8])), (1, FbField::Offset(crefs))],
+    );
+    let arrs = fb.push_offset_vec(&[arr]);
+    let dict = fb.push_bytes(&dictionary);
+    let root = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&[9u8; 12])),
+            (1, FbField::Offset(arrs)),
+            (2, FbField::Offset(dict)),
+        ],
+    );
+    let raw = wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root));
+    let err = parse_manifest_bytes(&raw, 1 << 20).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+    assert!(
+        err.message().contains("multiple conflicting payloads"),
+        "{err}"
+    );
+}
+
+#[test]
+fn hostile_compressed_locations_are_bounded_and_never_panic() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let kind = |frame: &[u8]| parse_one_frame(frame, &dictionary).map_err(|e| e.kind());
+
+    // Decoded length: 1024 bytes is the longest location, as in Icechunk.
+    let exact = vec![b'a'; MAX_COMPRESSED_LOCATION_BYTES];
+    let window_2k = 0x08;
+    let frame = zstd_windowed_frame(window_2k, &[(BLOCK_RAW, 1024, &exact)]);
+    assert_eq!(kind(&frame).unwrap().len(), 1024);
+    let frame = zstd_windowed_frame(
+        window_2k,
+        &[(BLOCK_RAW, 1024, &exact), (BLOCK_RAW, 1, b"a")],
+    );
+    assert_eq!(kind(&frame), Err(ErrorKind::LimitExceeded));
+    let err = parse_one_frame(&frame, &dictionary).unwrap_err();
+    assert_eq!(err.limit_exceeded(), Some((1025, 1024)));
+    // Two frames that only overflow together.
+    let mut two = zstd_windowed_frame(window_2k, &[(BLOCK_RAW, 1024, &exact)]);
+    two.extend_from_slice(&zstd_raw_frame(b"a", None));
+    assert_eq!(kind(&two), Err(ErrorKind::LimitExceeded));
+
+    // Decompression bombs: 4 bytes per 128 KiB run-length block. Cut off after the first
+    // block that pushes the output past the (128 KiB) window, long before the 2 GiB it claims.
+    let window_128k = 0x38;
+    let bomb: Vec<(u8, u32, &[u8])> = vec![(BLOCK_RLE, 128 * 1024, b"a"); 16 * 1024];
+    let started = std::time::Instant::now();
+    assert_eq!(
+        kind(&zstd_windowed_frame(window_128k, &bomb)),
+        Err(ErrorKind::LimitExceeded)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // The same within the largest accepted window (1 MiB).
+    let window_1m = 0x50;
+    assert_eq!(
+        kind(&zstd_windowed_frame(window_1m, &bomb)),
+        Err(ErrorKind::LimitExceeded)
+    );
+    // A window above the cap is refused before anything is allocated for it.
+    for window in [0x58, 0xF8] {
+        let frame = zstd_windowed_frame(window, &[(BLOCK_RAW, 1, b"a")]);
+        assert_eq!(
+            kind(&frame),
+            Err(ErrorKind::InvalidMetadata),
+            "window {window:#x}"
+        );
+    }
+
+    // Not UTF-8, not Zstd, empty frame list.
+    assert_eq!(
+        kind(&zstd_raw_frame(&[b's', 0xFF, 0xFE], None)),
+        Err(ErrorKind::InvalidMetadata)
+    );
+    assert_eq!(
+        kind(b"s3://bucket/not-compressed"),
+        Err(ErrorKind::InvalidMetadata)
+    );
+    assert_eq!(
+        kind(&[0x28, 0xB5, 0x2F, 0xFD]),
+        Err(ErrorKind::InvalidMetadata)
+    );
+    assert_eq!(
+        kind(&[0x50, 0x2A, 0x4D, 0x18, 0xFF, 0xFF, 0xFF, 0xFF]),
+        Err(ErrorKind::InvalidMetadata)
+    );
+    assert_eq!(kind(b"").unwrap(), "");
+
+    // Every truncation and every single-byte corruption of a real frame, and of the real
+    // dictionary: an error or some other string, never a panic and never an oversized string.
+    let real = &frames[0];
+    for cut in 0..real.len() {
+        assert_eq!(kind(&real[..cut]).is_ok(), cut == 0, "frame cut at {cut}");
+    }
+    for i in 0..real.len() {
+        for flip in [0x01, 0x10, 0x80, 0xFF] {
+            let mut bad = real.clone();
+            bad[i] ^= flip;
+            if let Ok(location) = kind(&bad) {
+                assert!(location.len() <= MAX_COMPRESSED_LOCATION_BYTES);
+            }
+        }
+    }
+    for cut in 0..dictionary.len() {
+        if let Ok(location) = parse_one_frame(real, &dictionary[..cut]) {
+            assert!(
+                location.len() <= MAX_COMPRESSED_LOCATION_BYTES,
+                "dictionary cut at {cut}"
+            );
+        }
+    }
+    for i in 0..dictionary.len() {
+        let mut bad = dictionary.clone();
+        bad[i] ^= 0xFF;
+        if let Ok(location) = parse_one_frame(real, &bad) {
+            assert!(
+                location.len() <= MAX_COMPRESSED_LOCATION_BYTES,
+                "dictionary byte {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compressed_location_decoding_work_is_budgeted() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let mut decoder = LocationDecoder::new(&dictionary, 1).unwrap();
+    assert_eq!(
+        decoder.work_left,
+        LOCATION_DICTIONARY_WORK_PER_MANIFEST_BYTE
+    );
+    // Budget for exactly three primings of the 256-byte dictionary.
+    assert_eq!(dictionary.len(), 256);
+    (decoder.work_left, decoder.work_cap) = (3 * 256, 3 * 256);
+    // Twelve refs, five distinct: repeats are served from the cache and cost nothing.
+    for round in 0..3 {
+        for i in [0usize, 5, 10, 1, 6, 11, 2, 7] {
+            let location = decoder.decode(&frames[i]).unwrap();
+            assert_eq!(&*location, real_location(i as u32), "round {round}");
+        }
+    }
+    let err = decoder.decode(&frames[3]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err}");
+    assert!(err.message().contains("decoding work"), "{err}");
+    // Already-decoded locations still resolve.
+    assert_eq!(&*decoder.decode(&frames[0]).unwrap(), real_location(0));
+
+    // The budget scales with `ReadLimits::max_manifest_bytes`, and saturates.
+    let roomy = LocationDecoder::new(&dictionary, usize::MAX).unwrap();
+    assert_eq!(roomy.work_left, u64::MAX);
 }

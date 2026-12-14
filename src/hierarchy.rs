@@ -65,7 +65,7 @@ fn validate_v2_group_value(v: &Value) -> Result<(), Error> {
 }
 
 fn validate_v2_group(raw: &[u8]) -> Result<(), Error> {
-    let v: Value = serde_json::from_slice(raw)?;
+    let v: Value = crate::json_lenient::from_slice(raw)?;
     validate_v2_group_value(&v)
 }
 
@@ -248,7 +248,7 @@ impl ZarrHierarchy {
     /// [`ReadLimits::max_hierarchy_metadata_bytes`].
     pub async fn open<S: Store + ?Sized>(store: &S, limits: &ReadLimits) -> Result<Self, Error> {
         if let Some(raw) = fetch(store, "zarr.json", limits).await? {
-            let root: Value = serde_json::from_slice(&raw)?;
+            let root: Value = crate::json_lenient::from_slice(&raw)?;
             return Self::open_v3(store, &root, raw.len(), limits).await;
         }
         if let Some(raw) = fetch(store, ".zmetadata", limits).await? {
@@ -271,7 +271,7 @@ impl ZarrHierarchy {
                 validate_v2_group(&raw)?;
                 let attrs = match &zattrs {
                     Some(bytes) => {
-                        let v: Value = serde_json::from_slice(bytes)?;
+                        let v: Value = crate::json_lenient::from_slice(bytes)?;
                         parse_v2_zattrs(Some(&v))?
                     }
                     None => BTreeMap::new(),
@@ -300,7 +300,7 @@ impl ZarrHierarchy {
 
     /// A consolidated v2 hierarchy from `.zmetadata` bytes.
     fn open_v2_consolidated(raw: &[u8], limits: &ReadLimits) -> Result<Self, Error> {
-        let cons: Value = serde_json::from_slice(raw)?;
+        let cons: Value = crate::json_lenient::from_slice(raw)?;
         let obj = cons
             .as_object()
             .ok_or_else(|| Error::invalid_metadata(".zmetadata must be a JSON object"))?;
@@ -637,7 +637,7 @@ async fn walk_group<S: Store + ?Sized>(
                     };
                     let mut is_group = false;
                     let admitted = acc.admit_with(child_path.clone(), raw.len(), || {
-                        let val: Value = serde_json::from_slice(&raw)?;
+                        let val: Value = crate::json_lenient::from_slice(&raw)?;
                         let node = parse_v3_node(&val, &child_path)?;
                         is_group = matches!(node, ZarrNode::Group(_));
                         Ok(node)
@@ -673,7 +673,7 @@ async fn walk_group<S: Store + ?Sized>(
                             validate_v2_group(raw)?;
                             let attributes = match &zattrs {
                                 Some(b) => {
-                                    let v: Value = serde_json::from_slice(b)?;
+                                    let v: Value = crate::json_lenient::from_slice(b)?;
                                     parse_v2_zattrs(Some(&v))?
                                 }
                                 None => BTreeMap::new(),
@@ -1166,5 +1166,123 @@ mod tests {
             open(&v3_walk_missing).unwrap_err().kind(),
             ErrorKind::InvalidMetadata
         );
+    }
+
+    // zarr-virtual#83: bare `NaN` / `Infinity` / `-Infinity`, as zarr-python writes them.
+    #[test]
+    fn non_finite_attribute_tokens_open_in_every_layout() {
+        use serde_json::json;
+        let attrs = "{\n  \"valid_range\": [\n    NaN,\n    Infinity,\n    -Infinity\n  ],\n  \"s\": \"NaN\"\n}";
+        let want = json!({"valid_range": ["NaN", "Infinity", "-Infinity"], "s": "NaN"});
+        let v2_array = r#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<f8","compressor":null,"fill_value":"NaN","order":"C","filters":null}"#;
+        let v3_array = format!(
+            r#"{{"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2]}}}},"chunk_key_encoding":{{"name":"default"}},"fill_value":"NaN","codecs":[{{"name":"bytes"}}],"attributes":{attrs}}}"#
+        );
+        let check = |h: &ZarrHierarchy| {
+            assert_eq!(json!(h.group("").unwrap().attributes), want);
+            assert_eq!(json!(h.group("g").unwrap().attributes), want);
+            let t = h.array("g/t").unwrap();
+            assert_eq!(json!(t.attributes), want);
+            assert_eq!(t.fill_value, Some(json!("NaN")));
+        };
+
+        // v2, walked.
+        let mut v2 = MemoryStore::new();
+        for dir in ["", "g/"] {
+            v2.insert(format!("{dir}.zgroup"), br#"{"zarr_format":2}"#.to_vec());
+            v2.insert(format!("{dir}.zattrs"), attrs.as_bytes().to_vec());
+        }
+        v2.insert("g/t/.zarray", v2_array.as_bytes().to_vec());
+        v2.insert("g/t/.zattrs", attrs.as_bytes().to_vec());
+        check(&open(&v2).unwrap());
+
+        // v2, consolidated: the whole `.zmetadata` document holds the tokens.
+        let mut cons = MemoryStore::new();
+        cons.insert(
+            ".zmetadata",
+            format!(
+                r#"{{"metadata":{{".zgroup":{{"zarr_format":2}},".zattrs":{attrs},"g/.zgroup":{{"zarr_format":2}},"g/.zattrs":{attrs},"g/t/.zarray":{v2_array},"g/t/.zattrs":{attrs}}},"zarr_consolidated_format":1}}"#
+            )
+            .into_bytes(),
+        );
+        check(&open(&cons).unwrap());
+
+        // v3, walked, and v3 with inline consolidated metadata.
+        let v3_group = format!(r#"{{"zarr_format":3,"node_type":"group","attributes":{attrs}}}"#);
+        let mut v3 = MemoryStore::new();
+        v3.insert("zarr.json", v3_group.clone().into_bytes());
+        v3.insert("g/zarr.json", v3_group.clone().into_bytes());
+        v3.insert("g/t/zarr.json", v3_array.clone().into_bytes());
+        check(&open(&v3).unwrap());
+        let mut v3_cons = MemoryStore::new();
+        v3_cons.insert(
+            "zarr.json",
+            format!(
+                r#"{{"attributes":{attrs},"zarr_format":3,"consolidated_metadata":{{"kind":"inline","must_understand":false,"metadata":{{"g":{v3_group},"g/t":{v3_array}}}}},"node_type":"group"}}"#
+            )
+            .into_bytes(),
+        );
+        check(&open(&v3_cons).unwrap());
+
+        // The public parsers too.
+        let a = ArrayMeta::from_v3(v3_array.as_bytes()).unwrap();
+        assert_eq!(json!(a.attributes), want);
+        let a = ArrayMeta::from_v2(v2_array.as_bytes(), Some(attrs.as_bytes())).unwrap();
+        assert_eq!(json!(a.attributes), want);
+        let bare_fill = v2_array.replace(r#""fill_value":"NaN""#, r#""fill_value":-Infinity"#);
+        let a = ArrayMeta::from_v2(bare_fill.as_bytes(), None).unwrap();
+        assert_eq!(a.fill_value, Some(json!("-Infinity")));
+    }
+
+    #[test]
+    fn near_miss_non_finite_tokens_are_still_invalid_metadata() {
+        for bad in [
+            r#"{"a":nan}"#,
+            r#"{"a":NaNfoo}"#,
+            r#"{"a":Infinity1}"#,
+            r#"{"a":+Infinity}"#,
+            r#"{"a":-NaN}"#,
+            r#"{"a":inf}"#,
+            r#"{NaN:1}"#,
+            r#"{"a":NaN,}"#,
+            r#"{"a":[NaN Infinity]}"#,
+            r#"{"a":NaN} trailing"#,
+        ] {
+            let mut v2 = MemoryStore::new();
+            v2.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
+            v2.insert(".zattrs", bad.as_bytes().to_vec());
+            assert_eq!(
+                open(&v2).unwrap_err().kind(),
+                ErrorKind::InvalidMetadata,
+                "v2 {bad}"
+            );
+
+            let mut v3 = MemoryStore::new();
+            v3.insert(
+                "zarr.json",
+                format!(r#"{{"zarr_format":3,"node_type":"group","attributes":{bad}}}"#)
+                    .into_bytes(),
+            );
+            assert_eq!(
+                open(&v3).unwrap_err().kind(),
+                ErrorKind::InvalidMetadata,
+                "v3 {bad}"
+            );
+            assert!(ArrayMeta::from_v2(bad.as_bytes(), None).is_err(), "{bad}");
+        }
+        // A token is a value like any other: it cannot stand in for structure.
+        for bad in [
+            r#"{"zarr_format":NaN}"#,
+            r#"NaN"#,
+            r#"{"zarr_format":2,"shape":[Infinity],"chunks":[1],"dtype":"|u1","compressor":null}"#,
+        ] {
+            let mut v2 = MemoryStore::new();
+            v2.insert(".zarray", bad.as_bytes().to_vec());
+            assert_eq!(
+                open(&v2).unwrap_err().kind(),
+                ErrorKind::InvalidMetadata,
+                "{bad}"
+            );
+        }
     }
 }
