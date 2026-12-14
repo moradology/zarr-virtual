@@ -8,8 +8,8 @@
 //! byte-range references, `templates` expansion (`{{name}}`), and relative target URIs resolved
 //! against the manifest location.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap as KerchunkMap;
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +17,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde_json::Value;
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::hierarchy::{ZarrHierarchy, unsupported_version};
 use crate::limits::ReadLimits;
 use crate::meta::ZarrVersion;
@@ -63,7 +63,6 @@ enum MetaMode {
 pub struct KerchunkStore<S> {
     inner: S,
     refs: KerchunkMap<String, ChunkLocation>,
-    dirs: KerchunkMap<String, Vec<String>>,
     meta: MetaMode,
     unique_external_uris: usize,
     manifest_origin: Origin,
@@ -198,6 +197,28 @@ impl<S: Store> KerchunkBuilder<S> {
             }
         }
 
+        if let Some(gen_val) = obj.get("gen")
+            && !gen_val.is_null()
+        {
+            match gen_val.as_array() {
+                Some(arr) if arr.is_empty() => {}
+                Some(arr) => {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "Kerchunk v1 \"gen\" references ({} entries) are not supported",
+                            arr.len()
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(Error::invalid_metadata(format!(
+                        "Kerchunk manifest \"gen\" must be a JSON array, got {gen_val}"
+                    )));
+                }
+            }
+        }
+
         let refs_obj = obj
             .get("refs")
             .and_then(Value::as_object)
@@ -206,7 +227,6 @@ impl<S: Store> KerchunkBuilder<S> {
         let mut uri_interner: KerchunkMap<String, Arc<str>> = KerchunkMap::default();
         let mut refs: KerchunkMap<String, ChunkLocation> =
             KerchunkMap::with_capacity_and_hasher(refs_obj.len(), Default::default());
-        let mut dir_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut v2_inline: Vec<(String, Value)> = Vec::new();
         let mut external_meta = false;
         let mut v3_root = false;
@@ -214,11 +234,6 @@ impl<S: Store> KerchunkBuilder<S> {
             per_target: limits.max_kerchunk_target_uri_bytes(),
             remaining: limits.max_kerchunk_expanded_bytes(),
             cap: limits.max_kerchunk_expanded_bytes(),
-        };
-
-        let mut dir_budget = DirBudget {
-            used: 0,
-            cap: limits.max_kerchunk_manifest_bytes(),
         };
 
         for (raw_key, raw_val) in refs_obj {
@@ -243,7 +258,6 @@ impl<S: Store> KerchunkBuilder<S> {
             )?;
 
             if is_metadata_key(&key) {
-                record_dir_ancestors(&key, &mut dir_sets, &mut dir_budget)?;
                 let name = key.rsplit('/').next().unwrap_or(&key);
                 match (&loc, name) {
                     (ChunkLocation::Inline(bytes), ".zgroup" | ".zarray" | ".zattrs") => {
@@ -272,15 +286,10 @@ impl<S: Store> KerchunkBuilder<S> {
                 consolidated: OnceLock::new(),
             }
         };
-        let dirs = dir_sets
-            .into_iter()
-            .map(|(dir, set)| (dir, set.into_iter().collect()))
-            .collect();
 
         Ok(KerchunkStore {
             inner,
             refs,
-            dirs,
             meta,
             unique_external_uris: uri_interner.len(),
             manifest_origin: if is_remote_uri(&manifest_uri) {
@@ -346,6 +355,8 @@ impl<S: Store> KerchunkStore<S> {
         {
             return ZarrHierarchy::from_v2_meta_entries(
                 entries.iter().map(|(k, v)| (k.as_str(), v)),
+                0,
+                &self.limits,
             );
         }
         ZarrHierarchy::open(self, &self.limits).await
@@ -455,17 +466,33 @@ impl<S: Store> Store for KerchunkStore<S> {
         get_many_via(self, keys, concurrency)
     }
 
-    /// Children of `prefix` among the manifest's metadata keys. A manifest is a complete listing,
-    /// so an unknown prefix is empty rather than unlistable.
+    /// Immediate leaf objects and sub-directories under `prefix`, sorted.
+    ///
+    /// Reflects all keys present in the manifest's `refs` (metadata and chunks), matching
+    /// `fsspec`'s `ReferenceFileSystem.ls`. Computed on demand from `refs` without eagerly
+    /// materializing a directory index at parse time. A manifest is a complete listing, so an
+    /// unknown prefix is empty rather than unlistable.
     fn list_dir<'a>(
         &'a self,
         prefix: &'a str,
     ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
-        let entries = self
-            .dirs
-            .get(prefix.trim_matches('/'))
-            .cloned()
-            .unwrap_or_default();
+        let norm = prefix.trim_matches('/');
+        let mut names = BTreeSet::new();
+        for key in self.refs.keys() {
+            let rest = if norm.is_empty() {
+                key.as_str()
+            } else if let Some(r) = key.strip_prefix(norm).and_then(|s| s.strip_prefix('/')) {
+                r
+            } else {
+                continue;
+            };
+            if let Some(first) = rest.split('/').next()
+                && !first.is_empty()
+            {
+                names.insert(first.to_string());
+            }
+        }
+        let entries: Vec<String> = names.into_iter().collect();
         future::ready(Ok(Some(entries)))
     }
 
@@ -503,55 +530,6 @@ fn is_metadata_key(key: &str) -> bool {
         || key.ends_with("/.zattrs")
         || key.ends_with("/.zmetadata")
         || key.ends_with("/zarr.json")
-}
-
-/// Bytes retained by the directory index for one parent path or child name.
-struct DirBudget {
-    used: usize,
-    cap: usize,
-}
-
-impl DirBudget {
-    /// Charge `bytes` before they are allocated.
-    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.used = self.used.saturating_add(bytes);
-        if self.used > self.cap {
-            return Err(Error::limit(
-                "Kerchunk directory index bytes",
-                self.used as u64,
-                self.cap as u64,
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn record_dir_ancestors(
-    key: &str,
-    dirs: &mut BTreeMap<String, BTreeSet<String>>,
-    budget: &mut DirBudget,
-) -> Result<(), Error> {
-    let mut parent = String::new();
-    for part in key.split('/').filter(|p| !p.is_empty()) {
-        match dirs.get_mut(&parent) {
-            Some(children) => {
-                if !children.contains(part) {
-                    budget.charge(part.len())?;
-                    children.insert(part.to_string());
-                }
-            }
-            None => {
-                // The retained parent key and first child are charged before they are cloned.
-                budget.charge(parent.len() + part.len())?;
-                dirs.insert(parent.clone(), BTreeSet::from([part.to_string()]));
-            }
-        }
-        if !parent.is_empty() {
-            parent.push('/');
-        }
-        parent.push_str(part);
-    }
-    Ok(())
 }
 
 fn parse_ref_entry(

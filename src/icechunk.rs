@@ -17,7 +17,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::future::{self, Future};
+use std::future::Future;
 use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -506,6 +506,19 @@ impl ManifestRefEntry {
             .zip(coords.iter())
             .all(|(&(from, to), &c)| c >= from && c < to)
     }
+
+    fn may_contain_prefix(&self, prefix_coords: &[u32]) -> bool {
+        if self.extents.is_empty() {
+            return true;
+        }
+        if prefix_coords.len() > self.extents.len() {
+            return false;
+        }
+        self.extents
+            .iter()
+            .zip(prefix_coords.iter())
+            .all(|(&(from, to), &c)| c >= from && c < to)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -592,6 +605,51 @@ fn parse_chunk_suffix(suffix: &str, encoding: ChunkKeyEncoding, ndim: usize) -> 
     (coords.as_slice().len() == ndim).then_some(coords)
 }
 
+fn format_chunk_suffix(coords: &[u32], encoding: ChunkKeyEncoding) -> String {
+    match encoding {
+        ChunkKeyEncoding::Default { separator } => {
+            if coords.is_empty() {
+                "c".to_string()
+            } else {
+                let mut out = String::from("c");
+                for c in coords {
+                    out.push(separator);
+                    out.push_str(&c.to_string());
+                }
+                out
+            }
+        }
+        ChunkKeyEncoding::V2 { separator } => {
+            if coords.is_empty() {
+                "0".to_string()
+            } else {
+                let mut out = String::new();
+                for (i, c) in coords.iter().enumerate() {
+                    if i > 0 {
+                        out.push(separator);
+                    }
+                    out.push_str(&c.to_string());
+                }
+                out
+            }
+        }
+    }
+}
+
+fn parse_coord_prefix(path: &str) -> Option<Vec<u32>> {
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut coords = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        coords.push(seg.parse::<u32>().ok()?);
+    }
+    Some(coords)
+}
+
 /// One node of a snapshot: its synthesized `zarr.json` and what it is.
 #[derive(Debug)]
 struct SnapshotNode {
@@ -620,8 +678,7 @@ type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
 fn synthesize_array_meta(
     user_data: &[u8],
     shape: &[u64],
-    chunk_counts: &[u32],
-    dim_names: Option<Vec<String>>,
+    dim_names: Option<Vec<Option<String>>>,
 ) -> Result<(ArrayMeta, Value), Error> {
     let mut val: Value = if user_data.is_empty() {
         serde_json::json!({})
@@ -637,26 +694,19 @@ fn synthesize_array_meta(
     if !obj.contains_key("node_type") {
         obj.insert("node_type".into(), serde_json::json!("array"));
     }
-    if !obj.contains_key("shape") && !shape.is_empty() {
+    if !obj.contains_key("shape") {
         obj.insert("shape".into(), serde_json::json!(shape));
     }
-    if !obj.contains_key("chunk_grid") && !shape.is_empty() && shape.len() == chunk_counts.len() {
-        let cshape: Vec<u64> = shape
-            .iter()
-            .zip(chunk_counts.iter())
-            .map(|(&s, &nc)| {
-                if nc == 0 {
-                    s.max(1)
-                } else {
-                    s.div_ceil(u64::from(nc)).max(1)
-                }
-            })
-            .collect();
+    let is_scalar = obj
+        .get("shape")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !obj.contains_key("chunk_grid") && is_scalar {
         obj.insert(
             "chunk_grid".into(),
             serde_json::json!({
                 "name": "regular",
-                "configuration": { "chunk_shape": cshape }
+                "configuration": { "chunk_shape": [] }
             }),
         );
     }
@@ -755,17 +805,14 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     .get_table(4)?
                     .ok_or_else(|| fb_err("Array node missing node_data"))?;
                 let mut shape = Vec::new();
-                let mut chunk_counts = Vec::new();
                 let shape_v2 = arr_tab.get_table_vec(3)?;
                 if !shape_v2.is_empty() {
                     for ds in shape_v2 {
                         shape.push(ds.get_u64(0, 0)?);
-                        chunk_counts.push(ds.get_u32(1, 0)?);
                     }
                 } else {
                     for s_bytes in arr_tab.get_struct_vec_slice(0, 16)? {
                         shape.push(read_u64_le(s_bytes, 0)?);
-                        chunk_counts.push(read_u32_le(s_bytes, 8)?);
                     }
                 }
                 let dim_names_tabs = arr_tab.get_table_vec(1)?;
@@ -774,7 +821,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 } else {
                     let mut names = Vec::with_capacity(dim_names_tabs.len());
                     for dn in dim_names_tabs {
-                        names.push(dn.get_str(0)?.unwrap_or("").to_string());
+                        names.push(dn.get_str(0)?.map(str::to_string));
                     }
                     Some(names)
                 };
@@ -794,8 +841,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     });
                 }
 
-                let (meta, doc) =
-                    synthesize_array_meta(user_data, &shape, &chunk_counts, dim_names)?;
+                let (meta, doc) = synthesize_array_meta(user_data, &shape, dim_names)?;
                 SnapshotNode {
                     zarr_json: Bytes::from(serde_json::to_vec(&doc)?),
                     data: NodeData::Array {
@@ -1239,6 +1285,16 @@ enum ConfigSource {
     Absent,
 }
 
+#[derive(Debug)]
+enum RepoProbe {
+    /// `repo` was fetched and exists (authoritative Icechunk v2 repository).
+    V2(Bytes),
+    /// `repo` was probed and does not exist (legacy Icechunk v1 repository).
+    V1,
+    /// `repo` has not been probed yet (e.g. `IcechunkRef::Snapshot` resolved directly).
+    Unprobed,
+}
+
 /// Configures and opens an [`IcechunkStore`]; see [`IcechunkStore::builder`].
 pub struct IcechunkBuilder<S> {
     backing: S,
@@ -1313,12 +1369,24 @@ impl<S: Store> IcechunkBuilder<S> {
             policy,
             limits,
         } = self;
-        let (snapshot_id, repo_raw) =
+        let (snapshot_id, repo_probe) =
             IcechunkStore::resolve_with_repo(&backing, &version, &limits).await?;
         let max = limits.max_manifest_bytes();
         let vcc = match config_yaml {
             ConfigSource::Fetch => {
-                if let Some(bytes) =
+                // Probe v2 `repo` first. When a v2 `repo` object exists, its embedded
+                // RepositoryConfig (slot 9) is authoritative over any retained legacy v1
+                // `config.yaml` (never fall back to `config.yaml` in a v2 repository).
+                let v2_repo = match repo_probe {
+                    RepoProbe::V2(raw) => Some(raw),
+                    RepoProbe::V1 => None,
+                    RepoProbe::Unprobed => {
+                        get_bounded(&backing, "repo", max_raw_object_bytes(max)).await?
+                    }
+                };
+                if let Some(raw) = v2_repo {
+                    parse_repo_info_vcc(&raw, max).map_err(|e| e.or_key("repo"))?
+                } else if let Some(bytes) =
                     get_bounded(&backing, "config.yaml", MAX_CONFIG_YAML_BYTES).await?
                 {
                     let text = std::str::from_utf8(&bytes).map_err(|_| {
@@ -1326,19 +1394,7 @@ impl<S: Store> IcechunkBuilder<S> {
                     })?;
                     parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
                 } else {
-                    // Icechunk v2 embeds RepositoryConfig (including virtual_chunk_containers)
-                    // as a FlexBuffers blob in slot 9 of the `repo` FlatBuffer instead of writing
-                    // `config.yaml`.
-                    let raw = match repo_raw {
-                        Some(raw) => Some(raw),
-                        None => get_bounded(&backing, "repo", max_raw_object_bytes(max)).await?,
-                    };
-                    match raw {
-                        Some(raw) => {
-                            parse_repo_info_vcc(&raw, max).map_err(|e| e.or_key("repo"))?
-                        }
-                        None => VccPolicy::Undeclared,
-                    }
+                    VccPolicy::Undeclared
                 }
             }
             ConfigSource::Bytes(bytes) => {
@@ -1479,9 +1535,11 @@ impl<S: Store> IcechunkStore<S> {
 
     /// Resolve `version` to a snapshot id without opening the snapshot.
     ///
-    /// Branches read `refs/branch.<name>/ref.json`, then the first sequence file found with
-    /// [`Store::list_dir`], then a v2 `repo` object. Tags read `refs/tag.<name>/ref.json` (a
-    /// deletion marker makes them [`ErrorKind::NotFound`]), then the `repo` object.
+    /// Probes a v2 `repo` object first; when present, it is authoritative for branches and tags
+    /// (missing refs return [`ErrorKind::NotFound`] without falling back to legacy v1 files).
+    /// When `repo` is absent, falls back to legacy v1 `refs/branch.<name>/ref.json` (or the first
+    /// sequence file found with [`Store::list_dir`]) and `refs/tag.<name>/ref.json` (where a
+    /// deletion marker makes the tag [`ErrorKind::NotFound`]).
     pub async fn resolve(
         backing: &S,
         version: &IcechunkRef,
@@ -1496,23 +1554,31 @@ impl<S: Store> IcechunkStore<S> {
         backing: &S,
         version: &IcechunkRef,
         limits: &ReadLimits,
-    ) -> Result<(SnapshotId, Option<Bytes>), Error> {
+    ) -> Result<(SnapshotId, RepoProbe), Error> {
+        if let IcechunkRef::Snapshot(id) = version {
+            return Ok((id.clone(), RepoProbe::Unprobed));
+        }
+
         let max = limits.max_manifest_bytes();
         let raw_cap = max_raw_object_bytes(max);
-        let from_repo = || async {
-            let res: Result<Option<(SnapshotId, Option<Bytes>)>, Error> =
-                match get_bounded(backing, "repo", raw_cap).await? {
-                    Some(raw) => {
-                        let id = parse_repo_info_ref(&raw, version, max)
-                            .map_err(|e| e.or_key("repo"))?;
-                        Ok(id.map(|s| (s, Some(raw))))
-                    }
-                    None => Ok(None),
-                };
-            res
-        };
+        // Probe authoritative Icechunk v2 `repo` first. If present, never fall back to legacy
+        // v1 `refs/` files.
+        if let Some(raw) = get_bounded(backing, "repo", raw_cap).await? {
+            let id = parse_repo_info_ref(&raw, version, max)
+                .map_err(|e| e.or_key("repo"))?
+                .ok_or_else(|| {
+                    let key = match version {
+                        IcechunkRef::Branch(name) => format!("refs/branch.{name}"),
+                        IcechunkRef::Tag(name) => format!("refs/tag.{name}"),
+                        IcechunkRef::Snapshot(_) => "repo".to_string(),
+                    };
+                    Error::not_found(key)
+                })?;
+            return Ok((id, RepoProbe::V2(raw)));
+        }
+
         match version {
-            IcechunkRef::Snapshot(id) => Ok((id.clone(), None)),
+            IcechunkRef::Snapshot(id) => Ok((id.clone(), RepoProbe::V1)),
             IcechunkRef::Tag(name) => {
                 let deleted = format!("refs/tag.{name}/ref.json.deleted");
                 if get_bounded(backing, &deleted, MAX_REF_JSON_BYTES)
@@ -1522,15 +1588,15 @@ impl<S: Store> IcechunkStore<S> {
                     return Err(Error::not_found(format!("refs/tag.{name}")));
                 }
                 let key = format!("refs/tag.{name}/ref.json");
-                if let Some(bytes) = get_bounded(backing, &key, MAX_REF_JSON_BYTES).await? {
-                    return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
-                }
-                from_repo().await?.ok_or_else(|| Error::not_found(key))
+                let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
+                    .await?
+                    .ok_or_else(|| Error::not_found(&key))?;
+                Ok((parse_ref_json_snapshot(&bytes, &key)?, RepoProbe::V1))
             }
             IcechunkRef::Branch(name) => {
                 let ref_json = format!("refs/branch.{name}/ref.json");
                 if let Some(bytes) = get_bounded(backing, &ref_json, MAX_REF_JSON_BYTES).await? {
-                    return Ok((parse_ref_json_snapshot(&bytes, &ref_json)?, None));
+                    return Ok((parse_ref_json_snapshot(&bytes, &ref_json)?, RepoProbe::V1));
                 }
                 let dir = format!("refs/branch.{name}");
                 let listing = match backing.list_dir(&dir).await {
@@ -1549,16 +1615,14 @@ impl<S: Store> IcechunkStore<S> {
                             let bytes = get_bounded(backing, &key, MAX_REF_JSON_BYTES)
                                 .await?
                                 .ok_or_else(|| Error::not_found(&key))?;
-                            return Ok((parse_ref_json_snapshot(&bytes, &key)?, None));
+                            return Ok((parse_ref_json_snapshot(&bytes, &key)?, RepoProbe::V1));
                         }
-                        from_repo().await?.ok_or_else(|| Error::not_found(dir))
+                        Err(Error::not_found(dir))
                     }
-                    None => from_repo().await?.ok_or_else(|| {
-                        Error::unsupported(format!(
-                            "cannot resolve Icechunk branch {name:?}: the store cannot list refs/ and the repository has no v2 repo object; open an explicit snapshot or tag instead"
-                        ))
-                        .with_key(dir)
-                    }),
+                    None => Err(Error::unsupported(format!(
+                        "cannot resolve Icechunk branch {name:?}: the store cannot list refs/ and the repository has no v2 repo object; open an explicit snapshot or tag instead"
+                    ))
+                    .with_key(dir)),
                 }
             }
         }
@@ -1608,6 +1672,147 @@ impl<S: Store> IcechunkStore<S> {
             return Some((path.as_str(), node, coords));
         }
         None
+    }
+
+    fn array_prefix_for<'a>(&'a self, norm: &'a str) -> Option<(&'a SnapshotNode, &'a str)> {
+        if let Some(node) = self.nodes.get(norm)
+            && matches!(node.data, NodeData::Array { .. })
+        {
+            return Some((node, ""));
+        }
+        for (idx, _) in norm.rmatch_indices('/') {
+            let array_path = &norm[..idx];
+            if let Some(node) = self.nodes.get(array_path)
+                && matches!(node.data, NodeData::Array { .. })
+            {
+                return Some((node, &norm[idx + 1..]));
+            }
+        }
+        if !norm.is_empty()
+            && let Some(node) = self.nodes.get("")
+            && matches!(node.data, NodeData::Array { .. })
+        {
+            return Some((node, norm));
+        }
+        None
+    }
+
+    async fn list_array_chunks(
+        &self,
+        node: &SnapshotNode,
+        rel_subpath: &str,
+        names: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let NodeData::Array {
+            meta,
+            node_id,
+            manifests,
+        } = &node.data
+        else {
+            return Ok(());
+        };
+        if manifests.is_empty() {
+            return Ok(());
+        }
+        let ndim = meta.shape.len();
+        let encoding = meta.chunk_key;
+
+        // 0-D scalar array: single chunk directly under the array root.
+        if ndim == 0 {
+            if !rel_subpath.is_empty() {
+                return Ok(());
+            }
+            let leaf = match encoding {
+                ChunkKeyEncoding::Default { .. } => "c",
+                ChunkKeyEncoding::V2 { .. } => "0",
+            };
+            for mref in manifests {
+                let manifest = self.load_manifest(&mref.manifest_id).await?;
+                if manifest.get(node_id).is_some_and(|m| !m.is_empty()) {
+                    names.insert(leaf.to_string());
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        match encoding {
+            ChunkKeyEncoding::Default { separator: '/' } => {
+                if rel_subpath.is_empty() {
+                    for mref in manifests {
+                        let manifest = self.load_manifest(&mref.manifest_id).await?;
+                        if manifest.get(node_id).is_some_and(|m| !m.is_empty()) {
+                            names.insert("c".to_string());
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                let tail = if rel_subpath == "c" {
+                    ""
+                } else if let Some(rest) = rel_subpath.strip_prefix("c/") {
+                    rest
+                } else {
+                    return Ok(());
+                };
+                let Some(prefix_coords) = parse_coord_prefix(tail) else {
+                    return Ok(());
+                };
+                if prefix_coords.len() >= ndim {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    if !mref.may_contain_prefix(&prefix_coords) {
+                        continue;
+                    }
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim && coords.starts_with(&prefix_coords) {
+                                names.insert(coords[prefix_coords.len()].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            ChunkKeyEncoding::V2 { separator: '/' } => {
+                let Some(prefix_coords) = parse_coord_prefix(rel_subpath) else {
+                    return Ok(());
+                };
+                if prefix_coords.len() >= ndim {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    if !mref.may_contain_prefix(&prefix_coords) {
+                        continue;
+                    }
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim && coords.starts_with(&prefix_coords) {
+                                names.insert(coords[prefix_coords.len()].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            ChunkKeyEncoding::Default { .. } | ChunkKeyEncoding::V2 { .. } => {
+                if !rel_subpath.is_empty() {
+                    return Ok(());
+                }
+                for mref in manifests {
+                    let manifest = self.load_manifest(&mref.manifest_id).await?;
+                    if let Some(chunks) = manifest.get(node_id) {
+                        for coords in chunks.keys() {
+                            if coords.len() == ndim {
+                                names.insert(format_chunk_suffix(coords, encoding));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {
@@ -1827,11 +2032,13 @@ impl<S: Store> Store for IcechunkStore<S> {
         get_many_via(self, keys, concurrency)
     }
 
-    /// Children of a node in the snapshot: child node names, plus `zarr.json` for the node itself.
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
+    /// Immediate leaf objects and sub-directories under `prefix`, sorted.
+    ///
+    /// Includes snapshot child node names, `zarr.json` for nodes, and manifest-backed chunk
+    /// directories/objects when listing an array or a prefix inside an array's chunk tree.
+    /// Group listings perform no manifest I/O; array chunk listings load only the manifests
+    /// whose extents overlap `prefix`.
+    async fn list_dir(&self, prefix: &str) -> Result<Option<Vec<String>>, Error> {
         let norm = prefix.trim_matches('/');
         let mut names = std::collections::BTreeSet::new();
         if self.nodes.contains_key(norm) {
@@ -1849,8 +2056,11 @@ impl<S: Store> Store for IcechunkStore<S> {
                 names.insert(first.to_string());
             }
         }
-        let out: Vec<String> = names.into_iter().collect();
-        future::ready(Ok(Some(out)))
+        if let Some((node, rel_subpath)) = self.array_prefix_for(norm) {
+            self.list_array_chunks(node, rel_subpath, &mut names)
+                .await?;
+        }
+        Ok(Some(names.into_iter().collect()))
     }
 
     async fn get_external(

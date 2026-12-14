@@ -83,18 +83,15 @@ for name, (refs, templates) in cases.items():
             except FileNotFoundError:
                 exp = None
             cases_out.append({"key": k, "start": s, "end": e, "bytes": exp})
-    # zarr-virtual lists only metadata keys and sub-directories (chunk keys are omitted by
-    # design, bounding the directory index), and an unknown prefix lists as empty. Project the
-    # fsspec listing onto that documented contract.
-    META = {".zarray", ".zgroup", ".zattrs", ".zmetadata", "zarr.json"}
+    # zarr-virtual lists all manifest keys (metadata and chunks) and sub-directories, matching
+    # fsspec's ReferenceFileSystem.ls(), and an unknown prefix lists as empty.
     listing = {}
     for p in ["", "a", "g", "g/b", "nope"]:
         try:
             ents = fs.ls(p, detail=True)
         except FileNotFoundError:
             ents = []
-        names = {os.path.basename(e["name"].rstrip("/")) for e in ents
-                 if e["type"] == "directory" or os.path.basename(e["name"]) in META}
+        names = {os.path.basename(e["name"].rstrip("/")) for e in ents}
         listing[p] = sorted(names)
     expected[name] = {"cases": cases_out, "listing": listing,
                       "fsspec": fsspec.__version__}

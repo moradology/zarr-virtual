@@ -260,7 +260,7 @@ fn one_chunk_repo(chunk: IcechunkTestChunk) -> (MemoryStore, SnapshotId) {
         &[IcechunkArraySpec {
             node_id: node,
             path: "/v".into(),
-            zarr_json: br#"{"data_type":"uint8","fill_value":0,"codecs":[{"name":"bytes"}]}"#
+            zarr_json: br#"{"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#
                 .to_vec(),
             shape: vec![(1, 1)],
             dim_names: vec!["x".into()],

@@ -336,6 +336,7 @@ fn array_zarr_json_round_trips_through_the_store() {
             path: "/temp".into(),
             zarr_json: serde_json::to_vec(&serde_json::json!({
                 "data_type": "int16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
                 "codecs": [
                     {"name": "bytes", "configuration": {"endian": "little"}},
                     {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
@@ -1934,19 +1935,20 @@ impl Store for NoListStore {
             None => Ok(None),
             Some(kind) => Err(Error::new(kind, "listing failed")),
         };
-        future::ready(res)
+        std::future::ready(res)
     }
 }
 
 #[test]
 fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
     let limits = ReadLimits::default();
-    // v2 `repo` file with only a "dev" branch: `main` cannot be resolved anywhere.
+    // 1. v2 `repo` file with only a "dev" branch: `main` is missing in an authoritative v2 repo,
+    //    so it must return NotFound (never Unsupported, and never touching v1 `refs/`), with
+    //    exactly one `repo` read on both unlistable and listable stores.
     let mut mem = MemoryStore::new();
     mem.insert("repo", build_icechunk_repo_v2(&[[1u8; 12]], &[("dev", 0)]));
 
-    // A store that cannot list: Unsupported, after one ref.json probe and exactly one `repo` read.
-    for list_error in [None, Some(ErrorKind::Unsupported)] {
+    for list_error in [None, Some(ErrorKind::Unsupported), Some(ErrorKind::Backend)] {
         let store = NoListStore::new(mem.clone(), list_error);
         let err = run(IcechunkStore::resolve(
             &store,
@@ -1954,24 +1956,10 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
             &limits,
         ))
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
-        assert_eq!(
-            store.gets(),
-            vec!["refs/branch.main/ref.json".to_string(), "repo".to_string()]
-        );
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+        assert_eq!(store.gets(), vec!["repo".to_string()]);
     }
-    // Other listing failures propagate instead of silently falling back.
-    let store = NoListStore::new(mem.clone(), Some(ErrorKind::Backend));
-    let err = run(IcechunkStore::resolve(
-        &store,
-        &IcechunkRef::main(),
-        &limits,
-    ))
-    .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Backend);
-    assert!(!store.gets().contains(&"repo".to_string()));
 
-    // A store that can list: NotFound, with exactly one `repo` read.
     let listing = recording(mem.clone());
     let err = run(IcechunkStore::resolve(
         &*listing,
@@ -1980,16 +1968,7 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
     ))
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
-    let calls = listing.take_calls();
-    assert_eq!(calls.iter().filter(|c| c.target() == "repo").count(), 1);
-    assert_eq!(
-        calls,
-        vec![
-            Call::Get("refs/branch.main/ref.json".into(), None),
-            Call::List("refs/branch.main".into()),
-            Call::Get("repo".into(), None),
-        ]
-    );
+    assert_eq!(listing.take_calls(), vec![Call::Get("repo".into(), None)]);
 
     // When the repo object does name the branch, the unlistable store resolves through it.
     let store = NoListStore::new(mem, None);
@@ -2003,7 +1982,54 @@ fn default_ref_fetches_repo_at_most_once_when_unresolvable() {
         .as_str(),
         encode_crockford(&[1u8; 12])
     );
-    assert_eq!(store.gets().iter().filter(|k| *k == "repo").count(), 1);
+    assert_eq!(store.gets(), vec!["repo".to_string()]);
+
+    // 2. Pure v1 repo (no `repo` object): an unlistable store returns Unsupported after probing
+    //    `repo` and `refs/branch.main/ref.json`, and non-Unsupported listing errors propagate.
+    let empty_v1 = MemoryStore::new();
+    for list_error in [None, Some(ErrorKind::Unsupported)] {
+        let store = NoListStore::new(empty_v1.clone(), list_error);
+        let err = run(IcechunkStore::resolve(
+            &store,
+            &IcechunkRef::main(),
+            &limits,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            store.gets(),
+            vec!["repo".to_string(), "refs/branch.main/ref.json".to_string()]
+        );
+    }
+    let store = NoListStore::new(empty_v1.clone(), Some(ErrorKind::Backend));
+    let err = run(IcechunkStore::resolve(
+        &store,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Backend);
+    assert_eq!(
+        store.gets(),
+        vec!["repo".to_string(), "refs/branch.main/ref.json".to_string()]
+    );
+
+    let listing_v1 = recording(empty_v1);
+    let err = run(IcechunkStore::resolve(
+        &*listing_v1,
+        &IcechunkRef::main(),
+        &limits,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+    assert_eq!(
+        listing_v1.take_calls(),
+        vec![
+            Call::Get("repo".into(), None),
+            Call::Get("refs/branch.main/ref.json".into(), None),
+            Call::List("refs/branch.main".into()),
+        ]
+    );
 }
 
 // ============================================================================
@@ -2065,6 +2091,152 @@ fn list_dir_and_hierarchy_open_agree_with_the_snapshot_hierarchy() {
     assert_eq!(walked.discovery(), Discovery::Listed);
     assert!(walked.unlistable_groups().is_empty());
     assert_eq!(walked.nodes(), own.nodes());
+}
+
+#[test]
+fn list_dir_includes_manifest_chunks_lazily_across_encodings() {
+    let (snap, man_a, man_b, man_dot, man_v2) = (
+        [0x17u8; 12],
+        [0x21u8; 12],
+        [0x22u8; 12],
+        [0x23u8; 12],
+        [0x24u8; 12],
+    );
+    let (node_slash, node_dot, node_v2) = ([1u8; 8], [2u8; 8], [3u8; 8]);
+
+    let make_arr_json = |enc: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 2],
+            "data_type": "uint8",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 1] } },
+            "chunk_key_encoding": enc,
+            "codecs": [{"name": "bytes"}],
+            "fill_value": 0
+        }))
+        .unwrap()
+    };
+
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[
+                TestArraySpec {
+                    node_id: node_slash,
+                    path: "/grp/slash".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "default", "configuration": {"separator": "/"}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_a, vec![(0, 2), (0, 2)]), (man_b, vec![(2, 4), (0, 2)])],
+                },
+                TestArraySpec {
+                    node_id: node_dot,
+                    path: "/grp/dot".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "default", "configuration": {"separator": "."}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_dot, vec![(0, 4), (0, 2)])],
+                },
+                TestArraySpec {
+                    node_id: node_v2,
+                    path: "/grp/v2slash".into(),
+                    zarr_json: make_arr_json(
+                        serde_json::json!({"name": "v2", "configuration": {"separator": "/"}}),
+                    ),
+                    shape: vec![(4, 4), (2, 2)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_v2, vec![(0, 4), (0, 2)])],
+                },
+            ],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_a)),
+        build_icechunk_manifest(
+            man_a,
+            &[(
+                node_slash,
+                &[
+                    TestChunk::Inline(vec![0, 1], vec![1]),
+                    TestChunk::Inline(vec![1, 0], vec![2]),
+                ],
+            )],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_b)),
+        build_icechunk_manifest(
+            man_b,
+            &[(node_slash, &[TestChunk::Inline(vec![3, 1], vec![3])])],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_dot)),
+        build_icechunk_manifest(
+            man_dot,
+            &[(
+                node_dot,
+                &[
+                    TestChunk::Inline(vec![0, 0], vec![4]),
+                    TestChunk::Inline(vec![2, 1], vec![5]),
+                ],
+            )],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man_v2)),
+        build_icechunk_manifest(
+            man_v2,
+            &[(
+                node_v2,
+                &[
+                    TestChunk::Inline(vec![0, 1], vec![6]),
+                    TestChunk::Inline(vec![2, 0], vec![7]),
+                ],
+            )],
+        ),
+    );
+
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+    let list = |prefix: &str| run(store.list_dir(prefix)).unwrap().unwrap();
+
+    // Group listings do not load any manifests.
+    let calls_after_open = backing.call_count();
+    assert_eq!(list(""), vec!["grp", "zarr.json"]);
+    assert_eq!(list("grp"), vec!["dot", "slash", "v2slash"]);
+    assert_eq!(backing.call_count(), calls_after_open);
+
+    // Listing Default '/' array root only checks until a chunk is found (1 manifest, not 2).
+    assert_eq!(list("grp/slash"), vec!["c", "zarr.json"]);
+    assert_eq!(backing.call_count(), calls_after_open + 1);
+
+    // Listing a coordinate prefix prunes manifests by extent (only man_a covers y=0, already cached).
+    assert_eq!(list("grp/slash/c/0"), vec!["1"]);
+    assert_eq!(backing.call_count(), calls_after_open + 1);
+
+    // Listing a leaf chunk returns empty.
+    assert!(list("grp/slash/c/0/1").is_empty());
+
+    // Listing grp/slash/c loads man_b too and merges coordinates from both manifests.
+    assert_eq!(list("grp/slash/c"), vec!["0", "1", "3"]);
+    assert_eq!(list("grp/slash/c/3"), vec!["1"]);
+
+    // Default '.' encoding puts chunk leaves directly under the array.
+    assert_eq!(list("grp/dot"), vec!["c.0.0", "c.2.1", "zarr.json"]);
+
+    // V2 '/' encoding puts coordinate directories directly under the array.
+    assert_eq!(list("grp/v2slash"), vec!["0", "2", "zarr.json"]);
+    assert_eq!(list("grp/v2slash/0"), vec!["1"]);
+    assert_eq!(list("grp/v2slash/2"), vec!["0"]);
 }
 
 #[test]
@@ -2395,6 +2567,7 @@ fn chunk_reads_follow_declared_chunk_key_encoding() {
     let encoding_json = |enc: serde_json::Value| {
         serde_json::to_vec(&serde_json::json!({
             "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
             "fill_value": -9,
             "chunk_key_encoding": enc,
@@ -2725,18 +2898,16 @@ fn icechunk_group_validation_and_canonical_chunk_coords() {
     // synthesize_array_meta must not silently overwrite present-but-invalid zarr_format/node_type.
     assert!(
         synthesize_array_meta(
-            br#"{"zarr_format":"3","data_type":"float32","fill_value":0.0}"#,
+            br#"{"zarr_format":"3","data_type":"float32","fill_value":0.0,"chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}}}"#,
             &[4],
-            &[1],
             None
         )
         .is_err()
     );
     assert!(
         synthesize_array_meta(
-            br#"{"zarr_format":3,"node_type":"group","data_type":"float32","fill_value":0.0}"#,
+            br#"{"zarr_format":3,"node_type":"group","data_type":"float32","fill_value":0.0,"chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}}}"#,
             &[4],
-            &[1],
             None
         )
         .is_err()
@@ -2762,7 +2933,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             key: &'a str,
             _opts: GetOptions<'a>,
         ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
-            future::ready(Ok(self.objects.get(key).cloned().map(GetResult::new)))
+            core::future::ready(Ok(self.objects.get(key).cloned().map(GetResult::new)))
         }
 
         fn get_external<'a>(
@@ -2773,12 +2944,15 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             if let Some(expected) = opts.if_match
                 && expected != self.etag
             {
-                return future::ready(Err(Error::new(ErrorKind::SourceChanged, "etag mismatch")));
+                return core::future::ready(Err(Error::new(
+                    ErrorKind::SourceChanged,
+                    "etag mismatch",
+                )));
             }
             if let Some(bound) = opts.if_unmodified_since
                 && self.last_modified > bound
             {
-                return future::ready(Err(Error::new(
+                return core::future::ready(Err(Error::new(
                     ErrorKind::SourceChanged,
                     "object modified after checksum_last_modified",
                 )));
@@ -2789,7 +2963,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
                 Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
                 Some(GetRange::Suffix(n)) => data.slice((8 - n.min(8)) as usize..),
             };
-            future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
+            core::future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
         }
     }
 
@@ -3048,5 +3222,260 @@ fn malformed_chunk_refs_and_missing_required_fb_fields_are_rejected() {
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidMetadata
+    );
+}
+
+#[test]
+fn synthesize_array_meta_preserves_scalar_nullable_dims_and_rejects_missing_chunk_grid() {
+    // 1. 0-D scalar array omitting shape and chunk_grid in user_data synthesizes both.
+    let scalar_user_data = br#"{
+        "data_type": "float32",
+        "fill_value": 0.0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let (meta, doc) = synthesize_array_meta(scalar_user_data, &[], None).unwrap();
+    assert_eq!(meta.shape, Vec::<u64>::new());
+    assert_eq!(meta.chunk_shape, Vec::<u64>::new());
+    assert_eq!(meta.rank(), 0);
+    assert_eq!(doc["shape"], serde_json::json!([]));
+    assert_eq!(
+        doc["chunk_grid"],
+        serde_json::json!({"name": "regular", "configuration": {"chunk_shape": []}})
+    );
+
+    // 2. Non-scalar arrays omitting chunk_grid are rejected instead of fabricating an
+    // ambiguous chunk shape from (shape, num_chunks).
+    let nd_missing_grid = br#"{
+        "data_type": "uint8",
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let err = synthesize_array_meta(nd_missing_grid, &[10], None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+
+    // 3. Unnamed dimensions (absent DimensionName.name slot in FlatBuffer) are preserved as
+    // None / JSON null rather than coerced to empty strings "".
+    let snap_id = [0x42u8; 12];
+    let node_id = [0x24u8; 8];
+    let user_data = br#"{
+        "zarr_format": 3,
+        "node_type": "array",
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2, 2]}},
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}]
+    }"#;
+    let mut fb = FbBuilder::new();
+    let dim_bytes: Vec<[u8; 16]> = [(4u64, 2u32), (6, 3), (8, 4)]
+        .into_iter()
+        .map(|(len, nc)| {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&len.to_le_bytes());
+            b[8..12].copy_from_slice(&nc.to_le_bytes());
+            b
+        })
+        .collect();
+    let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
+    let shape_vec = fb.push_struct_vec(&dim_slices);
+    let dn0_str = fb.push_str("lat");
+    let dn0 = fb.push_table(1, &[(0, FbField::Offset(dn0_str))]);
+    let dn1 = fb.push_table(1, &[]); // unnamed dimension -> null
+    let dn2_str = fb.push_str("lon");
+    let dn2 = fb.push_table(1, &[(0, FbField::Offset(dn2_str))]);
+    let dn_vec = fb.push_offset_vec(&[dn0, dn1, dn2]);
+    let mr_vec = fb.push_offset_vec(&[]);
+    let arr_data = fb.push_table(
+        3,
+        &[
+            (0, FbField::Offset(shape_vec)),
+            (1, FbField::Offset(dn_vec)),
+            (2, FbField::Offset(mr_vec)),
+        ],
+    );
+    let p_str = fb.push_str("/grid");
+    let ud_bytes = fb.push_bytes(user_data);
+    let arr_node = fb.push_table(
+        5,
+        &[
+            (0, FbField::Inline(&node_id)),
+            (1, FbField::Offset(p_str)),
+            (2, FbField::Offset(ud_bytes)),
+            (3, FbField::U8(1)),
+            (4, FbField::Offset(arr_data)),
+        ],
+    );
+    let nodes_vec = fb.push_offset_vec(&[arr_node]);
+    let root = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
+    let snap_raw = wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, false, &fb.finish(root));
+
+    let parsed = parse_snapshot_bytes(&snap_raw, 64 * 1024).unwrap();
+    let node = parsed.nodes.get("grid").expect("grid node");
+    let NodeData::Array { meta, .. } = &node.data else {
+        panic!("expected array node");
+    };
+    assert_eq!(meta.shape, vec![4, 6, 8]);
+    assert_eq!(meta.chunk_shape, vec![2, 2, 2]);
+    assert_eq!(
+        meta.dimension_names,
+        Some(vec![Some("lat".into()), None, Some("lon".into())])
+    );
+    let doc: Value = serde_json::from_slice(&node.zarr_json).unwrap();
+    assert_eq!(
+        doc["dimension_names"],
+        serde_json::json!(["lat", null, "lon"])
+    );
+}
+
+#[test]
+fn v2_repo_is_authoritative_over_retained_v1_refs_tags_and_config_yaml() {
+    let snap_v1 = [0x11u8; 12];
+    let snap_v2 = [0x22u8; 12];
+    let snap_v1_id = encode_crockford(&snap_v1);
+    let snap_v2_id = encode_crockford(&snap_v2);
+    let man_id = [0x33u8; 12];
+    let node_id = [0x44u8; 8];
+
+    // Build a v2 `repo` with branch `main` -> snap_v2 and tag `v1` -> snap_v2 (slot 1 = tags,
+    // slot 2 = branches, slot 4 = snapshots, slot 9 absent = unsaved config).
+    let mut fb = FbBuilder::new();
+    let s0 = fb.push_table(1, &[(0, FbField::Inline(&snap_v2))]);
+    let snaps_vec = fb.push_offset_vec(&[s0]);
+    let t_name = fb.push_str("v1");
+    let tag = fb.push_table(2, &[(0, FbField::Offset(t_name))]);
+    let tags_vec = fb.push_offset_vec(&[tag]);
+    let b_name = fb.push_str("main");
+    let branch = fb.push_table(2, &[(0, FbField::Offset(b_name))]);
+    let branches_vec = fb.push_offset_vec(&[branch]);
+    let root = fb.push_table(
+        5,
+        &[
+            (1, FbField::Offset(tags_vec)),
+            (2, FbField::Offset(branches_vec)),
+            (4, FbField::Offset(snaps_vec)),
+        ],
+    );
+    let repo_v2 = wrap_icechunk_binary(FILE_TYPE_REPO, false, &fb.finish(root));
+
+    let mut mem = simple_repo(
+        snap_v2,
+        man_id,
+        node_id,
+        &[TestChunk::Virtual(
+            vec![0, 0],
+            "https://v1-stale.example/a.bin".into(),
+            0,
+            4,
+        )],
+    );
+    mem.insert("https://v1-stale.example/a.bin", vec![1, 2, 3, 4]);
+    mem.insert("repo", repo_v2);
+    // Retained legacy v1 files pointing to stale snapshots, deletion markers, and stale config.yaml:
+    mem.insert(
+        "refs/branch.main/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/branch.main/00000001.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/branch.legacy_only/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "refs/tag.v1/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert("refs/tag.v1/ref.json.deleted", b"{}".to_vec());
+    mem.insert(
+        "refs/tag.legacy_tag/ref.json",
+        format!(r#"{{"snapshot":"{snap_v1_id}"}}"#).into_bytes(),
+    );
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://v1-stale.example/\n".to_vec(),
+    );
+
+    let limits = ReadLimits::default();
+    let backing = recording(mem.clone());
+
+    // Branch `main` and tag `v1` both resolve from v2 `repo` (ignoring v1 refs and tag deletion marker).
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &*backing,
+            &IcechunkRef::main(),
+            &limits
+        ))
+        .unwrap()
+        .as_str(),
+        snap_v2_id
+    );
+    assert_eq!(
+        run(IcechunkStore::resolve(
+            &*backing,
+            &IcechunkRef::tag("v1").unwrap(),
+            &limits
+        ))
+        .unwrap()
+        .as_str(),
+        snap_v2_id
+    );
+
+    // Refs present only in retained v1 files must NOT be resolved once v2 `repo` is selected.
+    for missing in [
+        IcechunkRef::branch("legacy_only").unwrap(),
+        IcechunkRef::tag("legacy_tag").unwrap(),
+    ] {
+        let err = run(IcechunkStore::resolve(&*backing, &missing, &limits)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{missing}: {err:?}");
+        // Also on an unlistable store: NotFound, never Unsupported.
+        let unlistable = NoListStore::new(mem.clone(), Some(ErrorKind::Unsupported));
+        let err = run(IcechunkStore::resolve(&unlistable, &missing, &limits)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{missing}: {err:?}");
+        assert_eq!(unlistable.gets(), vec!["repo".to_string()]);
+    }
+
+    // Retained legacy v1 `config.yaml` must NOT authorize virtual chunks when v2 `repo` exists
+    // (for Branch, Tag, and Snapshot opens alike).
+    for version in [
+        IcechunkRef::main(),
+        IcechunkRef::tag("v1").unwrap(),
+        snapshot_ref(&snap_v2),
+    ] {
+        backing.take_calls();
+        let store = open(
+            builder(&backing)
+                .version(version.clone())
+                .endpoints(prefixes(&["https://v1-stale.example/"])),
+        )
+        .unwrap();
+        let calls = backing.take_calls();
+        assert!(
+            !calls.iter().any(|c| c.target() == "config.yaml"),
+            "{version}: must not read legacy config.yaml when v2 repo exists: {calls:?}"
+        );
+        let err = get(&store, "grp/a/c/0/0").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{version}: {err:?}");
+    }
+
+    // Explicit caller `ConfigYaml::Bytes` override is still honoured on v2 repos.
+    let override_store = open(
+        builder(&backing)
+            .version(IcechunkRef::main())
+            .config_yaml(ConfigYaml::Bytes(
+                b"virtual_chunk_containers:\n  - url_prefix: https://v1-stale.example/\n",
+            ))
+            .endpoints(prefixes(&["https://v1-stale.example/"])),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&override_store, "grp/a/c/0/0").unwrap().unwrap(),
+        vec![1, 2, 3, 4]
     );
 }

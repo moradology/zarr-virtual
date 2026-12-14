@@ -72,11 +72,86 @@ fn validate_v2_group(raw: &[u8]) -> Result<(), Error> {
 fn v3_node_type<'a>(val: &'a Value, path: &str) -> Result<&'a str, Error> {
     check_zarr_format(val, 3)?;
     match val.get("node_type") {
-        None => Ok("group"),
         Some(Value::String(s)) => Ok(s.as_str()),
+        None => Err(Error::invalid_metadata(format!(
+            "v3 metadata is missing \"node_type\" at {path:?}"
+        ))),
         Some(other) => Err(Error::invalid_metadata(format!(
             "unexpected v3 node_type {other} at {path:?}"
         ))),
+    }
+}
+
+fn parse_v3_node(val: &Value, path: &str) -> Result<ZarrNode, Error> {
+    match v3_node_type(val, path)? {
+        "array" => Ok(ZarrNode::Array(ArrayMeta::from_v3_value(val)?)),
+        "group" => {
+            check_v3_group_extensions(val)?;
+            let attributes = parse_v3_attributes(val)?;
+            Ok(ZarrNode::Group(GroupMeta::new(attributes)))
+        }
+        other => Err(Error::invalid_metadata(format!(
+            "unexpected v3 node_type {other:?} at {path:?}"
+        ))),
+    }
+}
+
+/// Shared node admission, deduplication, and `ReadLimits` budget tracker used across root,
+/// consolidated, and recursive `walk_group` hierarchy opens.
+struct HierarchyAccumulator<'a> {
+    nodes: BTreeMap<String, ZarrNode>,
+    meta_bytes: usize,
+    limits: &'a ReadLimits,
+}
+
+impl<'a> HierarchyAccumulator<'a> {
+    fn new(limits: &'a ReadLimits) -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            meta_bytes: 0,
+            limits,
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.nodes.contains_key(path)
+    }
+
+    fn charge_bytes(&mut self, added: usize) -> Result<(), Error> {
+        let max_bytes = self.limits.max_hierarchy_metadata_bytes();
+        self.meta_bytes = self.meta_bytes.saturating_add(added);
+        if self.meta_bytes > max_bytes {
+            return Err(Error::limit(
+                "hierarchy metadata bytes",
+                self.meta_bytes as u64,
+                max_bytes as u64,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admit a node at `path`, charging `1` node and `added_bytes` against `limits` if and only
+    /// if `path` has not already been admitted. Returns `Ok(true)` if newly admitted, `Ok(false)`
+    /// if already present (without double-charging).
+    fn admit_with<F>(&mut self, path: String, added_bytes: usize, build: F) -> Result<bool, Error>
+    where
+        F: FnOnce() -> Result<ZarrNode, Error>,
+    {
+        if self.nodes.contains_key(&path) {
+            return Ok(false);
+        }
+        let max_nodes = self.limits.max_hierarchy_nodes();
+        if self.nodes.len() >= max_nodes {
+            return Err(Error::limit(
+                "hierarchy node count",
+                self.nodes.len() as u64 + 1,
+                max_nodes as u64,
+            ));
+        }
+        self.charge_bytes(added_bytes)?;
+        let node = build()?;
+        self.nodes.insert(path, node);
+        Ok(true)
     }
 }
 
@@ -107,11 +182,23 @@ async fn fetch<S: Store + ?Sized>(
     key: &str,
     limits: &ReadLimits,
 ) -> Result<Option<Bytes>, Error> {
-    let cap = u64::try_from(limits.max_hierarchy_metadata_bytes()).unwrap_or(u64::MAX);
-    Ok(store
+    let max_bytes = limits.max_hierarchy_metadata_bytes();
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let Some(res) = store
         .get(key, GetOptions::default().with_max_bytes(cap))
         .await?
-        .map(|r| r.bytes))
+    else {
+        return Ok(None);
+    };
+    if res.bytes.len() > max_bytes {
+        return Err(Error::limit(
+            "hierarchy metadata bytes",
+            res.bytes.len() as u64,
+            max_bytes as u64,
+        )
+        .with_key(key));
+    }
+    Ok(Some(res.bytes))
 }
 
 impl ZarrHierarchy {
@@ -144,11 +231,11 @@ impl ZarrHierarchy {
         }
     }
 
-    fn root_array_of(version: ZarrVersion, meta: ArrayMeta) -> Self {
+    fn root_array_of(version: ZarrVersion, nodes: BTreeMap<String, ZarrNode>) -> Self {
         Self {
             version,
             discovery: Discovery::RootArray,
-            nodes: BTreeMap::from([(String::new(), ZarrNode::Array(meta))]),
+            nodes,
             unlistable: BTreeSet::new(),
         }
     }
@@ -157,7 +244,7 @@ impl ZarrHierarchy {
     ///
     /// Probes, in order: `zarr.json` (v3; inline consolidated metadata opens in one read),
     /// `.zmetadata` (v2 consolidated), `.zgroup` (v2 group, walked), `.zarray` (v2 root array).
-    /// Walking obeys [`ReadLimits::max_hierarchy_nodes`] and
+    /// All open paths obey [`ReadLimits::max_hierarchy_nodes`] and
     /// [`ReadLimits::max_hierarchy_metadata_bytes`].
     pub async fn open<S: Store + ?Sized>(store: &S, limits: &ReadLimits) -> Result<Self, Error> {
         if let Some(raw) = fetch(store, "zarr.json", limits).await? {
@@ -165,34 +252,54 @@ impl ZarrHierarchy {
             return Self::open_v3(store, &root, raw.len(), limits).await;
         }
         if let Some(raw) = fetch(store, ".zmetadata", limits).await? {
-            return Self::open_v2_consolidated(&raw);
+            return Self::open_v2_consolidated(&raw, limits);
         }
-        if let Some(raw) = fetch(store, ".zgroup", limits).await? {
-            validate_v2_group(&raw)?;
-            let (attrs, zattrs_len) = match fetch(store, ".zattrs", limits).await? {
-                Some(bytes) => {
-                    let v: Value = serde_json::from_slice(&bytes)?;
-                    (parse_v2_zattrs(Some(&v))?, bytes.len())
-                }
-                None => (BTreeMap::new(), 0),
-            };
-            let mut nodes = BTreeMap::new();
-            nodes.insert(String::new(), ZarrNode::Group(GroupMeta::new(attrs)));
-            let root_bytes = raw.len() + zattrs_len;
-            let unlistable =
-                walk_group(store, ZarrVersion::V2, &mut nodes, root_bytes, limits).await?;
-            return Ok(Self::walked(ZarrVersion::V2, nodes, unlistable));
+        let zgroup = fetch(store, ".zgroup", limits).await?;
+        let zarray = fetch(store, ".zarray", limits).await?;
+        if zgroup.is_some() && zarray.is_some() {
+            return Err(Error::invalid_metadata(
+                "conflicting .zgroup and .zarray metadata at \"\"",
+            ));
         }
-        if let Some(raw) = fetch(store, ".zarray", limits).await? {
+        if let Some(raw) = zgroup {
             let zattrs = fetch(store, ".zattrs", limits).await?;
-            let meta = ArrayMeta::from_v2(&raw, zattrs.as_deref())?;
-            return Ok(Self::root_array_of(ZarrVersion::V2, meta));
+            let root_bytes = raw
+                .len()
+                .saturating_add(zattrs.as_ref().map_or(0, Bytes::len));
+            let mut acc = HierarchyAccumulator::new(limits);
+            acc.admit_with(String::new(), root_bytes, || {
+                validate_v2_group(&raw)?;
+                let attrs = match &zattrs {
+                    Some(bytes) => {
+                        let v: Value = serde_json::from_slice(bytes)?;
+                        parse_v2_zattrs(Some(&v))?
+                    }
+                    None => BTreeMap::new(),
+                };
+                Ok(ZarrNode::Group(GroupMeta::new(attrs)))
+            })?;
+            let unlistable = walk_group(store, ZarrVersion::V2, &mut acc).await?;
+            return Ok(Self::walked(ZarrVersion::V2, acc.nodes, unlistable));
+        }
+        if let Some(raw) = zarray {
+            let zattrs = fetch(store, ".zattrs", limits).await?;
+            let root_bytes = raw
+                .len()
+                .saturating_add(zattrs.as_ref().map_or(0, Bytes::len));
+            let mut acc = HierarchyAccumulator::new(limits);
+            acc.admit_with(String::new(), root_bytes, || {
+                Ok(ZarrNode::Array(ArrayMeta::from_v2(
+                    &raw,
+                    zattrs.as_deref(),
+                )?))
+            })?;
+            return Ok(Self::root_array_of(ZarrVersion::V2, acc.nodes));
         }
         Err(not_a_zarr_store("zarr.json, .zmetadata, .zgroup, .zarray"))
     }
 
     /// A consolidated v2 hierarchy from `.zmetadata` bytes.
-    fn open_v2_consolidated(raw: &[u8]) -> Result<Self, Error> {
+    fn open_v2_consolidated(raw: &[u8], limits: &ReadLimits) -> Result<Self, Error> {
         let cons: Value = serde_json::from_slice(raw)?;
         let obj = cons
             .as_object()
@@ -217,7 +324,11 @@ impl ZarrHierarchy {
             .get("metadata")
             .and_then(Value::as_object)
             .ok_or_else(|| Error::invalid_metadata(".zmetadata is missing \"metadata\""))?;
-        Self::from_v2_meta_entries(meta_map.iter().map(|(k, v)| (k.as_str(), v)))
+        Self::from_v2_meta_entries(
+            meta_map.iter().map(|(k, v)| (k.as_str(), v)),
+            raw.len(),
+            limits,
+        )
     }
 
     async fn open_v3<S: Store + ?Sized>(
@@ -226,24 +337,16 @@ impl ZarrHierarchy {
         root_bytes: usize,
         limits: &ReadLimits,
     ) -> Result<Self, Error> {
-        match v3_node_type(root_val, "")? {
-            "array" => {
-                let meta = ArrayMeta::from_v3_value(root_val)?;
-                return Ok(Self::root_array_of(ZarrVersion::V3, meta));
-            }
-            "group" => {}
-            other => {
-                return Err(Error::invalid_metadata(format!(
-                    "unexpected v3 node_type {other:?}"
-                )));
-            }
+        let mut acc = HierarchyAccumulator::new(limits);
+        let mut is_root_array = false;
+        acc.admit_with(String::new(), root_bytes, || {
+            let node = parse_v3_node(root_val, "")?;
+            is_root_array = matches!(node, ZarrNode::Array(_));
+            Ok(node)
+        })?;
+        if is_root_array {
+            return Ok(Self::root_array_of(ZarrVersion::V3, acc.nodes));
         }
-        check_v3_group_extensions(root_val)?;
-        let mut nodes = BTreeMap::new();
-        nodes.insert(
-            String::new(),
-            ZarrNode::Group(GroupMeta::new(parse_v3_attributes(root_val)?)),
-        );
         if let Some(cons) = root_val.get("consolidated_metadata")
             && cons.get("kind").and_then(Value::as_str) == Some("inline")
             && let Some(meta_map) = cons.get("metadata").and_then(Value::as_object)
@@ -253,36 +356,26 @@ impl ZarrHierarchy {
                 if path.is_empty() {
                     continue;
                 }
-                match v3_node_type(entry, raw_path)? {
-                    "array" => {
-                        nodes.insert(path, ZarrNode::Array(ArrayMeta::from_v3_value(entry)?));
-                    }
-                    "group" => {
-                        check_v3_group_extensions(entry)?;
-                        let attributes = parse_v3_attributes(entry)?;
-                        nodes.insert(path, ZarrNode::Group(GroupMeta::new(attributes)));
-                    }
-                    other => {
-                        return Err(Error::invalid_metadata(format!(
-                            "unexpected consolidated node_type {other:?} at {raw_path:?}"
-                        )));
-                    }
-                }
+                acc.admit_with(path, 0, || parse_v3_node(entry, raw_path))?;
             }
             return Ok(Self {
                 version: ZarrVersion::V3,
                 discovery: Discovery::Consolidated,
-                nodes,
+                nodes: acc.nodes,
                 unlistable: BTreeSet::new(),
             });
         }
-        let unlistable = walk_group(store, ZarrVersion::V3, &mut nodes, root_bytes, limits).await?;
-        Ok(Self::walked(ZarrVersion::V3, nodes, unlistable))
+        let unlistable = walk_group(store, ZarrVersion::V3, &mut acc).await?;
+        Ok(Self::walked(ZarrVersion::V3, acc.nodes, unlistable))
     }
 
     /// A consolidated v2 hierarchy from `(path_key, json_value)` metadata entries (`.zgroup`,
     /// `.zarray`, `.zattrs`). Shared by `.zmetadata` and Kerchunk manifests.
-    pub(crate) fn from_v2_meta_entries<'a, I>(entries: I) -> Result<Self, Error>
+    pub(crate) fn from_v2_meta_entries<'a, I>(
+        entries: I,
+        initial_bytes: usize,
+        limits: &ReadLimits,
+    ) -> Result<Self, Error>
     where
         I: IntoIterator<Item = (&'a str, &'a Value)>,
     {
@@ -305,11 +398,14 @@ impl ZarrHierarchy {
                 zattrs.insert(normalize_path(prefix).to_string(), val);
             }
         }
-        let mut nodes = BTreeMap::new();
+        let mut acc = HierarchyAccumulator::new(limits);
+        acc.charge_bytes(initial_bytes)?;
         for (path, zgroup) in &zgroups {
-            validate_v2_group_value(zgroup)?;
-            let attributes = parse_v2_zattrs(zattrs.get(path).copied())?;
-            nodes.insert(path.clone(), ZarrNode::Group(GroupMeta::new(attributes)));
+            acc.admit_with(path.clone(), 0, || {
+                validate_v2_group_value(zgroup)?;
+                let attributes = parse_v2_zattrs(zattrs.get(path).copied())?;
+                Ok(ZarrNode::Group(GroupMeta::new(attributes)))
+            })?;
         }
         for (path, zarray) in zarrays {
             if zgroups.contains_key(&path) {
@@ -317,16 +413,19 @@ impl ZarrHierarchy {
                     "conflicting .zgroup and .zarray metadata at {path:?}"
                 )));
             }
-            let meta = ArrayMeta::from_v2_value(zarray, zattrs.get(&path).copied())?;
-            nodes.insert(path, ZarrNode::Array(meta));
+            let zattr = zattrs.get(&path).copied();
+            acc.admit_with(path, 0, || {
+                let meta = ArrayMeta::from_v2_value(zarray, zattr)?;
+                Ok(ZarrNode::Array(meta))
+            })?;
         }
-        if nodes.is_empty() {
+        if acc.nodes.is_empty() {
             return Err(not_a_zarr_store("consolidated .zgroup / .zarray entries"));
         }
         Ok(Self {
             version: ZarrVersion::V2,
             discovery: Discovery::Consolidated,
-            nodes,
+            nodes: acc.nodes,
             unlistable: BTreeSet::new(),
         })
     }
@@ -390,37 +489,11 @@ impl ZarrHierarchy {
 async fn walk_group<S: Store + ?Sized>(
     store: &S,
     version: ZarrVersion,
-    nodes: &mut BTreeMap<String, ZarrNode>,
-    root_bytes: usize,
-    limits: &ReadLimits,
+    acc: &mut HierarchyAccumulator<'_>,
 ) -> Result<BTreeSet<String>, Error> {
     let mut unlistable = BTreeSet::new();
     let mut stack = vec![String::new()];
-    let mut meta_bytes = 0usize;
-    let max_nodes = limits.max_hierarchy_nodes();
-    let max_bytes = limits.max_hierarchy_metadata_bytes();
-
-    let mut charge = |added: usize, nodes_len: usize| -> Result<(), Error> {
-        if nodes_len >= max_nodes {
-            return Err(Error::limit(
-                "hierarchy node count",
-                nodes_len as u64 + 1,
-                max_nodes as u64,
-            ));
-        }
-        meta_bytes = meta_bytes.saturating_add(added);
-        if meta_bytes > max_bytes {
-            return Err(Error::limit(
-                "hierarchy metadata bytes",
-                meta_bytes as u64,
-                max_bytes as u64,
-            ));
-        }
-        Ok(())
-    };
-
-    // The root node was inserted by the caller; it counts against both budgets.
-    charge(root_bytes, 0)?;
+    let mut visited = BTreeSet::from([String::new()]);
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
@@ -432,69 +505,64 @@ async fn walk_group<S: Store + ?Sized>(
                 continue;
             }
             let child_path = join_path(&dir, &child);
+            if child_path == dir || !visited.insert(child_path.clone()) || acc.contains(&child_path)
+            {
+                continue;
+            }
             match version {
                 ZarrVersion::V3 => {
                     let Some(raw) =
-                        fetch(store, &join_path(&child_path, "zarr.json"), limits).await?
+                        fetch(store, &join_path(&child_path, "zarr.json"), acc.limits).await?
                     else {
                         continue;
                     };
-                    charge(raw.len(), nodes.len())?;
-                    let val: Value = serde_json::from_slice(&raw)?;
-                    match v3_node_type(&val, &child_path)? {
-                        "array" => {
-                            nodes.insert(
-                                child_path,
-                                ZarrNode::Array(ArrayMeta::from_v3_value(&val)?),
-                            );
-                        }
-                        "group" => {
-                            check_v3_group_extensions(&val)?;
-                            let attributes = parse_v3_attributes(&val)?;
-                            nodes.insert(
-                                child_path.clone(),
-                                ZarrNode::Group(GroupMeta::new(attributes)),
-                            );
-                            stack.push(child_path);
-                        }
-                        other => {
-                            return Err(Error::invalid_metadata(format!(
-                                "unexpected v3 node_type {other:?} at {child_path:?}"
-                            )));
-                        }
+                    let mut is_group = false;
+                    let admitted = acc.admit_with(child_path.clone(), raw.len(), || {
+                        let val: Value = serde_json::from_slice(&raw)?;
+                        let node = parse_v3_node(&val, &child_path)?;
+                        is_group = matches!(node, ZarrNode::Group(_));
+                        Ok(node)
+                    })?;
+                    if admitted && is_group {
+                        stack.push(child_path);
                     }
                 }
                 ZarrVersion::V2 => {
-                    let zarray = fetch(store, &join_path(&child_path, ".zarray"), limits).await?;
-                    let zgroup = if zarray.is_none() {
-                        fetch(store, &join_path(&child_path, ".zgroup"), limits).await?
-                    } else {
-                        None
-                    };
+                    let zarray =
+                        fetch(store, &join_path(&child_path, ".zarray"), acc.limits).await?;
+                    let zgroup =
+                        fetch(store, &join_path(&child_path, ".zgroup"), acc.limits).await?;
+                    if zarray.is_some() && zgroup.is_some() {
+                        return Err(Error::invalid_metadata(format!(
+                            "conflicting .zgroup and .zarray metadata at {child_path:?}"
+                        )));
+                    }
                     let Some(raw) = zarray.as_ref().or(zgroup.as_ref()) else {
                         continue;
                     };
-                    let zattrs = fetch(store, &join_path(&child_path, ".zattrs"), limits).await?;
-                    charge(
-                        raw.len() + zattrs.as_ref().map_or(0, Bytes::len),
-                        nodes.len(),
-                    )?;
-                    if zarray.is_some() {
-                        let meta = ArrayMeta::from_v2(raw, zattrs.as_deref())?;
-                        nodes.insert(child_path, ZarrNode::Array(meta));
-                    } else {
-                        validate_v2_group(raw)?;
-                        let attributes = match zattrs {
-                            Some(b) => {
-                                let v: Value = serde_json::from_slice(&b)?;
-                                parse_v2_zattrs(Some(&v))?
-                            }
-                            None => BTreeMap::new(),
-                        };
-                        nodes.insert(
-                            child_path.clone(),
-                            ZarrNode::Group(GroupMeta::new(attributes)),
-                        );
+                    let zattrs =
+                        fetch(store, &join_path(&child_path, ".zattrs"), acc.limits).await?;
+                    let added_bytes = raw
+                        .len()
+                        .saturating_add(zattrs.as_ref().map_or(0, Bytes::len));
+                    let is_group = zarray.is_none();
+                    let admitted = acc.admit_with(child_path.clone(), added_bytes, || {
+                        if !is_group {
+                            let meta = ArrayMeta::from_v2(raw, zattrs.as_deref())?;
+                            Ok(ZarrNode::Array(meta))
+                        } else {
+                            validate_v2_group(raw)?;
+                            let attributes = match &zattrs {
+                                Some(b) => {
+                                    let v: Value = serde_json::from_slice(b)?;
+                                    parse_v2_zattrs(Some(&v))?
+                                }
+                                None => BTreeMap::new(),
+                            };
+                            Ok(ZarrNode::Group(GroupMeta::new(attributes)))
+                        }
+                    })?;
+                    if admitted && is_group {
                         stack.push(child_path);
                     }
                 }
@@ -683,5 +751,228 @@ mod tests {
             br#"{"zarr_format":99,"node_type":"group"}"#.to_vec(),
         );
         assert_eq!(open(&s).unwrap_err().kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn enforces_limits_across_consolidated_root_array_and_unbounded_store() {
+        // 1. Custom store that ignores GetOptions::max_bytes is still bounded by fetch().
+        #[derive(Debug)]
+        struct IgnoresMaxBytes(MemoryStore);
+        impl Store for IgnoresMaxBytes {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+                _opts: GetOptions<'a>,
+            ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+                self.0.get(key, GetOptions::default())
+            }
+            fn origin(&self) -> Origin {
+                Origin::Local
+            }
+        }
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        let tight = ReadLimits::default().with_max_hierarchy_metadata_bytes(8);
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&IgnoresMaxBytes(mem), &tight))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        // 2. Consolidated v3 enforces max_hierarchy_nodes and does not double-charge duplicate paths.
+        let mut v3_cons = MemoryStore::new();
+        v3_cons.insert(
+            "zarr.json",
+            serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "metadata": {
+                        "a": {"zarr_format": 3, "node_type": "group"},
+                        "/a/": {"zarr_format": 3, "node_type": "group"},
+                        "b": {"zarr_format": 3, "node_type": "group"}
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let cap2 = ReadLimits::default().with_max_hierarchy_nodes(2);
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&v3_cons, &cap2))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        // Root + "a" + "b" = 3 unique nodes; "/a/" must not charge a 4th node.
+        let cap3 = ReadLimits::default().with_max_hierarchy_nodes(3);
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&v3_cons, &cap3))
+                .unwrap()
+                .nodes()
+                .len(),
+            3
+        );
+
+        // 3. Root v2 and v3 arrays enforce max_hierarchy_nodes(0) and metadata bytes.
+        let mut v2_root_arr = MemoryStore::new();
+        v2_root_arr.insert(
+            ".zarray",
+            br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<u1","compressor":null}"#
+                .to_vec(),
+        );
+        v2_root_arr.insert(".zattrs", br#"{"k":"v"}"#.to_vec());
+        let cap0 = ReadLimits::default().with_max_hierarchy_nodes(0);
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&v2_root_arr, &cap0))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        // Combined .zarray (76 bytes) + .zattrs (9 bytes) = 85 bytes > 80 bytes.
+        let tight_arr = ReadLimits::default().with_max_hierarchy_metadata_bytes(80);
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&v2_root_arr, &tight_arr))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        let mut v3_root_arr = MemoryStore::new();
+        v3_root_arr.insert(
+            "zarr.json",
+            serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2],
+                "data_type": "uint8",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 0,
+                "codecs": [{"name": "bytes"}]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            block_on(ZarrHierarchy::open(&v3_root_arr, &cap0))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn walk_group_deduplicates_self_loops_and_duplicate_children() {
+        #[derive(Debug)]
+        struct CyclicListStore(MemoryStore);
+        impl Store for CyclicListStore {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+                opts: GetOptions<'a>,
+            ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend {
+                self.0.get(key, opts)
+            }
+            fn list_dir<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + MaybeSend {
+                let entries = match prefix.trim_matches('/') {
+                    "" => vec![
+                        String::new(),
+                        "/".into(),
+                        "sub".into(),
+                        "sub".into(),
+                        "sub/".into(),
+                    ],
+                    "sub" => vec![String::new(), "/".into()],
+                    _ => Vec::new(),
+                };
+                std::future::ready(Ok(Some(entries)))
+            }
+            fn origin(&self) -> Origin {
+                Origin::Local
+            }
+        }
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        mem.insert(
+            "sub/zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        // Exact budget for 2 nodes and 2 * 37 = 74 bytes: duplicates must not double-charge.
+        let exact = ReadLimits::default()
+            .with_max_hierarchy_nodes(2)
+            .with_max_hierarchy_metadata_bytes(74);
+        let h = block_on(ZarrHierarchy::open(&CyclicListStore(mem), &exact)).unwrap();
+        assert_eq!(h.nodes().len(), 2);
+    }
+
+    #[test]
+    fn rejects_v2_zgroup_zarray_conflicts_and_missing_v3_node_type_consistently() {
+        let v2_arr =
+            br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<u1","compressor":null}"#;
+        // Walked root conflict
+        let mut root_conflict = MemoryStore::new();
+        root_conflict.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
+        root_conflict.insert(".zarray", v2_arr.to_vec());
+        assert_eq!(
+            open(&root_conflict).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        // Walked child conflict
+        let mut child_conflict = MemoryStore::new();
+        child_conflict.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
+        child_conflict.insert("x/.zgroup", br#"{"zarr_format":2}"#.to_vec());
+        child_conflict.insert("x/.zarray", v2_arr.to_vec());
+        assert_eq!(
+            open(&child_conflict).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        // Missing v3 node_type at root, consolidated child, and walked child
+        let mut v3_root_missing = MemoryStore::new();
+        v3_root_missing.insert("zarr.json", br#"{"zarr_format":3}"#.to_vec());
+        assert_eq!(
+            open(&v3_root_missing).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        let mut v3_cons_missing = MemoryStore::new();
+        v3_cons_missing.insert(
+            "zarr.json",
+            serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "metadata": { "sub": { "zarr_format": 3 } }
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            open(&v3_cons_missing).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
+
+        let mut v3_walk_missing = MemoryStore::new();
+        v3_walk_missing.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        v3_walk_missing.insert("sub/zarr.json", br#"{"zarr_format":3}"#.to_vec());
+        assert_eq!(
+            open(&v3_walk_missing).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata
+        );
     }
 }
