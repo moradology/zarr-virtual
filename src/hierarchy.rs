@@ -477,12 +477,131 @@ impl ZarrHierarchy {
         }
     }
 
+    /// Every array in the hierarchy as an [`ArrayRef`], in sorted path order.
+    pub fn arrays(&self) -> impl Iterator<Item = ArrayRef<'_>> {
+        self.nodes.iter().filter_map(|(p, n)| match n {
+            ZarrNode::Array(meta) => Some(ArrayRef {
+                path: p.as_str(),
+                meta,
+            }),
+            ZarrNode::Group(_) => None,
+        })
+    }
+
+    /// Store key of chunk `coords` of the array at `path`; see [`ArrayRef::chunk_key`].
+    ///
+    /// [`ErrorKind::InvalidInput`] if there is no array at `path`, or `coords` has the wrong rank
+    /// or lies outside the chunk grid.
+    ///
+    /// ```
+    /// # use zarr_virtual::{MemoryStore, ReadLimits, ZarrHierarchy};
+    /// # futures_executor::block_on(async {
+    /// let mem = MemoryStore::from([
+    ///     (".zgroup", &br#"{"zarr_format":2}"#[..]),
+    ///     ("t/.zarray", &br#"{"zarr_format":2,"shape":[4,4],"chunks":[2,2],"dtype":"<i4","compressor":null}"#[..]),
+    /// ]);
+    /// let h = ZarrHierarchy::open(&mem, &ReadLimits::default()).await?;
+    /// assert_eq!(h.chunk_key("t", &[1, 0])?, "t/1.0");
+    /// assert!(h.chunk_key("t", &[2, 0]).is_err()); // outside the 2x2 chunk grid
+    /// assert!(h.chunk_key("t", &[0]).is_err()); // wrong rank
+    /// # Ok::<(), zarr_virtual::Error>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn chunk_key(&self, path: &str, coords: &[usize]) -> Result<String, Error> {
+        let array = self.array_ref(path).ok_or_else(|| {
+            Error::invalid_input(format!("no array at path {:?}", normalize_path(path)))
+        })?;
+        array.chunk_key(coords)
+    }
+
+    fn array_ref(&self, path: &str) -> Option<ArrayRef<'_>> {
+        let (path, node) = self.nodes.get_key_value(normalize_path(path))?;
+        match node {
+            ZarrNode::Array(meta) => Some(ArrayRef {
+                path: path.as_str(),
+                meta,
+            }),
+            ZarrNode::Group(_) => None,
+        }
+    }
+
     /// Paths of every array in the hierarchy, in sorted order.
     pub fn array_paths(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().filter_map(|(p, n)| match n {
             ZarrNode::Array(_) => Some(p.as_str()),
             ZarrNode::Group(_) => None,
         })
+    }
+}
+
+/// A borrowed array node: its path plus [`ArrayMeta`] (which it derefs to).
+///
+/// Obtained from [`ZarrHierarchy::arrays`].
+#[derive(Debug, Clone, Copy)]
+pub struct ArrayRef<'a> {
+    path: &'a str,
+    meta: &'a ArrayMeta,
+}
+
+impl<'a> ArrayRef<'a> {
+    /// Normalized path of the array (`""` for a root array).
+    pub fn path(&self) -> &'a str {
+        self.path
+    }
+
+    /// The array metadata, with the borrow's full lifetime.
+    pub fn meta(&self) -> &'a ArrayMeta {
+        self.meta
+    }
+
+    /// Number of dimensions.
+    pub fn rank(&self) -> usize {
+        self.meta.rank()
+    }
+
+    /// Full store key (`<path>/<encoded chunk key>`, or just the encoded key for a root array) of
+    /// the chunk at grid position `coords`.
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `coords.len()` differs from the array rank, or any
+    /// `coords[i]` is not below the chunk-grid size `ceil(shape[i] / chunk_shape[i])`.
+    pub fn chunk_key(&self, coords: &[usize]) -> Result<String, Error> {
+        let meta = self.meta;
+        if coords.len() != meta.shape.len() {
+            return Err(Error::invalid_input(format!(
+                "chunk coordinates have rank {} but array {:?} has rank {}",
+                coords.len(),
+                self.path,
+                meta.shape.len()
+            )));
+        }
+        let mut index = Vec::with_capacity(coords.len());
+        for (axis, ((&c, &dim), &chunk)) in coords
+            .iter()
+            .zip(&meta.shape)
+            .zip(&meta.chunk_shape)
+            .enumerate()
+        {
+            let c = c as u64;
+            // `chunk_shape` entries are validated positive at parse time.
+            let grid = dim.div_ceil(chunk);
+            if c >= grid {
+                return Err(Error::invalid_input(format!(
+                    "chunk index {c} on axis {axis} is outside the chunk grid (size {grid}) of array {:?}",
+                    self.path
+                )));
+            }
+            index.push(c);
+        }
+        let key = meta.chunk_key.key(&index);
+        Ok(join_path(self.path, &key))
+    }
+}
+
+impl std::ops::Deref for ArrayRef<'_> {
+    type Target = ArrayMeta;
+
+    fn deref(&self) -> &ArrayMeta {
+        self.meta
     }
 }
 
@@ -626,6 +745,79 @@ mod tests {
             open(&MemoryStore::new()).unwrap_err().kind(),
             ErrorKind::NotAZarrStore
         );
+    }
+
+    fn v3_array(shape: &[u64], chunks: &[u64], sep: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "uint8",
+            "fill_value": 0,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunks}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": sep}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn checked_chunk_keys_v2_and_v3() {
+        let mem = MemoryStore::from([
+            (".zgroup", br#"{"zarr_format":2}"#.to_vec()),
+            ("a/.zgroup", br#"{"zarr_format":2}"#.to_vec()),
+            (
+                "a/t/.zarray",
+                br#"{"zarr_format":2,"shape":[5,4],"chunks":[2,2],"dtype":"<i4","compressor":null}"#
+                    .to_vec(),
+            ),
+        ]);
+        let h = open(&mem).unwrap();
+        let arr = h.arrays().next().unwrap();
+        assert_eq!((arr.path(), arr.rank()), ("a/t", 2));
+        assert_eq!(arr.shape, vec![5, 4]); // Deref to ArrayMeta
+        assert_eq!(arr.chunk_key(&[2, 1]).unwrap(), "a/t/2.1"); // last (partial) chunk row
+        assert_eq!(h.chunk_key("/a/t/", &[0, 0]).unwrap(), "a/t/0.0");
+        for bad in [&[3usize, 0][..], &[0, 2], &[0], &[0, 0, 0]] {
+            assert_eq!(
+                arr.chunk_key(bad).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            h.chunk_key("nope", &[0, 0]).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            h.chunk_key("a", &[]).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let mem = MemoryStore::from([
+            (
+                "zarr.json",
+                br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+            ),
+            ("x/zarr.json", v3_array(&[4, 4], &[2, 2], "/")),
+            ("dot/zarr.json", v3_array(&[4], &[2], ".")),
+        ]);
+        let h = open(&mem).unwrap();
+        assert_eq!(h.chunk_key("x", &[1, 1]).unwrap(), "x/c/1/1");
+        assert_eq!(h.chunk_key("dot", &[1]).unwrap(), "dot/c.1");
+        assert!(h.chunk_key("x", &[2, 0]).is_err());
+        assert_eq!(
+            h.arrays().map(|a| a.path()).collect::<Vec<_>>(),
+            ["dot", "x"]
+        );
+    }
+
+    #[test]
+    fn root_array_chunk_key_has_no_leading_slash() {
+        let mem = MemoryStore::from([("zarr.json", v3_array(&[4], &[2], "/"))]);
+        let h = open(&mem).unwrap();
+        assert_eq!(h.chunk_key("", &[1]).unwrap(), "c/1");
+        let mem = MemoryStore::from([(
+            ".zarray",
+            br#"{"zarr_format":2,"shape":[4],"chunks":[2],"dtype":"<i4","compressor":null}"#
+                .to_vec(),
+        )]);
+        assert_eq!(open(&mem).unwrap().chunk_key("", &[1]).unwrap(), "1");
     }
 
     #[derive(Debug)]

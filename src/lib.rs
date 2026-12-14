@@ -196,7 +196,7 @@ mod testutil;
 
 pub use bytes::Bytes;
 pub use error::{Error, ErrorKind};
-pub use hierarchy::{Discovery, ZarrHierarchy, ZarrNode};
+pub use hierarchy::{ArrayRef, Discovery, ZarrHierarchy, ZarrNode};
 #[cfg(feature = "icechunk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "icechunk")))]
 pub use icechunk::{
