@@ -3789,3 +3789,87 @@ fn batch_ignores_a_missing_later_manifest_when_an_earlier_one_hits() {
     assert_eq!(e1.kind(), ErrorKind::NotFound);
     assert_eq!((e2.kind(), e2.key()), (e1.kind(), e1.key()));
 }
+
+/// `get_many` resolves in waves: it never fetches a manifest past a key's first hit (matching
+/// `get`), and loads each wave's distinct manifests once, even with the shared cache disabled.
+#[test]
+fn get_many_waves_stop_at_first_hit_and_dedupe_per_wave() {
+    let (snap, node) = ([31u8; 12], [32u8; 8]);
+    let (ma, mb, mc, md) = ([33u8; 12], [34u8; 12], [35u8; 12], [36u8; 12]);
+    let full = vec![(0, 2), (0, 2)];
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/grp/a".into(),
+                zarr_json: simple_array_json(),
+                shape: vec![(2, 2), (2, 2)],
+                dim_names: vec!["y".into(), "x".into()],
+                // ma: row 0, mb: row 1, mc: everything, md: everything but never stored.
+                manifests: vec![
+                    (ma, vec![(0, 1), (0, 2)]),
+                    (mb, vec![(1, 2), (0, 2)]),
+                    (mc, full.clone()),
+                    (md, full),
+                ],
+            }],
+        ),
+    );
+    let inline = |c: Vec<u32>, b: u8| TestChunk::Inline(c, vec![b]);
+    for (id, chunks) in [
+        (ma, vec![inline(vec![0, 0], 1)]),
+        (mb, vec![inline(vec![1, 0], 2)]),
+        (mc, vec![inline(vec![0, 1], 3), inline(vec![1, 1], 4)]),
+    ] {
+        mem.insert(
+            format!("manifests/{}", encode_crockford(&id)),
+            build_icechunk_manifest(id, &[(node, &chunks)]),
+        );
+    }
+    let backing = recording(mem);
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .limits(ReadLimits::default().with_max_cached_manifests(0)),
+    )
+    .unwrap();
+    let manifest_gets = |b: &RecordingStore| -> Vec<String> {
+        b.take_calls()
+            .iter()
+            .map(|c| c.target().to_string())
+            .filter(|t| t.starts_with("manifests/"))
+            .collect()
+    };
+    backing.take_calls();
+
+    // Keys resolved by wave 0 alone: only ma and mb are fetched (once each); mc/md never.
+    let out = get_many(&store, &["grp/a/c/0/0", "grp/a/c/1/0"]).unwrap();
+    assert_eq!(out, vec![Some(vec![1]), Some(vec![2])]);
+    let got = manifest_gets(&backing);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|t| !t.ends_with(&encode_crockford(&mc))));
+
+    // Mixed batch: two keys hit in wave 0, two only in wave 1 (mc, fetched once for both).
+    // md, past the hit, is never fetched, or this would fail with NotFound.
+    let out = get_many(
+        &store,
+        &["grp/a/c/0/1", "grp/a/c/0/0", "grp/a/c/1/1", "grp/a/c/1/0"],
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        vec![Some(vec![3]), Some(vec![1]), Some(vec![4]), Some(vec![2])]
+    );
+    let got = manifest_gets(&backing);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got.iter().all(|t| !t.ends_with(&encode_crockford(&md))));
+
+    // Agrees with single `get`, which also never reaches md.
+    for (key, want) in [("grp/a/c/0/1", 3u8), ("grp/a/c/1/1", 4)] {
+        assert_eq!(get(&store, key).unwrap(), Some(vec![want]));
+    }
+}
