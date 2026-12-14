@@ -451,32 +451,105 @@ async fn check_icechunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
     checked
 }
 
-/// Canonical JSON text (sorted keys, no insignificant whitespace, normalized string escapes)
-/// that keeps every number exactly as written, so precision loss is a visible mismatch.
+/// Canonical JSON text (sorted keys, last duplicate wins, no insignificant whitespace,
+/// normalized string escapes) that keeps every number exactly as written, so precision loss is
+/// a visible mismatch (`serde_json::Value` cannot even hold `10**400`).
 fn canonical_json(bytes: &[u8]) -> Option<String> {
-    use serde_json::value::RawValue;
     use std::collections::BTreeMap;
-    fn canon(raw: &RawValue) -> Option<String> {
-        let text = raw.get().trim();
-        Some(match text.as_bytes().first()? {
-            b'{' => {
-                let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(text).ok()?;
-                let mut out = Vec::with_capacity(map.len());
-                for (k, v) in &map {
-                    out.push(format!("{}:{}", serde_json::to_string(k).ok()?, canon(v)?));
-                }
-                format!("{{{}}}", out.join(","))
-            }
-            b'[' => {
-                let items: Vec<Box<RawValue>> = serde_json::from_str(text).ok()?;
-                let out: Option<Vec<String>> = items.iter().map(|v| canon(v)).collect();
-                format!("[{}]", out?.join(","))
-            }
-            b'"' => serde_json::to_string(&serde_json::from_str::<String>(text).ok()?).ok()?,
-            _ => text.to_string(),
-        })
+    struct P<'a> {
+        s: &'a str,
+        i: usize,
     }
-    canon(serde_json::from_slice::<&RawValue>(bytes).ok()?)
+    impl P<'_> {
+        fn ws(&mut self) {
+            let rest = &self.s[self.i..];
+            self.i += rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+        }
+        fn eat(&mut self, c: u8) -> bool {
+            self.ws();
+            let hit = self.s.as_bytes().get(self.i) == Some(&c);
+            self.i += usize::from(hit);
+            hit
+        }
+        fn string(&mut self) -> Option<String> {
+            self.ws();
+            let b = self.s.as_bytes();
+            let start = self.i;
+            (b.get(self.i)? == &b'"').then_some(())?;
+            self.i += 1;
+            while *b.get(self.i)? != b'"' {
+                self.i += if b[self.i] == b'\\' { 2 } else { 1 };
+            }
+            self.i += 1;
+            serde_json::from_str(&self.s[start..self.i]).ok()
+        }
+        fn value(&mut self) -> Option<String> {
+            self.ws();
+            Some(match *self.s.as_bytes().get(self.i)? {
+                b'{' => {
+                    self.i += 1;
+                    let mut map = BTreeMap::new();
+                    if !self.eat(b'}') {
+                        loop {
+                            let k = self.string()?;
+                            self.eat(b':').then_some(())?;
+                            map.insert(serde_json::to_string(&k).ok()?, self.value()?);
+                            if self.eat(b'}') {
+                                break;
+                            }
+                            self.eat(b',').then_some(())?;
+                        }
+                    }
+                    let items: Vec<String> = map.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+                    format!("{{{}}}", items.join(","))
+                }
+                b'[' => {
+                    self.i += 1;
+                    let mut items = Vec::new();
+                    if !self.eat(b']') {
+                        loop {
+                            items.push(self.value()?);
+                            if self.eat(b']') {
+                                break;
+                            }
+                            self.eat(b',').then_some(())?;
+                        }
+                    }
+                    format!("[{}]", items.join(","))
+                }
+                b'"' => serde_json::to_string(&self.string()?).ok()?,
+                _ => {
+                    let rest = &self.s[self.i..];
+                    let n = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+                        .unwrap_or(rest.len());
+                    (n > 0).then_some(())?;
+                    self.i += n;
+                    rest[..n].to_string()
+                }
+            })
+        }
+    }
+    let mut p = P {
+        s: std::str::from_utf8(bytes).ok()?,
+        i: 0,
+    };
+    let out = p.value()?;
+    p.ws();
+    (p.i == p.s.len()).then_some(out)
+}
+
+#[test]
+fn canonical_json_keeps_number_text_and_sorts_keys() {
+    let big = format!("1{}", "0".repeat(400));
+    let doc = format!(
+        "{{ \"b\": [ {big}, -1.50e+3 ], \"a\": {{\"$serde_json::private::RawValue\":\"\\u0031\"}}, \"b\": {big} }}"
+    );
+    assert_eq!(
+        canonical_json(doc.as_bytes()).unwrap(),
+        format!(r#"{{"a":{{"$serde_json::private::RawValue":"1"}},"b":{big}}}"#)
+    );
+    assert_eq!(canonical_json(b"{} x"), None);
 }
 
 fn unhex(s: &str) -> Vec<u8> {

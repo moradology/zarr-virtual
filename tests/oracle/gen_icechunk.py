@@ -24,6 +24,8 @@ ENC_FILES = {"sp ace.bin": "sp ace.bin", "pct%25.bin": "pct%.bin", "p%q.bin": "p
 for i, name in enumerate(ENC_FILES.values()):
     with open(os.path.join(obj_dir, name), "wb") as f: f.write(bytes([i + 1] * 8))
 HUGE = 123456789012345678901234567890  # not representable as f64: must round-trip textually
+BEYOND_F64 = 10**400  # exceeds f64::MAX: serde_json::Value cannot hold it at all
+RAW_VALUE_KEY = {"$serde_json::private::RawValue": "123"}  # serde_json's raw_value marker key
 prefix = "file://" + obj_dir + "/"
 
 cfg = ic.RepositoryConfig.default()
@@ -39,6 +41,8 @@ s = repo.writable_session("main")
 g = zarr.open_group(s.store, mode="w", zarr_format=3)
 g.attrs["title"] = "oracle"
 g.attrs["huge"] = HUGE
+g.attrs["beyond_f64"] = BEYOND_F64
+g.attrs["raw_value_key"] = RAW_VALUE_KEY
 a = g.create_array("temp", shape=(4, 8), chunks=(2, 4), dtype="u1", fill_value=7, compressors=None)
 a[0:2, 0:4] = np.arange(8, dtype="u1").reshape(2, 4) + 1      # 8 bytes   -> inline
 sub = g.create_group("sub")
@@ -50,6 +54,8 @@ s.store.set_virtual_ref("virt/c/0", prefix + "blob.bin", offset=10, length=2)
 s.store.set_virtual_ref("virt/c/1", prefix + "blob.bin", offset=1000, length=2)
 v.attrs["huge"] = HUGE
 v.attrs["neg"] = -HUGE
+v.attrs["beyond_f64"] = -BEYOND_F64
+v.attrs["raw_value_key"] = RAW_VALUE_KEY
 enc = g.create_array("enc", shape=(6,), chunks=(2,), dtype="u1", fill_value=0, compressors=None)
 for i, written in enumerate(ENC_FILES):
     s.store.set_virtual_ref(f"enc/c/{i}", prefix + written, offset=1, length=2)

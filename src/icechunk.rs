@@ -707,24 +707,25 @@ type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
 /// Synthesize an array's `zarr.json` from its Icechunk `user_data`.
 ///
 /// Icechunk itself serves `user_data` verbatim. To match it bit for bit (in particular, numbers
-/// such as `123456789012345678901234567890` that do not fit an `f64` must not be re-serialized
-/// through [`serde_json::Value`]), the returned document is the original `user_data` text with
-/// only the keys it lacks (`zarr_format`, `node_type`, `shape`, a scalar `chunk_grid`,
+/// such as `123456789012345678901234567890`, or a 401-digit integer beyond the `f64` range, that
+/// [`serde_json::Value`] cannot carry), the returned document is the original `user_data` text
+/// with only the keys it lacks (`zarr_format`, `node_type`, `shape`, a scalar `chunk_grid`,
 /// `dimension_names`) spliced in after the opening `{`. Empty `user_data` is synthesized from
 /// scratch.
+///
+/// The text is validated with [`json_scan`](crate::json_scan) and only the structural members
+/// are decoded; see [`structural_object`] for how `attributes` and extensions are handled.
 fn synthesize_array_meta(
     user_data: &[u8],
     shape: &[u64],
     dim_names: Option<Vec<Option<String>>>,
 ) -> Result<(ArrayMeta, Bytes), Error> {
-    let mut val: Value = if user_data.is_empty() {
-        serde_json::json!({})
+    let members = if user_data.is_empty() {
+        Vec::new()
     } else {
-        serde_json::from_slice(user_data)?
+        crate::json_scan::object_members(user_data)?
     };
-    let obj = val
-        .as_object_mut()
-        .ok_or_else(|| Error::invalid_metadata("Icechunk array user_data must be a JSON object"))?;
+    let mut obj = structural_object(&members, crate::meta::V3_ARRAY_KNOWN_FIELDS)?;
     let mut added: Vec<(&'static str, Value)> = Vec::new();
     if !obj.contains_key("zarr_format") {
         added.push(("zarr_format", serde_json::json!(3)));
@@ -756,6 +757,7 @@ fn synthesize_array_meta(
     for (k, v) in &added {
         obj.insert((*k).to_string(), v.clone());
     }
+    let val = Value::Object(obj);
     let meta = ArrayMeta::from_v3_value(&val)?;
     let doc = if user_data.is_empty() {
         serde_json::to_vec(&val)?
@@ -763,6 +765,67 @@ fn synthesize_array_meta(
         splice_object_members(user_data, &added)?
     };
     Ok((meta, Bytes::from(doc)))
+}
+
+/// Decode the top-level `members` of a validated `zarr.json` into the [`Value`] object that
+/// metadata validation inspects, without decoding user-controlled payloads:
+///
+/// - members named in `known` (other than `attributes`) are decoded strictly;
+/// - `attributes` goes through [`decode_attributes`] (lossy only for unrepresentable values);
+/// - any other member is an extension, reduced to what the extension check reads: an object
+///   keeps only its `must_understand` member, anything else becomes `null`.
+///
+/// Duplicate keys resolve like `serde_json` (the last one wins).
+fn structural_object(
+    members: &[crate::json_scan::RawMember<'_>],
+    known: &[&str],
+) -> Result<serde_json::Map<String, Value>, Error> {
+    let mut obj = serde_json::Map::new();
+    for m in members {
+        let v = if m.key == "attributes" {
+            decode_attributes(m.value)?
+        } else if known.contains(&m.key.as_str()) {
+            serde_json::from_str(m.value)?
+        } else if m.value.starts_with('{') {
+            let ext = crate::json_scan::object_members(m.value.as_bytes())?;
+            let mut stub = serde_json::Map::new();
+            if let Some(mu) = ext.iter().rev().find(|e| e.key == "must_understand") {
+                stub.insert("must_understand".into(), serde_json::from_str(mu.value)?);
+            }
+            Value::Object(stub)
+        } else {
+            Value::Null
+        };
+        obj.insert(m.key.clone(), v);
+    }
+    Ok(obj)
+}
+
+/// Decode a raw `attributes` value for the typed [`GroupMeta`] / [`ArrayMeta`] view.
+///
+/// An object yields an object whose members are decoded one by one; a member whose value
+/// [`serde_json::Value`] cannot represent (a number beyond the `f64` range, such as `1e400`)
+/// is left out of the typed view. The served `zarr.json` always keeps it verbatim. Any other
+/// value is decoded as is (so `null` and malformed non-objects reach the usual validation).
+fn decode_attributes(raw: &str) -> Result<Value, Error> {
+    if !raw.starts_with('{') {
+        return Ok(serde_json::from_str(raw)?);
+    }
+    let members = crate::json_scan::object_members(raw.as_bytes())?;
+    Ok(Value::Object(decode_members_lossy(
+        members.iter().map(|m| (m.key.as_str(), m.value)),
+    )))
+}
+
+/// Decode `(key, raw value)` pairs (last duplicate wins), skipping values that
+/// [`serde_json::Value`] cannot represent.
+fn decode_members_lossy<'a>(
+    members: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> serde_json::Map<String, Value> {
+    let last: BTreeMap<&str, &str> = members.into_iter().collect();
+    last.into_iter()
+        .filter_map(|(k, raw)| Some((k.to_string(), serde_json::from_str(raw).ok()?)))
+        .collect()
 }
 
 /// Insert `members` at the start of the JSON object `text` (already validated as an object),
@@ -800,58 +863,69 @@ fn splice_object_members(text: &[u8], members: &[(&str, Value)]) -> Result<Vec<u
 /// Parse a group's Icechunk `user_data` into its [`GroupMeta`] and synthesized `zarr.json`.
 ///
 /// The document is always `{"attributes":…,"node_type":"group","zarr_format":3}` (other
-/// top-level members such as a stale `consolidated_metadata` are dropped: the snapshot is the
-/// authoritative hierarchy), but attribute values are copied as their original JSON text so
-/// big integers and other numbers keep their exact spelling.
+/// top-level members such as a stale `consolidated_metadata` are dropped, never even decoded:
+/// the snapshot is the authoritative hierarchy), but attribute values are copied as their
+/// original JSON text so big integers and other numbers keep their exact spelling. The typed
+/// [`GroupMeta::attributes`] view follows [`decode_attributes`].
 fn parse_group_meta(user_data: &[u8]) -> Result<(GroupMeta, Bytes), Error> {
     if user_data.is_empty() {
         let group = GroupMeta::default();
         return Ok((group, group_zarr_json(None)));
     }
-    let val: Value = serde_json::from_slice(user_data)?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| Error::invalid_metadata("Icechunk group user_data must be a JSON object"))?;
-    let is_zarr_v3_doc = obj.contains_key("zarr_format")
-        || obj.contains_key("node_type")
-        || obj.contains_key("attributes");
-    if obj.contains_key("zarr_format") {
-        crate::meta::check_zarr_format(&val, 3)?;
-    }
-    if let Some(nt) = obj.get("node_type")
-        && nt.as_str() != Some("group")
-    {
-        return Err(Error::invalid_metadata(format!(
-            "Icechunk group user_data has invalid node_type {nt}"
-        )));
-    }
-    // Same top-level members (last duplicate wins, like `Value`), but as unparsed JSON text.
-    let raw: BTreeMap<String, Box<serde_json::value::RawValue>> =
-        serde_json::from_slice(user_data)?;
+    let members = crate::json_scan::object_members(user_data)?;
+    let has = |k: &str| members.iter().any(|m| m.key == k);
+    let is_zarr_v3_doc = has("zarr_format") || has("node_type") || has("attributes");
     if is_zarr_v3_doc {
+        // Everything but `consolidated_metadata` (known, so never inspected) is structural.
+        let rest: Vec<_> = members
+            .iter()
+            .filter(|m| m.key != "consolidated_metadata")
+            .cloned()
+            .collect();
+        let val = Value::Object(structural_object(
+            &rest,
+            crate::meta::V3_GROUP_KNOWN_FIELDS,
+        )?);
+        crate::meta::check_zarr_format(&val, 3)?;
+        if let Some(nt) = val.get("node_type")
+            && nt.as_str() != Some("group")
+        {
+            return Err(Error::invalid_metadata(format!(
+                "Icechunk group user_data has invalid node_type {nt}"
+            )));
+        }
         crate::meta::check_v3_group_extensions(&val)?;
         let attrs = crate::meta::parse_v3_attributes(&val)?;
-        let raw_attrs = if attrs.is_empty() {
-            None
-        } else {
-            raw.get("attributes").map(|r| r.get().to_string())
-        };
+        let raw_attrs = members
+            .iter()
+            .rev()
+            .find(|m| m.key == "attributes")
+            .map(|m| m.value)
+            .filter(|raw| raw.starts_with('{'))
+            .filter(|raw| {
+                crate::json_scan::object_members(raw.as_bytes()).is_ok_and(|m| !m.is_empty())
+            })
+            .map(str::to_string);
         return Ok((GroupMeta::new(attrs), group_zarr_json(raw_attrs)));
     }
     let keep = |k: &str| !matches!(k, "zarr_format" | "node_type" | "consolidated_metadata");
-    let attrs = obj
+    // Same top-level members (last duplicate wins, like `Value`), as unparsed JSON text.
+    let raw: BTreeMap<&str, &str> = members
         .iter()
-        .filter(|(k, _)| keep(k))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .filter(|m| keep(&m.key))
+        .map(|m| (m.key.as_str(), m.value))
+        .collect();
+    let attrs = decode_members_lossy(raw.iter().map(|(k, v)| (*k, *v)))
+        .into_iter()
         .collect::<BTreeMap<_, _>>();
     let mut raw_attrs = String::from("{");
-    for (k, v) in raw.iter().filter(|(k, _)| keep(k)) {
+    for (k, v) in &raw {
         if raw_attrs.len() > 1 {
             raw_attrs.push(',');
         }
         raw_attrs.push_str(&serde_json::to_string(k)?);
         raw_attrs.push(':');
-        raw_attrs.push_str(v.get());
+        raw_attrs.push_str(v);
     }
     raw_attrs.push('}');
     Ok((GroupMeta::new(attrs), group_zarr_json(Some(raw_attrs))))
@@ -1160,18 +1234,21 @@ enum VccPolicy {
 
 impl VccPolicy {
     /// Percent-decode `file://` prefixes with [`decode_file_location`] so they compare against
-    /// decoded virtual locations. A prefix that cannot be decoded is kept verbatim, so it can
-    /// never match a decoded location (fail closed).
+    /// decoded virtual locations.
+    ///
+    /// A prefix that cannot be decoded (an escape for a separator or control character, or a
+    /// path that is not UTF-8, such as `file:///data/%FF/`) is dropped: kept verbatim it could
+    /// still textually match some *decoded* location (`file:///data/%25FF/x` decodes to
+    /// `file:///data/%FF/x`). Dropping only narrows the allowlist, and the policy stays
+    /// `Declared`, so a list whose every prefix is invalid denies everything (fail closed)
+    /// rather than becoming `Undeclared`.
     fn normalized(self) -> Self {
         match self {
             Self::Undeclared => Self::Undeclared,
             Self::Declared(prefixes) => Self::Declared(
                 prefixes
-                    .into_iter()
-                    .map(|p| match decode_file_location(&p) {
-                        Ok(Cow::Owned(decoded)) => decoded,
-                        _ => p,
-                    })
+                    .iter()
+                    .filter_map(|p| decode_file_location(p).ok().map(Cow::into_owned))
                     .collect(),
             ),
         }

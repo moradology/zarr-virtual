@@ -216,7 +216,7 @@ fn positive_u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, Error> {
     Ok(dims)
 }
 
-const V3_ARRAY_KNOWN_FIELDS: &[&str] = &[
+pub(crate) const V3_ARRAY_KNOWN_FIELDS: &[&str] = &[
     "zarr_format",
     "node_type",
     "shape",
@@ -230,7 +230,7 @@ const V3_ARRAY_KNOWN_FIELDS: &[&str] = &[
     "dimension_names",
 ];
 
-const V3_GROUP_KNOWN_FIELDS: &[&str] = &[
+pub(crate) const V3_GROUP_KNOWN_FIELDS: &[&str] = &[
     "zarr_format",
     "node_type",
     "attributes",

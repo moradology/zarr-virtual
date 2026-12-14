@@ -4135,3 +4135,176 @@ fn splice_object_members_handles_empty_and_padded_objects() {
         r#"{"q\"":"x","a":2}"#
     );
 }
+
+/// A container prefix that does not percent-decode (`%FF` is not UTF-8) must not survive
+/// normalization verbatim: it would textually match the *decoded* form of
+/// `file:///data/%25FF/blob.bin`, i.e. `file:///data/%FF/blob.bin`.
+#[test]
+fn undecodable_container_prefixes_are_dropped_not_kept_verbatim() {
+    let declared = |p: &[&str]| VccPolicy::Declared(p.iter().map(|s| s.to_string()).collect());
+    assert_eq!(declared(&["file:///data/%FF/"]).normalized(), declared(&[]));
+    assert_eq!(
+        declared(&[
+            "file:///data/%FF/",
+            "file:///ok/%20x/",
+            "file:///a%2Fb/",
+            "s3://b/%FF/"
+        ])
+        .normalized(),
+        declared(&["file:///ok/ x/", "s3://b/%FF/"])
+    );
+    // Empty stays an explicit (deny-all) declaration; undeclared stays undeclared.
+    assert_eq!(declared(&[]).normalized(), declared(&[]));
+    assert_eq!(VccPolicy::Undeclared.normalized(), VccPolicy::Undeclared);
+
+    let (snap, man, node) = ([31u8; 12], [32u8; 12], [33u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[TestChunk::Virtual(
+            vec![0, 0],
+            "file:///data/%25FF/blob.bin".into(),
+            0,
+            2,
+        )],
+    );
+    mem.insert("file:///data/%FF/blob.bin", vec![1, 2]);
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: file:///data/%FF/\n".to_vec(),
+    );
+    let backing = recording(mem);
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath)),
+    )
+    .unwrap();
+    backing.take_calls();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert!(!backing.take_calls().iter().any(is_external));
+}
+
+/// `serde_json::Value` cannot hold a 401-digit integer (beyond `f64::MAX`), and must not be
+/// confused by an object keyed `"$serde_json::private::RawValue"`: both are ordinary JSON that
+/// Icechunk serves verbatim, so arrays and groups must open and serve them unchanged.
+#[test]
+fn zarr_json_with_unrepresentable_numbers_and_raw_value_keys_opens_verbatim() {
+    let big = format!("1{}", "0".repeat(400));
+    let rv = r#"{"$serde_json::private::RawValue":"123"}"#;
+    let attrs = format!(r#"{{"big":{big},"neg":-{big},"exp":1e400,"rv":{rv},"small":1}}"#);
+    let snap = [34u8; 12];
+    let array = format!(
+        r#"{{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2]}}}},"chunk_key_encoding":{{"name":"default"}},"fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{attrs},"ext":{{"must_understand":false,"n":{big}}}}}"#
+    );
+    // Missing keys still get spliced in front of the untouched original text.
+    let partial = format!(
+        r#"{{"data_type":"uint8","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2]}}}},"fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{attrs}}}"#
+    );
+    let group = format!(
+        r#"{{"zarr_format":3,"node_type":"group","attributes":{attrs},"consolidated_metadata":{{"kind":"inline","metadata":{{"x":{big}}}}}}}"#
+    );
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            group.as_bytes(),
+            &[
+                TestArraySpec {
+                    node_id: [1; 8],
+                    path: "/full".into(),
+                    zarr_json: array.clone().into_bytes(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec![],
+                    manifests: vec![],
+                },
+                TestArraySpec {
+                    node_id: [2; 8],
+                    path: "/partial".into(),
+                    zarr_json: partial.clone().into_bytes(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec![],
+                    manifests: vec![],
+                },
+            ],
+        ),
+    );
+    let store = open(IcechunkStore::builder(mem).version(snapshot_ref(&snap))).unwrap();
+    let text = |key: &str| String::from_utf8(get(&store, key).unwrap().unwrap()).unwrap();
+
+    assert_eq!(text("full/zarr.json"), array);
+    let head = r#"{"zarr_format":3,"node_type":"array","shape":[4],"#;
+    assert_eq!(
+        text("partial/zarr.json"),
+        format!("{head}{}", &partial[1..])
+    );
+    assert_eq!(
+        text("zarr.json"),
+        format!(r#"{{"attributes":{attrs},"node_type":"group","zarr_format":3}}"#)
+    );
+
+    // The typed views keep every representable attribute (the `RawValue`-keyed one as a
+    // plain object) and leave out only the numbers `Value` cannot carry.
+    let rv_val = serde_json::json!({"$serde_json::private::RawValue": "123"});
+    let (group_meta, _) = parse_group_meta(group.as_bytes()).unwrap();
+    let (array_meta, _) = synthesize_array_meta(array.as_bytes(), &[4], None).unwrap();
+    for attrs in [&group_meta.attributes, &array_meta.attributes] {
+        assert_eq!(attrs.keys().collect::<Vec<_>>(), ["rv", "small"]);
+        assert_eq!(attrs["rv"], rv_val);
+    }
+    // The legacy attribute-only group form takes the same path.
+    let (legacy, bytes) =
+        parse_group_meta(format!(r#"{{"b":{big},"rv":{rv}}}"#).as_bytes()).unwrap();
+    assert_eq!(legacy.attributes["rv"], rv_val);
+    assert_eq!(
+        String::from_utf8(bytes.to_vec()).unwrap(),
+        format!(r#"{{"attributes":{{"b":{big},"rv":{rv}}},"node_type":"group","zarr_format":3}}"#)
+    );
+}
+
+#[test]
+fn malformed_or_too_deep_user_data_is_rejected() {
+    let deep = format!(
+        r#"{{"zarr_format":3,"attributes":{{"a":{}1{}}}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let huge_deep = format!(r#"{{"attributes":{{"a":{}"#, "[".repeat(1_000_000));
+    let bad: Vec<Vec<u8>> = [
+        r#"{"attributes":{"a":1,}}"#,
+        r#"{"attributes":{"a":1}} // c"#,
+        "\u{feff}{}",
+        "[]",
+        r#"{"attributes":{"a":"\q"}}"#,
+        r#"{"attributes":{"a":"open}}"#,
+        r#"{"attributes":{"a":[1}}"#,
+        r#"{"attributes":{"a":01}}"#,
+        r#"{"attributes":{"a":1e}}"#,
+        r#"{"consolidated_metadata":{"a":01},"zarr_format":3}"#,
+        deep.as_str(),
+        huge_deep.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .chain([b"{\"attributes\":{\"a\":\"\xFF\"}}".to_vec()])
+    .collect();
+    for doc in &bad {
+        let shown = String::from_utf8_lossy(doc);
+        let shown = &shown[..shown.len().min(80)];
+        assert_eq!(
+            parse_group_meta(doc).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata,
+            "group {shown}"
+        );
+        assert_eq!(
+            synthesize_array_meta(doc, &[4], None).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata,
+            "array {shown}"
+        );
+    }
+}
