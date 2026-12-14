@@ -5,10 +5,11 @@ use zarr_virtual::{ChunkKeyEncoding, MemoryStore, ReadLimits, ZarrHierarchy, Zar
 
 #[test]
 fn metadata_traits() {
+    fn clone_hash<T: Clone + Hash>() {}
     fn copy_hash<T: Copy + Hash>() {}
     fn hash_ord<T: Hash + Ord>() {}
     fn comparable<T: PartialEq>() {}
-    copy_hash::<ReadLimits>();
+    clone_hash::<ReadLimits>();
     copy_hash::<ChunkKeyEncoding>();
     hash_ord::<ZarrVersion>();
     assert!(ZarrVersion::V2 < ZarrVersion::V3);

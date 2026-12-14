@@ -373,7 +373,7 @@ fn kerchunk_template_expansion_is_capped_per_target() {
         "m.json",
         &manifest,
         EndpointPolicy::default(),
-        limits,
+        limits.clone(),
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
@@ -415,7 +415,7 @@ fn kerchunk_template_expansion_is_capped_cumulatively() {
         "m.json",
         &manifest,
         EndpointPolicy::default(),
-        limits,
+        limits.clone(),
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
@@ -542,7 +542,7 @@ fn whole_object_reads_are_bounded() {
         "https://cdn.example/m.json",
         &manifest,
         EndpointPolicy::default(),
-        limits,
+        limits.clone(),
     )
     .unwrap();
     // A transport that ignores max_bytes is caught on what comes back.
@@ -581,7 +581,7 @@ fn icechunk_snapshot_objects_are_bounded_before_decoding() {
         run(IcechunkStore::builder(backing)
             .version(IcechunkRef::Snapshot(snap_id.clone()))
             .config_yaml(ConfigYaml::Absent)
-            .limits(limits)
+            .limits(limits.clone())
             .open())
         .unwrap_err()
     };

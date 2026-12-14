@@ -23,7 +23,7 @@ const DEFAULT_MAX_HIERARCHY_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// assert_eq!(limits.max_chunk_bytes(), 8 * 1024 * 1024);
 /// assert_eq!(limits.max_cached_manifests(), 16);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Copy, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReadLimits {
     max_manifest_bytes: usize,
     max_kerchunk_manifest_bytes: usize,
