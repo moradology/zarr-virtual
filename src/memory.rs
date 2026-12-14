@@ -50,6 +50,24 @@ impl Default for MemoryStore {
     }
 }
 
+/// Build a local store from `(key, value)` pairs (later duplicates replace earlier ones).
+///
+/// ```
+/// use zarr_virtual::MemoryStore;
+///
+/// let mem = MemoryStore::from([("a/b", "hello"), ("c", "x")]);
+/// assert_eq!(mem.len(), 2);
+/// ```
+impl<K: Into<String>, V: Into<Bytes>, const N: usize> From<[(K, V); N]> for MemoryStore {
+    fn from(pairs: [(K, V); N]) -> Self {
+        let mut store = Self::new();
+        for (k, v) in pairs {
+            store.insert(k, v);
+        }
+        store
+    }
+}
+
 impl MemoryStore {
     /// An empty, local-origin store.
     pub fn new() -> Self {
@@ -232,6 +250,15 @@ impl Store for MemoryStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn from_array_of_pairs() {
+        let mem = MemoryStore::from([("/a/b", &b"x"[..]), ("a/b", b"y")]);
+        assert_eq!(mem.len(), 1);
+        let mem = MemoryStore::from([(String::from("k"), vec![1u8, 2])]);
+        assert_eq!(mem.len(), 1);
+        assert_eq!(MemoryStore::from([] as [(&str, &str); 0]).len(), 0);
+    }
+
     use super::*;
     use crate::ErrorKind;
     use crate::store::ByteRange;

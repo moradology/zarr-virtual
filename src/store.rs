@@ -153,6 +153,14 @@ impl fmt::Display for ByteRange {
     }
 }
 
+impl From<ByteRange> for Range<u64> {
+    /// The half-open `offset..end` range.
+    #[inline]
+    fn from(r: ByteRange) -> Self {
+        r.offset()..r.end()
+    }
+}
+
 impl TryFrom<Range<u64>> for ByteRange {
     type Error = Error;
 
@@ -325,6 +333,26 @@ pub trait Store: MaybeSend + MaybeSync {
         key: &'a str,
         opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<GetResult>, Error>> + MaybeSend;
+
+    /// Read the whole object at `key`; `Ok(None)` means it does not exist.
+    ///
+    /// Shorthand for [`get`](Self::get) with default [`GetOptions`], returning just the bytes.
+    ///
+    /// ```
+    /// # use zarr_virtual::{MemoryStore, Store};
+    /// # futures_executor::block_on(async {
+    /// let mem = MemoryStore::from([("a/b", "hi")]);
+    /// assert_eq!(mem.read("a/b").await?.as_deref(), Some(&b"hi"[..]));
+    /// assert_eq!(mem.read("missing").await?, None);
+    /// # Ok::<(), zarr_virtual::Error>(())
+    /// # }).unwrap();
+    /// ```
+    fn read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<Bytes>, Error>> + MaybeSend {
+        async move { Ok(self.get(key, GetOptions::default()).await?.map(|r| r.bytes)) }
+    }
 
     /// Whether this store's data is local or remote. Network transports return
     /// [`Origin::Remote`]; there is deliberately no default.
@@ -795,6 +823,20 @@ impl ChunkResolver for DynChunkResolver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_range_into_std_range_and_store_read() {
+        let r = ByteRange::from_offset_len(10, 5).unwrap();
+        assert_eq!(Range::<u64>::from(r), 10..15);
+        let back: Range<u64> = r.into();
+        assert_eq!(ByteRange::try_from(back).unwrap(), r);
+
+        let mem = crate::MemoryStore::from([("k", "v")]);
+        futures_executor::block_on(async {
+            assert_eq!(mem.read("k").await.unwrap().unwrap(), Bytes::from("v"));
+            assert_eq!(mem.read("nope").await.unwrap(), None);
+        });
+    }
+
     use super::*;
 
     #[test]
