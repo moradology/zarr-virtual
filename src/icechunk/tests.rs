@@ -3676,3 +3676,116 @@ fn parse_vcc_policy_ignores_nested_prefix_keys() {
         }
     }
 }
+
+/// A batch spanning two manifests fetches each exactly once, even with the shared cache off.
+#[test]
+fn get_many_loads_each_distinct_manifest_once_even_with_zero_cache() {
+    let (snap, node) = ([21u8; 12], [22u8; 8]);
+    let (m1, m2) = ([23u8; 12], [24u8; 12]);
+    let zarr_json = serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "data_type": "uint8",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap();
+    // 4x4 chunk grid; manifest 1 owns chunk rows 0..2, manifest 2 rows 2..4.
+    let chunks = |rows: std::ops::Range<u32>| -> Vec<TestChunk> {
+        rows.flat_map(|i| {
+            (0..4u32).map(move |j| TestChunk::Inline(vec![i, j], vec![(i * 4 + j) as u8]))
+        })
+        .collect()
+    };
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/a".into(),
+                zarr_json,
+                shape: vec![(8, 4), (8, 4)],
+                dim_names: vec!["y".into(), "x".into()],
+                manifests: vec![(m1, vec![(0, 2), (0, 4)]), (m2, vec![(2, 4), (0, 4)])],
+            }],
+        ),
+    );
+    for (id, rows) in [(m1, 0..2), (m2, 2..4)] {
+        mem.insert(
+            format!("manifests/{}", encode_crockford(&id)),
+            build_test_manifest(id, node, &chunks(rows)),
+        );
+    }
+    let backing = recording(mem);
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .limits(ReadLimits::default().with_max_cached_manifests(0)),
+    )
+    .unwrap();
+    backing.take_calls();
+
+    let keys: Vec<String> = (0..4)
+        .flat_map(|i| (0..4).map(move |j| format!("a/c/{i}/{j}")))
+        .collect();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let out = run(store.get_many(&refs, 4)).unwrap();
+    for (n, v) in out.iter().enumerate() {
+        assert_eq!(v.as_deref(), Some(&[n as u8][..]));
+    }
+    let manifest_gets = backing
+        .take_calls()
+        .iter()
+        .filter(|c| c.target().starts_with("manifests/"))
+        .count();
+    assert_eq!(manifest_gets, 2);
+}
+
+#[test]
+fn batch_ignores_a_missing_later_manifest_when_an_earlier_one_hits() {
+    let (snap, man1, man2, node) = ([6u8; 12], [8u8; 12], [0x77u8; 12], [9u8; 8]);
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/grp/a".into(),
+                zarr_json: simple_array_json(),
+                shape: vec![(2, 2), (2, 2)],
+                dim_names: vec!["y".into(), "x".into()],
+                // Both manifests cover the whole grid; the second is never stored.
+                manifests: vec![(man1, vec![(0, 2), (0, 2)]), (man2, vec![(0, 2), (0, 2)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man1)),
+        build_icechunk_manifest(
+            man1,
+            &[(node, &[TestChunk::Inline(vec![0, 0], vec![1, 2])])],
+        ),
+    );
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+
+    // Hit in manifest 1: manifest 2 is never reached, singly or in a batch.
+    let key = "grp/a/c/0/0";
+    let single = get(&store, key).unwrap();
+    assert!(single.is_some());
+    assert_eq!(get_many(&store, &[key]).unwrap(), vec![single]);
+
+    // A miss in manifest 1 does reach manifest 2: both paths report the same NotFound.
+    let miss = "grp/a/c/1/1";
+    let e1 = get(&store, miss).unwrap_err();
+    let e2 = get_many(&store, &[miss]).unwrap_err();
+    assert_eq!(e1.kind(), ErrorKind::NotFound);
+    assert_eq!((e2.kind(), e2.key()), (e1.kind(), e1.key()));
+}
