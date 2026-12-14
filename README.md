@@ -1,16 +1,66 @@
 # `zarr-virtual`
 
-Read-only resolver for virtual Zarr stores in pure Rust: Icechunk repositories (on-disk spec v1 and v2) and Kerchunk v1 reference manifests. It is sans-IO: you supply a small async `Store` for byte access, and the crate turns Zarr keys into inline bytes, byte ranges or authorized external reads.
+Read virtual Zarr data (Icechunk v1/v2 repositories and Kerchunk v1 manifests) from a browser, an edge worker or your own HTTP client, in pure Rust, without pulling in a storage stack.
 
-Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+- **SSRF protection enforced by the type system.** Manifests are untrusted input. Every external read takes an `AuthorizedUri`, and only `EndpointPolicy` can issue one, so no code path reaches a manifest-supplied URL without passing the policy.
+- **A two-method `Store`.** Implement `get` and `origin` over whatever transport you have. The trait works for `!Send` futures and is clean for `wasm32-unknown-unknown`. No `tokio`, `object_store`, cloud SDKs or Arrow.
+- `#![forbid(unsafe_code)]`. MSRV: Rust 1.88. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-- No `tokio`, `object_store`, cloud SDKs or Arrow. Dependencies: `serde_json`, `bytes`, `futures-util`, plus `base64` (Kerchunk) and `ruzstd` (Icechunk).
-- `#![forbid(unsafe_code)]`; builds for `wasm32-unknown-unknown`.
-- MSRV: Rust 1.88.
+## Example
 
-## Why it exists
+```rust
+use zarr_virtual::{
+    ChunkLocation, ChunkResolver, EndpointPolicy, KerchunkStore, LocalTargets, MemoryStore, Store,
+};
 
-The official `icechunk` crate is a full transactional read/write engine built on `object_store` and cloud SDKs. If you only need to *read* Icechunk snapshots and manifests, or Kerchunk reference JSON, from a browser, an edge worker or your own HTTP client, `zarr-virtual` asks you to implement one trait with two required methods (`get` and `origin`). It does not bring a storage stack with it.
+# futures_executor::block_on(async {
+// The object the manifest points into (served from memory here).
+let backing = MemoryStore::from([("data/granule.bin", vec![1u8, 2, 3, 4, 5, 6, 7, 8])]);
+
+let manifest = serde_json::json!({
+    "version": 1,
+    "templates": { "d": "data" },
+    "refs": {
+        ".zgroup": "{\"zarr_format\":2}",
+        "temp/.zarray": "{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[1,2],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":0}",
+        "temp/0.0": ["{{d}}/granule.bin", 0, 2],  // byte range
+        "temp/1.0": "base64:CQo="                 // inline payload
+    }
+});
+let store = KerchunkStore::builder(backing)
+    .manifest_uri("manifest.json")
+    // Local targets are refused unless you opt in.
+    .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+    .parse(&serde_json::to_vec(&manifest)?)?;
+
+// Discover arrays, build chunk keys, read bytes.
+let tree = store.open_hierarchy().await?;
+for array in tree.arrays() {
+    let key = array.chunk_key(&[0, 0])?; // "temp/0.0"
+    let bytes = store.read(&key).await?.expect("chunk present");
+    assert_eq!(&bytes[..], &[1, 2]);
+}
+
+// Or ask only *where* a chunk lives, without reading it.
+match store.resolve("temp/1.0").await? {
+    Some(ChunkLocation::Inline(b)) => assert_eq!(&b[..], &[9, 10]),
+    other => panic!("unexpected {other:?}"),
+}
+assert!(store.read("temp/9.9").await?.is_none()); // hole
+# Ok::<(), Box<dyn std::error::Error>>(())
+# }).unwrap();
+```
+
+Bring your own transport by implementing `Store` (see [`examples/custom_store.rs`](examples/custom_store.rs)):
+
+```rust,ignore
+impl Store for MyHttpStore {
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+        /* fetch `key`, honour opts.range / opts.max_bytes; None on 404 */
+    }
+    fn origin(&self) -> Origin { Origin::Remote }
+}
+```
 
 ## Install
 
@@ -21,44 +71,10 @@ The crate is not yet on crates.io. Depend on it from Git:
 zarr-virtual = { git = "https://github.com/moradology/zarr-virtual" }
 ```
 
-Run the bundled example (an in-memory Kerchunk store):
+Run a bundled example:
 
 ```sh
 cargo run --example kerchunk_quickstart
-```
-
-## Example (Kerchunk)
-
-```rust
-use zarr_virtual::{EndpointPolicy, GetOptions, KerchunkStore, LocalTargets, MemoryStore, Store};
-
-# futures_executor::block_on(async {
-let mut backing = MemoryStore::new();
-backing.insert("data/granule.bin", vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
-
-let manifest = serde_json::json!({
-    "version": 1,
-    "templates": { "d": "data" },
-    "refs": {
-        ".zgroup": "{\"zarr_format\":2}",
-        "temp/.zarray": "{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[1,2],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":0}",
-        "temp/0.0": ["{{d}}/granule.bin", 0, 2],
-        "temp/1.0": "base64:CQo="
-    }
-});
-let store = KerchunkStore::builder(backing)
-    .manifest_uri("manifest.json")
-    .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
-    .parse(&serde_json::to_vec(&manifest)?)?;
-
-let hierarchy = store.open_hierarchy().await?;
-assert_eq!(hierarchy.array("temp").unwrap().shape, vec![2, 2]);
-let read = |key| store.get(key, GetOptions::default());
-assert_eq!(&read("temp/0.0").await?.unwrap().bytes[..], &[1, 2]);
-assert_eq!(&read("temp/1.0").await?.unwrap().bytes[..], &[9, 10]);
-assert!(read("temp/9.9").await?.is_none()); // hole
-# Ok::<(), Box<dyn std::error::Error>>(())
-# }).unwrap();
 ```
 
 ## Example (Icechunk)
@@ -124,7 +140,7 @@ cargo test --doc --all-features
 tests/oracle/run.sh   # differential oracle; needs `uv` and network access
 ```
 
-The oracle generates fixtures with pinned reference implementations (fsspec's `ReferenceFileSystem` and the Python `icechunk` package, writing on-disk spec v1 and v2) and checks that `zarr-virtual` returns the same bytes. CI runs it on every pull request. Releases are tagged only after the oracle passes on the tagged commit.
+The oracle generates fixtures with pinned reference implementations (fsspec's `ReferenceFileSystem` and the Python `icechunk` package, writing on-disk spec v1 and v2) and checks that `zarr-virtual` returns the same bytes. CI runs it on every pull request. Releases are tagged only after the oracle passes on the tagged commit; see [RELEASING.md](RELEASING.md).
 
 ## License
 
