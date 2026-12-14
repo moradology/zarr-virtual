@@ -30,12 +30,12 @@ use std::sync::{Arc, Mutex};
 use arbitrary::Arbitrary;
 use futures_executor::block_on;
 use libfuzzer_sys::fuzz_target;
+use std::future::{self, Future};
 use zarr_virtual::fixture::{
     IcechunkArraySpec, IcechunkTestChunk, MANIFEST_FILE_TYPE, REPO_FILE_TYPE, SNAPSHOT_FILE_TYPE,
     build_icechunk_manifest, build_icechunk_repo_v2, build_icechunk_snapshot, encode_crockford,
     unwrap_icechunk_file, wrap_icechunk_binary,
 };
-use std::future::{self, Future};
 use zarr_virtual::{
     AuthorizedUri, ByteRange, Bytes, ConfigYaml, EndpointPolicy, Error, ErrorKind, GetOptions,
     GetRange, GetResult, IcechunkRef, IcechunkStore, LocalTargets, MaybeSend, Origin, ReadLimits,
@@ -529,12 +529,21 @@ fn run(input: Input) {
         }
     };
 
+    let has_v2_repo = matches!(input.reference, RefSpec::DefaultViaRepo);
     // `config.yaml`: fetched from the repository, passed as bytes (never in the repository, so
-    // never corrupted), or ignored even when present.
+    // never corrupted), or ignored even when present. In a v2 repository (`repo` present),
+    // `ConfigYaml::Fetch` uses the authoritative `repo` object (whose slot 9 config is absent
+    // here -> `Undeclared`) and ignores any retained legacy v1 `config.yaml`.
     let config_body = input.vcc.map(|v| pick(CONFIGS, v).as_bytes().to_vec());
     let source = (flags >> 5) & 3;
+    let config_yaml = match source {
+        1 => ConfigYaml::Bytes(config_body.as_deref().unwrap_or_default()),
+        2 => ConfigYaml::Absent,
+        _ => ConfigYaml::Fetch,
+    };
     let mut containers = match input.vcc {
-        Some(v) if source != 2 => containers_of(v),
+        Some(v) if matches!(config_yaml, ConfigYaml::Bytes(_)) => containers_of(v),
+        Some(v) if matches!(config_yaml, ConfigYaml::Fetch) && !has_v2_repo => containers_of(v),
         _ => Containers::Undeclared,
     };
     if source != 1
@@ -542,11 +551,6 @@ fn run(input: Input) {
     {
         objects.map.insert("config.yaml".into(), body.clone());
     }
-    let config_yaml = match source {
-        1 => ConfigYaml::Bytes(config_body.as_deref().unwrap_or_default()),
-        2 => ConfigYaml::Absent,
-        _ => ConfigYaml::Fetch,
-    };
     if matches!(config_yaml, ConfigYaml::Bytes(_)) && config_body.is_none() {
         containers = Containers::Undeclared;
     }
@@ -577,7 +581,8 @@ fn run(input: Input) {
                 obj[at] ^= m.byte;
             }
             corrupted = true;
-            config_corrupted |= key == "config.yaml" && matches!(config_yaml, ConfigYaml::Fetch);
+            config_corrupted |= matches!(config_yaml, ConfigYaml::Fetch)
+                && ((!has_v2_repo && key == "config.yaml") || (has_v2_repo && key == "repo"));
         }
     }
 
