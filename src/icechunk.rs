@@ -14,6 +14,10 @@
 //!   through the shared read pipeline, enforcing the repository's `virtual_chunk_containers` and
 //!   the [`EndpointPolicy`]. Icechunk's URL-encoded `file://` locations are percent-decoded once,
 //!   so [`Store::get_external`] always sees a literal filesystem path.
+//! - Decodes spec-v2 compressed virtual chunk locations (`ChunkRef.compressed_location`, which
+//!   Icechunk 2.x writes by default from 1000 virtual refs per manifest): one Zstd frame per ref,
+//!   compressed against the manifest's trained `location_dictionary`. Dictionary size, frame
+//!   window, decoded length (1024 bytes, as in Icechunk) and total decoding work are all capped.
 //! - Serves each node's `zarr.json` from the snapshot's `user_data` without re-serializing
 //!   numbers (arrays keep the original bytes, with only missing required keys spliced in).
 
@@ -1034,6 +1038,209 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
     Ok(ParsedSnapshot { snapshot_id, nodes })
 }
 
+/// `Manifest.compression_algorithm`: locations are plain `ChunkRef.location` strings.
+const LOCATION_COMPRESSION_NONE: u8 = 0;
+/// `Manifest.compression_algorithm`: `ChunkRef.compressed_location` holds a Zstd frame
+/// compressed against `Manifest.location_dictionary` (the schema default).
+const LOCATION_COMPRESSION_ZSTD_DICT: u8 = 1;
+/// Longest virtual chunk location a compressed reference may decode to. Icechunk decompresses
+/// into a buffer of exactly this size, so anything longer is unreadable there too.
+const MAX_COMPRESSED_LOCATION_BYTES: usize = 1024;
+/// Largest accepted `Manifest.location_dictionary`. Icechunk trains 16 KiB dictionaries by
+/// default (`dictionary_max_size_bytes`); Zstd's own trainer defaults to 110 KiB.
+const MAX_LOCATION_DICTIONARY_BYTES: usize = 1024 * 1024;
+/// Zstd window a compressed location may declare. A location is at most
+/// [`MAX_COMPRESSED_LOCATION_BYTES`] long, so real frames need next to nothing; this is the
+/// most a hostile frame can make the decoder buffer before its output is seen to be oversized.
+const MAX_LOCATION_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Decoding one location costs time proportional to the dictionary (the decoder is re-primed
+/// with it for every frame), so a manifest may spend at most this many dictionary bytes per
+/// byte of [`ReadLimits::max_manifest_bytes`] on distinct compressed locations. At the default
+/// 32 MiB limit that is 16 GiB of priming: about a million distinct locations against a default
+/// 16 KiB dictionary, more than a 32 MiB manifest can hold.
+const LOCATION_DICTIONARY_WORK_PER_MANIFEST_BYTE: u64 = 512;
+
+/// Decoder for the `ChunkRef.compressed_location` fields of one spec-v2 manifest: each is a
+/// Zstd frame compressed against the manifest-wide `location_dictionary`.
+///
+/// Every bound that untrusted input could push on is capped: the dictionary size, the frame's
+/// window, the decoded length ([`MAX_COMPRESSED_LOCATION_BYTES`]) and the total priming work.
+/// Identical compressed bytes (many chunks in one object) are decoded once and share an `Arc`.
+struct LocationDecoder<'a> {
+    decoder: ruzstd::decoding::FrameDecoder,
+    dictionary_id: u32,
+    dictionary_len: u64,
+    /// Remaining priming work, in dictionary bytes.
+    work_left: u64,
+    work_cap: u64,
+    decoded: HashMap<&'a [u8], Arc<str>>,
+}
+
+impl std::fmt::Debug for LocationDecoder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocationDecoder")
+            .field("dictionary_id", &self.dictionary_id)
+            .field("dictionary_len", &self.dictionary_len)
+            .field("work_left", &self.work_left)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> LocationDecoder<'a> {
+    /// `max_manifest_bytes` is the decoded-manifest size limit, which scales the work budget.
+    fn new(dictionary: &[u8], max_manifest_bytes: usize) -> Result<Self, Error> {
+        use ruzstd::decoding::errors::DictionaryDecodeError;
+        if dictionary.len() > MAX_LOCATION_DICTIONARY_BYTES {
+            return Err(Error::limit(
+                "Icechunk location dictionary bytes",
+                dictionary.len() as u64,
+                MAX_LOCATION_DICTIONARY_BYTES as u64,
+            ));
+        }
+        let dict = ruzstd::decoding::Dictionary::decode_dict(dictionary).map_err(|e| match e {
+            // Without the magic number Zstd would use the bytes as a "raw content" dictionary.
+            // Icechunk only ever writes trained dictionaries.
+            DictionaryDecodeError::BadMagicNum { .. } => Error::unsupported(
+                "Icechunk location dictionary is not a trained Zstd dictionary (raw-content dictionaries are not supported)",
+            ),
+            other => fb_err(format!("invalid Icechunk location dictionary: {other}")),
+        })?;
+        let dictionary_id = dict.id;
+        let mut decoder = ruzstd::decoding::FrameDecoder::new();
+        decoder.set_max_window_size(MAX_LOCATION_WINDOW_BYTES);
+        decoder
+            .add_dict(dict)
+            .map_err(|e| fb_err(format!("invalid Icechunk location dictionary: {e}")))?;
+        let work_cap = u64::try_from(max_manifest_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(LOCATION_DICTIONARY_WORK_PER_MANIFEST_BYTE);
+        Ok(Self {
+            decoder,
+            dictionary_id,
+            dictionary_len: dictionary.len() as u64,
+            work_left: work_cap,
+            work_cap,
+            decoded: HashMap::new(),
+        })
+    }
+
+    /// Decode one `compressed_location` (borrowed from the manifest buffer) to its location.
+    fn decode(&mut self, compressed: &'a [u8]) -> Result<Arc<str>, Error> {
+        if let Some(location) = self.decoded.get(compressed) {
+            return Ok(Arc::clone(location));
+        }
+        let mut buf = [0u8; MAX_COMPRESSED_LOCATION_BYTES];
+        let len = self.decompress(compressed, &mut buf)?;
+        let location = std::str::from_utf8(&buf[..len])
+            .map_err(|e| fb_err(format!("compressed chunk location is not valid UTF-8: {e}")))?;
+        let location: Arc<str> = Arc::from(location);
+        self.decoded.insert(compressed, Arc::clone(&location));
+        Ok(location)
+    }
+
+    /// Decompress every frame of `src` into `out`, returning the number of bytes written.
+    /// Like `ZSTD_decompress`, accepts concatenated and skippable frames; fails with
+    /// [`ErrorKind::LimitExceeded`] as soon as the output is known not to fit.
+    fn decompress(&mut self, mut src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        use ruzstd::decoding::BlockDecodingStrategy;
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        let bad = |detail: String| fb_err(format!("invalid compressed chunk location: {detail}"));
+        let cap = out.len();
+        let too_long = |observed: usize| {
+            Error::limit(
+                "Icechunk compressed chunk location bytes",
+                observed as u64,
+                cap as u64,
+            )
+        };
+        let mut written = 0usize;
+        while !src.is_empty() {
+            // Priming the decoder copies the dictionary: charge it before doing it.
+            let cost = self.dictionary_len.max(1);
+            if self.work_left < cost {
+                return Err(Error::limit(
+                    "Icechunk location dictionary decoding work (bytes)",
+                    self.work_cap.saturating_add(cost),
+                    self.work_cap,
+                ));
+            }
+            self.work_left -= cost;
+            // Frame_Header_Descriptor (meaningless for a skippable frame, which `reset` reports).
+            // Bits 0-1: whether the frame names its dictionary. Zstd uses the loaded dictionary
+            // either way (and refuses a frame naming another one).
+            let descriptor = src.get(4).copied().unwrap_or(0);
+            let names_dictionary = descriptor & 0b11 != 0;
+            // Bit 2: a content checksum follows the last block. Bits 6-7 / bit 5: the header
+            // declares the content size (`Frame_Content_Size_flag` or `Single_Segment_flag`).
+            let has_checksum = descriptor & 0b100 != 0;
+            let declares_size = descriptor >> 6 != 0 || descriptor & 0b10_0000 != 0;
+            let frame_start = written;
+            match self.decoder.reset(&mut src) {
+                Ok(()) => {}
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    src = src
+                        .get(length as usize..)
+                        .ok_or_else(|| bad("truncated skippable frame".into()))?;
+                    continue;
+                }
+                Err(e) => return Err(bad(e.to_string())),
+            }
+            if !names_dictionary {
+                self.decoder
+                    .force_dict(self.dictionary_id)
+                    .map_err(|e| bad(e.to_string()))?;
+            }
+            loop {
+                // One block at a time: a block decodes to at most 128 KiB, and anything beyond
+                // the (capped) window shows up in `can_collect` before the frame ends.
+                let finished = self
+                    .decoder
+                    .decode_blocks(&mut src, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(|e| bad(e.to_string()))?;
+                let pending = self.decoder.can_collect();
+                if pending > cap - written {
+                    return Err(too_long(written.saturating_add(pending)));
+                }
+                if finished {
+                    break;
+                }
+            }
+            while self.decoder.can_collect() > 0 {
+                let n = self
+                    .decoder
+                    .read(&mut out[written..])
+                    .map_err(|e| bad(e.to_string()))?;
+                if n == 0 {
+                    return Err(too_long(written.saturating_add(self.decoder.can_collect())));
+                }
+                written += n;
+            }
+            // `ruzstd` reads the declared content size and the checksum but verifies neither;
+            // libzstd (and so Icechunk) refuses a frame that contradicts either one.
+            let frame_len = (written - frame_start) as u64;
+            let declared = self.decoder.content_size();
+            if declares_size && declared != frame_len {
+                return Err(bad(format!(
+                    "frame declares {declared} content bytes but decodes to {frame_len}"
+                )));
+            }
+            // The checksum is the low 32 bits of the xxHash64 of the frame's content, which the
+            // decoder has hashed in full now that everything is collected.
+            if has_checksum
+                && (self.decoder.get_checksum_from_data().is_none()
+                    || self.decoder.get_checksum_from_data()
+                        != self.decoder.get_calculated_checksum())
+            {
+                return Err(bad("content checksum mismatch".into()));
+            }
+        }
+        Ok(written)
+    }
+}
+
 #[derive(Debug)]
 struct ParsedManifest {
     manifest_id: String,
@@ -1054,6 +1261,9 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
     let mut etag_intern: HashMap<&str, Arc<str>> = HashMap::new();
+    // Spec v2: built on the first `compressed_location`, so manifests without any (every
+    // spec-v1 manifest, and v2 manifests below Icechunk's compression threshold) pay nothing.
+    let mut location_decoder: Option<LocationDecoder<'_>> = None;
 
     let arr_tabs = root
         .get_table_vec_opt(1)?
@@ -1108,14 +1318,24 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     offset: cref.get_u64(2, 0)?,
                     length: cref.get_u64(3, 0)?,
                 }
-            } else if let Some(loc) = virtual_loc {
-                let location = match virtual_intern.get(loc) {
-                    Some(u) => Arc::clone(u),
-                    None => {
-                        let u: Arc<str> = Arc::from(loc);
-                        virtual_intern.insert(loc, Arc::clone(&u));
-                        u
+            } else {
+                let location = if let Some(loc) = virtual_loc {
+                    match virtual_intern.get(loc) {
+                        Some(u) => Arc::clone(u),
+                        None => {
+                            let u: Arc<str> = Arc::from(loc);
+                            virtual_intern.insert(loc, Arc::clone(&u));
+                            u
+                        }
                     }
+                } else if let Some(compressed) = compressed_loc {
+                    let decoder = match &mut location_decoder {
+                        Some(d) => d,
+                        None => location_decoder.insert(new_location_decoder(&root, max_bytes)?),
+                    };
+                    decoder.decode(compressed)?
+                } else {
+                    return Err(fb_err(format!("ChunkRef at {coords:?} has no payload")));
                 };
                 let etag = cref.get_str(6)?;
                 let last_mod = cref.get_u32_opt(7)?.filter(|&ts| ts != 0);
@@ -1145,10 +1365,6 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     length: cref.get_u64(3, 0)?,
                     checksum,
                 }
-            } else {
-                return Err(Error::unsupported(format!(
-                    "Icechunk compressed location dictionary at chunk {coords:?} (supported: plain location strings, native chunk refs, inline chunks)"
-                )));
             };
             if chunks.insert(coords.into_boxed_slice(), payload).is_some() {
                 return Err(fb_err(
@@ -1162,6 +1378,31 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
         manifest_id,
         chunks: out,
     })
+}
+
+/// The [`LocationDecoder`] for a manifest holding compressed locations.
+fn new_location_decoder<'a>(
+    root: &FbTable<'_>,
+    max_bytes: usize,
+) -> Result<LocationDecoder<'a>, Error> {
+    // Slot 3 `compression_algorithm` (schema default 1), slot 2 `location_dictionary`.
+    match root.get_u8(3, LOCATION_COMPRESSION_ZSTD_DICT)? {
+        LOCATION_COMPRESSION_ZSTD_DICT => {}
+        LOCATION_COMPRESSION_NONE => {
+            return Err(fb_err(
+                "Manifest has compressed chunk locations but declares no location compression",
+            ));
+        }
+        other => {
+            return Err(Error::unsupported(format!(
+                "Icechunk location compression algorithm {other} (supported: 1 = Zstd dictionary)"
+            )));
+        }
+    }
+    let dictionary = root.get_bytes_vec(2)?.ok_or_else(|| {
+        fb_err("Manifest has compressed chunk locations but no location dictionary")
+    })?;
+    LocationDecoder::new(dictionary, max_bytes)
 }
 
 fn parse_repo_info_ref(

@@ -7,9 +7,14 @@
 //! Supported: inline strings, `base64:` payloads, `[uri]` whole-object and `[uri, offset, length]`
 //! byte-range references, `templates` expansion (`{{name}}`), and relative target URIs resolved
 //! against the manifest location.
+//!
+//! Metadata written by `zarr-python` may hold the bare `NaN` / `Infinity` / `-Infinity` tokens of
+//! Python's `json` module. They are accepted in `.zgroup` / `.zarray` / `.zattrs` / `zarr.json`
+//! documents (and in object-valued metadata references), decode to the strings `"NaN"` /
+//! `"Infinity"` / `"-Infinity"` in the typed metadata, and are served back byte for byte.
 
-use std::collections::BTreeSet;
 use std::collections::HashMap as KerchunkMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
 use std::sync::{Arc, OnceLock};
 
@@ -153,7 +158,9 @@ impl<S: Store> KerchunkBuilder<S> {
                 limits.max_kerchunk_manifest_bytes() as u64,
             ));
         }
-        let root: Value = serde_json::from_slice(json)?;
+        // Bare `NaN` / `Infinity` / `-Infinity` (Python's `json.dump`) are tolerated, but only
+        // inside object-valued metadata references, which are re-serialized with them intact.
+        let (root, non_finite) = crate::json_lenient::from_slice_marked(json)?;
         let obj = root
             .as_object()
             .ok_or_else(|| Error::invalid_metadata("Kerchunk manifest must be a JSON object"))?;
@@ -188,7 +195,7 @@ impl<S: Store> KerchunkBuilder<S> {
                 Error::invalid_metadata("Kerchunk templates must be a JSON object")
             })?;
             for (k, v) in tobj {
-                let Some(s) = v.as_str() else {
+                let Some(s) = v.as_str().filter(|_| non_finite.count(v) == 0) else {
                     return Err(Error::invalid_metadata(format!(
                         "template {k:?} value must be a JSON string"
                     )));
@@ -255,13 +262,14 @@ impl<S: Store> KerchunkBuilder<S> {
                 &templates,
                 &mut uri_interner,
                 &mut budget,
+                &non_finite,
             )?;
 
             if is_metadata_key(&key) {
                 let name = key.rsplit('/').next().unwrap_or(&key);
                 match (&loc, name) {
                     (ChunkLocation::Inline(bytes), ".zgroup" | ".zarray" | ".zattrs") => {
-                        let v: Value = serde_json::from_slice(bytes).map_err(|e| {
+                        let v = crate::json_lenient::from_slice(bytes).map_err(|e| {
                             Error::invalid_metadata(format!(
                                 "invalid JSON metadata for {key:?}: {e}"
                             ))
@@ -375,15 +383,27 @@ impl<S: Store> KerchunkStore<S> {
             return None;
         }
         let bytes = consolidated.get_or_init(|| {
-            let meta: serde_json::Map<String, Value> = entries
+            // Each document is spliced in as its original text (validated when the manifest was
+            // parsed), so what a reader finds in `.zmetadata` is what the individual key serves:
+            // bare `NaN` / `Infinity` stay numbers and big integers keep every digit.
+            let raw: BTreeMap<&str, &Bytes> = entries
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter_map(|(k, _)| match self.refs.get(k) {
+                    Some(ChunkLocation::Inline(bytes)) => Some((k.as_str(), bytes)),
+                    _ => None,
+                })
                 .collect();
-            let doc = serde_json::json!({
-                "zarr_consolidated_format": 1,
-                "metadata": Value::Object(meta),
-            });
-            Bytes::from(serde_json::to_vec(&doc).unwrap_or_default())
+            let mut doc = Vec::from(&br#"{"metadata":{"#[..]);
+            for (i, (k, bytes)) in raw.into_iter().enumerate() {
+                if i > 0 {
+                    doc.push(b',');
+                }
+                doc.extend_from_slice(Value::from(k).to_string().as_bytes());
+                doc.push(b':');
+                doc.extend_from_slice(bytes);
+            }
+            doc.extend_from_slice(br#"},"zarr_consolidated_format":1}"#);
+            Bytes::from(doc)
         });
         Some(bytes.clone())
     }
@@ -539,7 +559,13 @@ fn parse_ref_entry(
     templates: &KerchunkMap<String, String>,
     interner: &mut KerchunkMap<String, Arc<str>>,
     budget: &mut ExpansionBudget,
+    non_finite: &crate::json_lenient::NonFinite,
 ) -> Result<ChunkLocation, Error> {
+    if !val.is_object() && non_finite.count(val) > 0 {
+        return Err(Error::invalid_metadata(format!(
+            "unsupported reference value at {key:?}: bare NaN/Infinity is not a reference"
+        )));
+    }
     match val {
         Value::String(s) => {
             if let Some(b64) = s.strip_prefix("base64:") {
@@ -592,7 +618,7 @@ fn parse_ref_entry(
             ))),
         },
         Value::Object(_) if is_metadata_key(key) => {
-            let bytes = serde_json::to_vec(val)?;
+            let bytes = non_finite.to_vec(val)?;
             Ok(ChunkLocation::Inline(Bytes::from(bytes)))
         }
         _ => Err(Error::invalid_metadata(format!(
