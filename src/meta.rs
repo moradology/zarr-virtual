@@ -17,6 +17,15 @@ pub enum ZarrVersion {
     V3,
 }
 
+/// Zarr v2 in-chunk memory layout (the `.zarray` `order` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrayOrder {
+    /// Row-major (`"C"`): last dimension varies fastest.
+    C,
+    /// Column-major (`"F"`): first dimension varies fastest.
+    F,
+}
+
 /// One entry of a Zarr v2/v3 codec or filter chain, preserving its name and raw JSON
 /// configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +120,9 @@ pub struct ArrayMeta {
     pub codecs: Vec<CodecSpec>,
     /// Chunk key encoding.
     pub chunk_key: ChunkKeyEncoding,
+    /// Zarr v2 `order` (`"C"` or `"F"`); `None` for v3 arrays (which express layout via the
+    /// `transpose` codec in [`Self::codecs`]) or v2 documents that omit the field.
+    pub order: Option<ArrayOrder>,
     /// v3 `dimension_names`, or the `_ARRAY_DIMENSIONS` attribute xarray writes in v2.
     pub dimension_names: Option<Vec<Option<String>>>,
     /// Array attributes (`.zattrs` in v2, `attributes` in v3).
@@ -665,6 +677,7 @@ impl ArrayMeta {
             fill_value: (!parsed.fill_value.is_null()).then(|| parsed.fill_value.clone()),
             codecs,
             chunk_key: parsed.chunk_key,
+            order: None,
             dimension_names,
             attributes,
         })
@@ -733,6 +746,16 @@ impl ArrayMeta {
                 ));
             }
         };
+        // The v2 spec requires `order`, but like `dimension_separator` this parser tolerates its
+        // absence (`None`); any declared value must be exactly "C" or "F".
+        let order = match zarray.get("order") {
+            None => None,
+            Some(Value::String(s)) if s == "C" => Some(ArrayOrder::C),
+            Some(Value::String(s)) if s == "F" => Some(ArrayOrder::F),
+            Some(other) => {
+                return Err(bad("order", format!("must be \"C\" or \"F\", got {other}")));
+            }
+        };
         let attributes = parse_v2_zattrs(zattrs)?;
         let dimension_names = attributes
             .get("_ARRAY_DIMENSIONS")
@@ -747,6 +770,7 @@ impl ArrayMeta {
             fill_value: zarray.get("fill_value").filter(|v| !v.is_null()).cloned(),
             codecs,
             chunk_key: ChunkKeyEncoding::V2 { separator: sep },
+            order,
             dimension_names,
             attributes,
         })
@@ -775,6 +799,37 @@ mod tests {
             Some(vec![Some("y".into()), Some("x".into())])
         );
         assert_eq!(meta.attributes["units"], "K");
+        assert_eq!(meta.order, Some(ArrayOrder::C));
+    }
+
+    #[test]
+    fn v2_order_is_preserved_and_validated() {
+        let doc = |order: Option<Value>| {
+            let mut v = serde_json::json!({
+                "zarr_format": 2, "shape": [4, 4], "chunks": [2, 2], "dtype": "<f4"
+            });
+            if let Some(o) = order {
+                v["order"] = o;
+            }
+            v
+        };
+        let parse = |order| ArrayMeta::from_v2_value(&doc(order), None);
+        assert_eq!(parse(Some("C".into())).unwrap().order, Some(ArrayOrder::C));
+        assert_eq!(parse(Some("F".into())).unwrap().order, Some(ArrayOrder::F));
+        assert_eq!(parse(None).unwrap().order, None);
+        for invalid in [
+            serde_json::json!("c"),
+            serde_json::json!("f"),
+            serde_json::json!("K"),
+            serde_json::json!(""),
+            serde_json::json!(null),
+            serde_json::json!(1),
+        ] {
+            assert_eq!(
+                parse(Some(invalid)).unwrap_err().kind(),
+                ErrorKind::InvalidMetadata
+            );
+        }
     }
 
     #[test]
@@ -791,6 +846,7 @@ mod tests {
         assert_eq!(meta.codecs[1].name, "crc32c");
         assert_eq!(meta.fill_value, Some(serde_json::json!(-9)));
         assert_eq!(meta.dimension_names, Some(vec![Some("lat".into()), None]));
+        assert_eq!(meta.order, None);
 
         let mut rect = doc.clone();
         rect["chunk_grid"] = serde_json::json!({"name": "rectilinear"});
