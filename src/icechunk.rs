@@ -23,7 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
@@ -1939,23 +1939,25 @@ impl<S: Store> IcechunkStore<S> {
         &self,
         keys: &[&str],
         concurrency: usize,
-    ) -> Result<HashMap<String, Arc<NodeChunkMap>>, Error> {
+    ) -> HashMap<String, Result<Arc<NodeChunkMap>, Error>> {
         let ids = self.batch_manifest_ids(keys);
+        // Failures are kept per manifest, not propagated: `get` stops at the first manifest that
+        // holds the chunk, so a later broken manifest must only error for keys that reach it.
         // Index rather than iterate so the future stays `Send` (rust-lang/rust#102211).
         stream::iter(0..ids.len())
             .map(|i| {
                 let id = &ids[i];
-                async move { Ok::<_, Error>((id.clone(), self.load_manifest(id).await?)) }
+                async move { (id.clone(), self.load_manifest(id).await) }
             })
             .buffer_unordered(concurrency.max(1))
-            .try_collect()
+            .collect()
             .await
     }
 
     async fn lookup_chunk_ref(
         &self,
         key: &str,
-        local: Option<&HashMap<String, Arc<NodeChunkMap>>>,
+        local: Option<&PreloadedManifests>,
     ) -> Result<Option<DecodedChunkRef>, Error> {
         let Some((_, node, coords)) = self.parse_chunk_key(key) else {
             return Ok(None);
@@ -1972,7 +1974,8 @@ impl<S: Store> IcechunkStore<S> {
                 continue;
             }
             let manifest = match local.and_then(|m| m.get(&mref.manifest_id)) {
-                Some(m) => Arc::clone(m),
+                Some(Ok(m)) => Arc::clone(m),
+                Some(Err(e)) => return Err(e.replay()),
                 None => self.load_manifest(&mref.manifest_id).await?,
             };
             if let Some(cref) = manifest.get(node_id).and_then(|m| m.get(coords_slice)) {
@@ -2011,7 +2014,7 @@ impl<S: Store> IcechunkStore<S> {
     async fn locate_resolved(
         &self,
         key: &str,
-        local: Option<&HashMap<String, Arc<NodeChunkMap>>>,
+        local: Option<&PreloadedManifests>,
     ) -> Result<Option<ResolvedChunk>, Error> {
         let norm = key.trim_matches('/');
         if norm == "zarr.json" || norm.ends_with("/zarr.json") {
@@ -2074,6 +2077,9 @@ impl<S: Store> IcechunkStore<S> {
     }
 }
 
+/// Per-manifest load outcomes for one batch.
+type PreloadedManifests = HashMap<String, Result<Arc<NodeChunkMap>, Error>>;
+
 impl<S: Store> ChunkResolver for IcechunkStore<S> {
     fn resolve<'a>(
         &'a self,
@@ -2112,7 +2118,7 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
         keys: &[&str],
         concurrency: usize,
     ) -> Result<Vec<Option<ResolvedChunk>>, Error> {
-        let local = self.preload_manifests(keys, concurrency).await?;
+        let local = self.preload_manifests(keys, concurrency).await;
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             out.push(self.locate_resolved(key, Some(&local)).await?);

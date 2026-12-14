@@ -3745,3 +3745,47 @@ fn get_many_loads_each_distinct_manifest_once_even_with_zero_cache() {
         .count();
     assert_eq!(manifest_gets, 2);
 }
+
+#[test]
+fn batch_ignores_a_missing_later_manifest_when_an_earlier_one_hits() {
+    let (snap, man1, man2, node) = ([6u8; 12], [8u8; 12], [0x77u8; 12], [9u8; 8]);
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: node,
+                path: "/grp/a".into(),
+                zarr_json: simple_array_json(),
+                shape: vec![(2, 2), (2, 2)],
+                dim_names: vec!["y".into(), "x".into()],
+                // Both manifests cover the whole grid; the second is never stored.
+                manifests: vec![(man1, vec![(0, 2), (0, 2)]), (man2, vec![(0, 2), (0, 2)])],
+            }],
+        ),
+    );
+    mem.insert(
+        format!("manifests/{}", encode_crockford(&man1)),
+        build_icechunk_manifest(
+            man1,
+            &[(node, &[TestChunk::Inline(vec![0, 0], vec![1, 2])])],
+        ),
+    );
+    let backing = recording(mem);
+    let store = open(builder(&backing).version(snapshot_ref(&snap))).unwrap();
+
+    // Hit in manifest 1: manifest 2 is never reached, singly or in a batch.
+    let key = "grp/a/c/0/0";
+    let single = get(&store, key).unwrap();
+    assert!(single.is_some());
+    assert_eq!(get_many(&store, &[key]).unwrap(), vec![single]);
+
+    // A miss in manifest 1 does reach manifest 2: both paths report the same NotFound.
+    let miss = "grp/a/c/1/1";
+    let e1 = get(&store, miss).unwrap_err();
+    let e2 = get_many(&store, &[miss]).unwrap_err();
+    assert_eq!(e1.kind(), ErrorKind::NotFound);
+    assert_eq!((e2.kind(), e2.key()), (e1.kind(), e1.key()));
+}
