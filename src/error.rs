@@ -177,6 +177,7 @@ impl Error {
 
     /// Attach `key` only when no key has been recorded yet.
     /// `Error` is not `Clone`; rebuild the observable parts (kind, key, message, limit).
+    #[cfg(feature = "icechunk")]
     pub(crate) fn replay(&self) -> Self {
         Self {
             inner: Box::new(Inner {
