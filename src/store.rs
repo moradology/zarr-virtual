@@ -487,7 +487,7 @@ pub trait Store: MaybeSend + MaybeSync {
     }
 }
 
-/// Reject a bounded read whose payload is not exactly `expected` bytes long.
+/// Reject a read whose payload is not exactly `expected` bytes long.
 pub(crate) fn check_len(key: &str, bytes: Bytes, expected: u64) -> Result<Bytes, Error> {
     if bytes.len() as u64 != expected {
         return Err(Error::new(
@@ -707,6 +707,18 @@ impl Store for DynStore {
     }
 }
 
+/// Manifest-pinned conditional validator for an external virtual chunk (e.g. Icechunk
+/// `checksum_etag` / `checksum_last_modified`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChunkValidator {
+    /// Expected ETag (`GetOptions::if_match`).
+    Etag(Arc<str>),
+    /// Expected last-modified upper bound in seconds since Unix epoch
+    /// (`GetOptions::if_unmodified_since`).
+    LastModified(u64),
+}
+
 /// Resolved location of a logical Zarr key (a chunk, a shard, or a metadata document).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -730,6 +742,15 @@ pub enum ChunkLocation {
         uri: Arc<str>,
         /// Slice of the target, or `None` for all of it.
         range: Option<ByteRange>,
+    },
+    /// Like [`External`](Self::External), with a manifest condition forwarded to the backing store.
+    ValidatedExternal {
+        /// Target URI, subject to the same endpoint policy as [`External`](Self::External).
+        uri: Arc<str>,
+        /// Slice of the target, or `None` for all of it.
+        range: Option<ByteRange>,
+        /// Revision required by the manifest.
+        validator: ChunkValidator,
     },
 }
 

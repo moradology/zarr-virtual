@@ -1691,8 +1691,39 @@ impl Store for ShortTailStore {
         future::ready(Ok(Some(GetResult::new(vec![0u8; 2]).with_total_size(10))))
     }
 
+    #[cfg(feature = "kerchunk")]
+    async fn get_external(
+        &self,
+        uri: &AuthorizedUri,
+        opts: GetOptions<'_>,
+    ) -> Result<Option<GetResult>, Error> {
+        self.get(uri.as_str(), opts).await
+    }
+
     fn origin(&self) -> Origin {
         Origin::Local
+    }
+}
+
+#[cfg(feature = "kerchunk")]
+#[test]
+fn truncated_whole_kerchunk_target_is_rejected() {
+    let store = crate::KerchunkStore::builder(ShortTailStore)
+        .manifest_uri("https://data.example/refs.json")
+        .parse(br#"{"version":1,"refs":{"k":["https://data.example/blob"]}}"#)
+        .unwrap();
+    assert_eq!(kind_of(get(&store, "k")), ErrorKind::Backend);
+    assert_eq!(kind_of(get_many(&store, &["k"])), ErrorKind::Backend);
+}
+
+#[test]
+fn suffix_requires_total_size_even_for_an_exact_length_response() {
+    for n in [0, 2] {
+        let res = GetResult::new(vec![0; n as usize]);
+        assert_eq!(
+            kind_of(finish_whole("k", res, Some(GetRange::Suffix(n)), 10)),
+            ErrorKind::Backend
+        );
     }
 }
 

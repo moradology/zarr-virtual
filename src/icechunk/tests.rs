@@ -3235,6 +3235,36 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
         run(stale_lm.get_many(&["arr/c/1"], 1)).unwrap_err().kind(),
         ErrorKind::SourceChanged
     );
+
+    // A separate backing store must still receive the resolver's manifest conditions.
+    for (backing, key) in [
+        (stale_etag.inner(), "arr/c/0"),
+        (stale_lm.inner(), "arr/c/1"),
+    ] {
+        let wrapped = crate::VirtualStore::new(
+            backing,
+            &fresh,
+            crate::Unresolved::Missing,
+            fresh.policy.clone(),
+            ReadLimits::default(),
+        );
+        assert_eq!(
+            run(wrapped.get(key, GetOptions::default()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::SourceChanged
+        );
+        assert_eq!(
+            run(wrapped.get_ranges(key, &[br(0, 2)], GetOptions::default()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::SourceChanged
+        );
+        assert_eq!(
+            run(wrapped.get_many(&[key], 1)).unwrap_err().kind(),
+            ErrorKind::SourceChanged
+        );
+    }
 }
 
 #[test]
