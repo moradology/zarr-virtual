@@ -875,6 +875,9 @@ struct ParsedManifest {
 
 fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, Error> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
+    // Inline payloads are zero-copy slices of this one buffer, so many `ChunkRef`s aliasing the
+    // same inline vector cannot multiply memory (the buffer is already capped by `max_bytes`).
+    let decoded = Bytes::from(decoded);
     let root = FbTable::root(&decoded)?;
     let id_bytes = root
         .get_bytes_inline::<12>(0)?
@@ -883,6 +886,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
     let mut out: NodeChunkMap = HashMap::new();
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
+    let mut etag_intern: HashMap<&str, Arc<str>> = HashMap::new();
 
     let arr_tabs = root
         .get_table_vec_opt(1)?
@@ -922,7 +926,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                 )));
             }
             let payload = if let Some(inline) = inline {
-                DecodedChunkRef::Inline(Bytes::copy_from_slice(inline))
+                DecodedChunkRef::Inline(decoded.slice_ref(inline))
             } else if let Some(cid) = native {
                 let key = match native_intern.get(&cid) {
                     Some(k) => Arc::clone(k),
@@ -954,7 +958,17 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                             "ChunkRef at {coords:?} specifies both checksum_etag and checksum_last_modified"
                         )));
                     }
-                    (Some(e), None) => Some(ChunkValidator::Etag(Arc::from(e))),
+                    (Some(e), None) => {
+                        let etag = match etag_intern.get(e) {
+                            Some(t) => Arc::clone(t),
+                            None => {
+                                let t: Arc<str> = Arc::from(e);
+                                etag_intern.insert(e, Arc::clone(&t));
+                                t
+                            }
+                        };
+                        Some(ChunkValidator::Etag(etag))
+                    }
                     (None, Some(ts)) => Some(ChunkValidator::LastModified(u64::from(ts))),
                     (None, None) => None,
                 };
