@@ -4443,9 +4443,10 @@ fn real_dictionary_and_frames() -> (Vec<u8>, Vec<Vec<u8>>) {
     assert_eq!(spec, 2);
     let root = FbTable::root(&decoded).unwrap();
     let dictionary = root.get_bytes_vec(2).unwrap().unwrap().to_vec();
-    let arrays = root.get_table_vec_opt(1).unwrap().unwrap();
+    let array = root.get_table_vec(1).unwrap().next().unwrap().unwrap();
     let mut frames = vec![Vec::new(); 12];
-    for cref in arrays[0].get_table_vec_opt(1).unwrap().unwrap() {
+    for cref in array.get_table_vec(1).unwrap() {
+        let cref = cref.unwrap();
         let i = cref.get_u32_vec_opt(0).unwrap().unwrap()[0] as usize;
         assert!(cref.get_str(5).unwrap().is_none(), "plain location present");
         frames[i] = cref.get_bytes_vec(8).unwrap().unwrap().to_vec();

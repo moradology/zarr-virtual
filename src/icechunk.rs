@@ -283,7 +283,7 @@ impl TryFrom<String> for SnapshotId {
 /// assert!(!IcechunkRef::main().is_immutable());
 /// assert!("branch:../x".parse::<IcechunkRef>().is_err());
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum IcechunkRef {
     /// The tip of the named branch.
@@ -956,6 +956,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
         .get_table_vec_opt(2)?
         .ok_or_else(|| fb_err("Snapshot missing nodes"))?;
     for node_tab in node_tabs {
+        let node_tab = node_tab?;
         let node_id = node_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("NodeSnapshot missing id"))?;
@@ -979,7 +980,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 let shape_v2 = arr_tab.get_table_vec(3)?;
                 if !shape_v2.is_empty() {
                     for ds in shape_v2 {
-                        shape.push(ds.get_u64(0, 0)?);
+                        shape.push(ds?.get_u64(0, 0)?);
                     }
                 } else {
                     for s_bytes in arr_tab.get_struct_vec_slice(0, 16)? {
@@ -990,15 +991,16 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 let dim_names = if dim_names_tabs.is_empty() {
                     None
                 } else {
-                    let mut names = Vec::with_capacity(dim_names_tabs.len());
+                    let mut names = Vec::new();
                     for dn in dim_names_tabs {
-                        names.push(dn.get_str(0)?.map(str::to_string));
+                        names.push(dn?.get_str(0)?.map(str::to_string));
                     }
                     Some(names)
                 };
 
                 let mut manifests = Vec::new();
                 for mr in arr_tab.get_table_vec(2)? {
+                    let mr = mr?;
                     let mid_bytes = mr
                         .get_bytes_inline::<12>(0)?
                         .ok_or_else(|| fb_err("ManifestRef missing object_id"))?;
@@ -1269,6 +1271,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
         .get_table_vec_opt(1)?
         .ok_or_else(|| fb_err("Manifest missing arrays"))?;
     for arr_tab in arr_tabs {
+        let arr_tab = arr_tab?;
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
@@ -1283,6 +1286,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
             .get_table_vec_opt(1)?
             .ok_or_else(|| fb_err("ArrayManifest missing refs"))?;
         for cref in cref_tabs {
+            let cref = cref?;
             let coords = cref
                 .get_u32_vec_opt(0)?
                 .ok_or_else(|| fb_err("ChunkRef missing index"))?;
@@ -1415,30 +1419,46 @@ fn parse_repo_info_ref(
     let snap_tabs = root
         .get_table_vec_opt(4)?
         .ok_or_else(|| fb_err("Repo missing snapshots"))?;
-    let lookup = |vec_slot: usize, name: &str| -> Result<Option<SnapshotId>, Error> {
-        for r in root.get_table_vec(vec_slot)? {
+    // Keep validating every table header, including those after the first match.
+    let mut index = None;
+    let target = match ref_spec {
+        IcechunkRef::Branch(name) => Some((2, name)),
+        IcechunkRef::Tag(name) => Some((1, name)),
+        IcechunkRef::Snapshot(_) => None,
+    };
+    if let Some((slot, name)) = target {
+        for r in root.get_table_vec(slot)? {
+            let r = r?;
+            if index.is_some() {
+                continue;
+            }
             let ref_name = r
                 .get_str(0)?
                 .ok_or_else(|| fb_err("Repo Ref missing name"))?;
-            if ref_name == name {
-                // FlatBuffers omits scalar fields equal to their schema default (`0`).
-                let idx = r.get_u32(1, 0)? as usize;
-                let Some(s) = snap_tabs.get(idx) else {
-                    return Err(fb_err("Repo Ref snapshot_index out of bounds"));
-                };
-                let id_bytes = s
-                    .get_bytes_inline::<12>(0)?
-                    .ok_or_else(|| fb_err("Repo SnapshotInfo missing id"))?;
-                return Ok(Some(SnapshotId::from_bytes(id_bytes)));
+            if ref_name == name.as_str() {
+                // FlatBuffers omits scalar fields equal to their schema default (0).
+                index = Some(r.get_u32(1, 0)? as usize);
             }
         }
-        Ok(None)
-    };
-    match ref_spec {
-        IcechunkRef::Branch(name) => lookup(2, name.as_str()),
-        IcechunkRef::Tag(name) => lookup(1, name.as_str()),
-        IcechunkRef::Snapshot(s) => Ok(Some(s.clone())),
     }
+    let mut selected = None;
+    for (i, snapshot) in snap_tabs.enumerate() {
+        let snapshot = snapshot?;
+        if index == Some(i) {
+            selected = Some(snapshot);
+        }
+    }
+    if let IcechunkRef::Snapshot(id) = ref_spec {
+        return Ok(Some(id.clone()));
+    }
+    if index.is_none() {
+        return Ok(None);
+    }
+    let snapshot = selected.ok_or_else(|| fb_err("Repo Ref snapshot_index out of bounds"))?;
+    let id_bytes = snapshot
+        .get_bytes_inline::<12>(0)?
+        .ok_or_else(|| fb_err("Repo SnapshotInfo missing id"))?;
+    Ok(Some(SnapshotId::from_bytes(id_bytes)))
 }
 
 fn parse_ref_json_snapshot(bytes: &[u8], key: &str) -> Result<SnapshotId, Error> {

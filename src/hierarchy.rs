@@ -41,7 +41,7 @@ pub enum Discovery {
 }
 
 /// An opened Zarr v2 or v3 hierarchy (root group and descendants, or a single root array).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ZarrHierarchy {
     version: ZarrVersion,
     discovery: Discovery,

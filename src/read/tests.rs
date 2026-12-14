@@ -1303,7 +1303,7 @@ fn wrapper_get_external_paths_enforce_cap_and_reauthorize() {
         resolver(Vec::<(String, ChunkLocation)>::new()),
         Unresolved::Missing,
         any_path.clone(),
-        limits.clone(),
+        limits,
     );
     let rec = store.inner();
     let auth = any_path.authorize(Origin::Local, "/tmp/x").unwrap();
@@ -1346,14 +1346,14 @@ fn wrapper_get_external_paths_enforce_cap_and_reauthorize() {
             resolver(Vec::<(String, ChunkLocation)>::new()),
             Unresolved::Missing,
             EndpointPolicy::default(),
-            limits.clone(),
+            limits,
         ),
         VirtualStore::new(
             recording(&[("/tmp/x", &[7u8; 4][..])], Origin::Remote),
             resolver(Vec::<(String, ChunkLocation)>::new()),
             Unresolved::Missing,
             any_path.clone(),
-            limits.clone(),
+            limits,
         ),
     ] {
         assert_eq!(
