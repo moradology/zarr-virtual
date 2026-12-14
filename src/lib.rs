@@ -173,6 +173,8 @@ mod flatbuffers;
 mod hierarchy;
 #[cfg(feature = "icechunk")]
 mod icechunk;
+#[cfg(feature = "icechunk")]
+mod json_scan;
 #[cfg(feature = "kerchunk")]
 mod kerchunk;
 mod limits;

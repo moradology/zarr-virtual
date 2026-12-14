@@ -238,19 +238,23 @@ fn crockford_base32_matches_icechunk_initial_snapshot_id() {
 
 #[test]
 fn ref_names_snapshot_ids_and_refs_are_validated_at_construction() {
+    // zarr-virtual#84: path-unsafe shapes and control characters are refused...
     for bad in [
         "",
         "../../etc",
         "..",
-        "a..b",
-        "v1/foo",
-        "a\\b",
-        "a?b",
-        "a#b",
-        "snap%201",
-        "a b",
+        ".",
+        "a/../b",
+        "a/./b",
+        "x/..",
+        "/x",
+        "x/",
+        "a//b",
+        "/",
         "tab\there",
         "nl\n",
+        "nul\0",
+        "del\u{7f}",
     ] {
         let err = RefName::new(bad).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
@@ -260,7 +264,27 @@ fn ref_names_snapshot_ids_and_refs_are_validated_at_construction() {
         ErrorKind::InvalidInput
     );
     assert!(RefName::new("x".repeat(256)).is_ok());
-    for good in ["main", "dev", "v1.0", "feature-x_y"] {
+    // ...while every other name Icechunk 1.x / 2.x accepts is valid (spec v2 keeps refs inside
+    // the `repo` object; see `spec_v2_ref_names_with_slashes_resolve_from_repo_object`).
+    for good in [
+        "main",
+        "dev",
+        "v1.0",
+        "feature-x_y",
+        "feature/x",
+        "rel/1.0",
+        "a..b",
+        "..a",
+        "a..",
+        "p%q",
+        "snap%201",
+        "a?b",
+        "a#b",
+        "a b",
+        "a\\b",
+        "ü",
+        "a@{b",
+    ] {
         assert_eq!(RefName::new(good).unwrap().as_str(), good);
         assert_eq!(good.parse::<RefName>().unwrap().to_string(), good);
     }
@@ -309,15 +333,19 @@ fn ref_names_snapshot_ids_and_refs_are_validated_at_construction() {
         "commit:dev",
         "Branch:dev",
         "branch:../../etc",
-        "branch:a/b",
-        "tag:v1/foo",
-        "tag:a?b",
+        "branch:a//b",
+        "tag:/v1",
+        "tag:v1/",
+        "tag:a/./b",
         "snapshot:snap%201",
         "snapshot:ABC",
         "snapshot:a/b",
     ] {
         let err = bad.parse::<IcechunkRef>().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+    }
+    for good in ["branch:feature/x", "tag:rel/1.0", "tag:a?b", "branch:p%q"] {
+        assert_eq!(good.parse::<IcechunkRef>().unwrap().to_string(), good);
     }
 }
 
@@ -1805,8 +1833,8 @@ fn invalid_refs_are_rejected_at_construction_and_bad_ref_json_is_invalid_metadat
     for bad in [
         "branch:../../etc",
         "branch:",
-        "tag:v1/foo",
-        "tag:a?b",
+        "branch:a/../../b",
+        "tag:v1/",
         "snapshot:snap%201",
         "snapshot:a/b",
     ] {
@@ -2947,6 +2975,7 @@ fn icechunk_group_validation_and_canonical_chunk_coords() {
     assert!(
         parse_group_meta(br#"{"zarr_format":3,"node_type":"group","attributes":null}"#)
             .unwrap()
+            .0
             .attributes
             .is_empty()
     );
@@ -2958,7 +2987,7 @@ fn icechunk_group_validation_and_canonical_chunk_coords() {
         parse_group_meta(br#"{"zarr_format":3,"node_type":"group","attributes":{"title":"ok"}}"#)
             .unwrap();
     assert_eq!(
-        valid.attributes.get("title"),
+        valid.0.attributes.get("title"),
         Some(&serde_json::json!("ok"))
     );
 
@@ -3301,6 +3330,7 @@ fn synthesize_array_meta_preserves_scalar_nullable_dims_and_rejects_missing_chun
         "codecs": [{"name": "bytes"}]
     }"#;
     let (meta, doc) = synthesize_array_meta(scalar_user_data, &[], None).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doc).unwrap();
     assert_eq!(meta.shape, Vec::<u64>::new());
     assert_eq!(meta.chunk_shape, Vec::<u64>::new());
     assert_eq!(meta.rank(), 0);
@@ -3871,5 +3901,493 @@ fn get_many_waves_stop_at_first_hit_and_dedupe_per_wave() {
     // Agrees with single `get`, which also never reaches md.
     for (key, want) in [("grp/a/c/0/1", 3u8), ("grp/a/c/1/1", 4)] {
         assert_eq!(get(&store, key).unwrap(), Some(vec![want]));
+    }
+}
+// ============================================================================
+// zarr-virtual#84: Icechunk compatibility (percent-encoded file:// locations, permissive ref
+// names, verbatim zarr.json)
+// ============================================================================
+
+#[test]
+fn file_locations_are_percent_decoded_exactly_once() {
+    fn ok(raw: &str) -> Cow<'_, str> {
+        decode_file_location(raw).unwrap()
+    }
+    // Icechunk writes `file://` locations through `url::Url`, so these are what it stores.
+    for (raw, want) in [
+        ("file:///d/sp%20ace.bin", "file:///d/sp ace.bin"),
+        ("file:///d/ob%20j/f.bin", "file:///d/ob j/f.bin"),
+        ("file:///d/pct%25.bin", "file:///d/pct%.bin"),
+        // Never decoded twice: `%2520` is the literal text `%20`.
+        ("file:///d/a%2520b.bin", "file:///d/a%20b.bin"),
+        ("file:///d/%C3%BC.bin", "file:///d/ü.bin"),
+        ("file:///d/%c3%bc.bin", "file:///d/ü.bin"),
+        ("FILE:///d/a%20b", "FILE:///d/a b"),
+        ("file://localhost/d/a%20b", "file://localhost/d/a b"),
+        // Decoded dots stay visible to the EndpointPolicy, which refuses `..` segments.
+        ("file:///d/%2e%2e/x", "file:///d/../x"),
+    ] {
+        assert_eq!(ok(raw), want, "{raw}");
+        assert!(matches!(ok(raw), Cow::Owned(_)), "{raw}");
+    }
+    // Invalid escapes are kept literally (as Icechunk reads them); nothing to decode borrows.
+    for raw in [
+        "file:///d/p%q.bin",
+        "file:///d/a%2",
+        "file:///d/a%",
+        "file:///d/a%G0",
+        "file:///d/plain.bin",
+        // Only `file://` is decoded: object keys and URLs are the adapter's concern.
+        "s3://bucket/a%20b.bin",
+        "https://host/a%20b.bin",
+        "/d/a%20b.bin",
+    ] {
+        assert!(matches!(ok(raw), Cow::Borrowed(r) if r == raw), "{raw}");
+    }
+    // Encoded separators and control characters would change the path's structure.
+    for raw in [
+        "file:///d/a%2Fb",
+        "file:///d/a%2fb",
+        "file:///d/a%5Cb",
+        "file:///d/a%00b",
+        "file:///d/a%0Ab",
+        "file:///d/a%7Fb",
+    ] {
+        let err = decode_file_location(raw).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "{raw}");
+    }
+    let err = decode_file_location("file:///d/%FF.bin").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+}
+
+#[test]
+fn percent_encoded_file_locations_reach_get_external_decoded() {
+    let (snap, man, node) = ([6u8; 12], [8u8; 12], [9u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[
+            TestChunk::Virtual(vec![0, 0], "file:///data/ob%20j/sp%20ace.bin".into(), 1, 2),
+            TestChunk::Virtual(vec![0, 1], "file:///data/ob%20j/p%q.bin".into(), 0, 2),
+            TestChunk::Virtual(vec![1, 0], "file:///data/ob%20j/%2e%2e/secret".into(), 0, 2),
+            TestChunk::Virtual(vec![1, 1], "file:///data/ob%20j/a%2Fb".into(), 0, 2),
+        ],
+    );
+    // A `Store` sees literal filesystem paths, exactly as for Kerchunk / fsspec references.
+    mem.insert("file:///data/ob j/sp ace.bin", vec![0, 1, 2, 3]);
+    mem.insert("file:///data/ob j/p%q.bin", vec![7, 7]);
+    mem.insert("file:///data/secret", vec![6, 6]);
+    // Icechunk declares (and matches) container prefixes in their encoded form.
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: file:///data/ob%20j/\n".to_vec(),
+    );
+    let backing = recording(mem);
+    for local in [LocalTargets::AnyPath, LocalTargets::under(["/data/ob j"])] {
+        let store = open(
+            builder(&backing)
+                .version(snapshot_ref(&snap))
+                .endpoints(EndpointPolicy::default().local_targets(local)),
+        )
+        .unwrap();
+        backing.take_calls();
+        assert_eq!(get(&store, "grp/a/c/0/0").unwrap().unwrap(), vec![1, 2]);
+        assert_eq!(get(&store, "grp/a/c/0/1").unwrap().unwrap(), vec![7, 7]);
+        let targets: Vec<String> = backing
+            .take_calls()
+            .iter()
+            .filter(|c| is_external(c))
+            .map(|c| c.target().to_string())
+            .collect();
+        assert_eq!(
+            targets,
+            ["file:///data/ob j/sp ace.bin", "file:///data/ob j/p%q.bin"]
+        );
+        match resolve_key(&store, "grp/a/c/0/0").unwrap().unwrap() {
+            ChunkLocation::External { uri, .. } => {
+                assert_eq!(&*uri, "file:///data/ob j/sp ace.bin");
+                // The decoded URI is what callers authorize and pass back to `get_external`.
+                let auth = store.policy.authorize(Origin::Local, &uri).unwrap();
+                let got = run(store.get_external(&auth, GetOptions::default()))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(got.bytes.to_vec(), vec![0, 1, 2, 3]);
+            }
+            other => panic!("{other:?}"),
+        }
+        backing.take_calls();
+        // Decoding never smuggles traversal or encoded separators past the policy.
+        for key in ["grp/a/c/1/0", "grp/a/c/1/1"] {
+            assert_eq!(
+                get(&store, key).unwrap_err().kind(),
+                ErrorKind::Forbidden,
+                "{key}"
+            );
+        }
+        assert!(!backing.take_calls().iter().any(is_external));
+    }
+}
+
+#[test]
+fn spec_v2_ref_names_with_slashes_resolve_from_repo_object() {
+    let snaps = [[1u8; 12], [2u8; 12]];
+    let ids: Vec<String> = snaps.iter().map(|s| encode_crockford(s)).collect();
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        "repo",
+        build_icechunk_repo_v2(
+            &snaps,
+            &[
+                ("main", 0),
+                ("feature/x", 1),
+                ("rel/1.0", 0),
+                ("a..b", 1),
+                ("p%q", 1),
+            ],
+        ),
+    );
+    let backing = recording(mem);
+    let limits = ReadLimits::default();
+    for (name, want) in [
+        ("feature/x", &ids[1]),
+        ("rel/1.0", &ids[0]),
+        ("a..b", &ids[1]),
+        ("p%q", &ids[1]),
+    ] {
+        let r = IcechunkRef::branch(name).unwrap();
+        let got = run(IcechunkStore::resolve(&backing, &r, &limits)).unwrap();
+        assert_eq!(got.as_str(), want, "{name}");
+    }
+    // A v2 repository is authoritative: no legacy `refs/` key is ever touched.
+    assert!(!touches(&backing.take_calls(), "refs/"));
+}
+
+#[test]
+fn spec_v1_refs_resolve_permissive_names_but_never_build_nested_keys() {
+    let snap = [3u8; 12];
+    let id = encode_crockford(&snap);
+    let ref_json = format!(r#"{{"snapshot":"{id}"}}"#).into_bytes();
+    let mut mem = MemoryStore::new();
+    // Names Icechunk 1.x accepts for spec-v1 repositories map to one `refs/` directory each.
+    mem.insert("refs/branch.a..b/ref.json", ref_json.clone());
+    mem.insert("refs/tag.p%q/ref.json", ref_json.clone());
+    mem.insert("refs/tag.a b/ref.json", ref_json.clone());
+    // Planted objects that a nested key would reach.
+    mem.insert("refs/branch.feature/x/ref.json", ref_json.clone());
+    mem.insert("refs/tag.rel/1.0/ref.json", ref_json);
+    let backing = recording(mem);
+    let limits = ReadLimits::default();
+    let resolve = |r: &str| {
+        run(IcechunkStore::resolve(
+            &backing,
+            &r.parse().unwrap(),
+            &limits,
+        ))
+    };
+    for r in ["branch:a..b", "tag:p%q", "tag:a b"] {
+        assert_eq!(resolve(r).unwrap().as_str(), id, "{r}");
+    }
+    backing.take_calls();
+    for r in ["branch:feature/x", "tag:rel/1.0", "branch:a\\b"] {
+        let err = resolve(r).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{r}: {err}");
+    }
+    // Only the v2 `repo` probe happens before the name is refused.
+    assert!(!touches(&backing.take_calls(), "refs/"));
+}
+
+#[test]
+fn array_zarr_json_preserves_user_data_bytes_verbatim() {
+    const HUGE: &str = "123456789012345678901234567890";
+    let snap = [5u8; 12];
+    let complete = format!(
+        "{{\n  \"zarr_format\": 3,\n  \"node_type\": \"array\",\n  \"shape\": [4],\n  \"data_type\": \"uint8\",\n  \"chunk_grid\": {{\"name\": \"regular\", \"configuration\": {{\"chunk_shape\": [2]}}}},\n  \"chunk_key_encoding\": {{\"name\": \"default\", \"configuration\": {{\"separator\": \"/\"}}}},\n  \"fill_value\": 0,\n  \"codecs\": [{{\"name\": \"bytes\"}}],\n  \"attributes\": {{\"huge\": {HUGE}, \"neg\": -{HUGE}, \"exp\": 1.50e+300, \"esc\": \"\\u00e9\"}},\n  \"dimension_names\": [\"x\"]\n}}\n"
+    );
+    // The same document missing every key Icechunk may omit from `user_data`.
+    let partial = br#"{"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"fill_value":0,"codecs":[{"name":"bytes"}],"attributes":{"huge":123456789012345678901234567890}}"#;
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            format!(r#"{{"zarr_format":3,"node_type":"group","attributes":{{"huge":{HUGE}}}}}"#)
+                .as_bytes(),
+            &[
+                TestArraySpec {
+                    node_id: [1; 8],
+                    path: "/full".into(),
+                    zarr_json: complete.clone().into_bytes(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec!["x".into()],
+                    manifests: vec![],
+                },
+                TestArraySpec {
+                    node_id: [2; 8],
+                    path: "/partial".into(),
+                    zarr_json: partial.to_vec(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec!["x".into()],
+                    manifests: vec![],
+                },
+            ],
+        ),
+    );
+    let store = open(IcechunkStore::builder(mem).version(snapshot_ref(&snap))).unwrap();
+
+    // Complete `user_data` is served bit for bit, like Icechunk's own store.
+    assert_eq!(
+        get(&store, "full/zarr.json").unwrap().unwrap(),
+        complete.as_bytes()
+    );
+    // Missing keys are spliced in front; every original byte follows unchanged.
+    let got = get(&store, "partial/zarr.json").unwrap().unwrap();
+    let head = br#"{"zarr_format":3,"node_type":"array","shape":[4],"dimension_names":["x"],"#;
+    assert_eq!(&got[..head.len()], head);
+    assert_eq!(&got[head.len()..], &partial[1..]);
+    let doc: Value = serde_json::from_slice(&got).unwrap();
+    assert_eq!(doc["shape"], serde_json::json!([4]));
+    assert_eq!(doc["node_type"], "array");
+
+    // Group attributes keep their exact JSON text too.
+    let root = String::from_utf8(get(&store, "zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(
+        root,
+        format!(r#"{{"attributes":{{"huge":{HUGE}}},"node_type":"group","zarr_format":3}}"#)
+    );
+    for key in ["full/zarr.json", "partial/zarr.json"] {
+        let text = String::from_utf8(get(&store, key).unwrap().unwrap()).unwrap();
+        assert!(text.contains(HUGE), "{key}: {text}");
+        assert!(!text.contains("e+29"), "{key}: {text}");
+    }
+}
+
+#[test]
+fn group_zarr_json_keeps_raw_attribute_text_and_drops_other_members() {
+    let huge = "123456789012345678901234567890";
+    let text = |ud: &str| {
+        let (_, bytes) = parse_group_meta(ud.as_bytes()).unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    // Zarr v3 document: `attributes` is copied verbatim; `consolidated_metadata` (possibly stale
+    // with respect to the snapshot) and other members are dropped, as before.
+    assert_eq!(
+        text(&format!(
+            r#"{{"zarr_format":3,"node_type":"group","attributes":{{"b":{huge},"a":[1.0, 2e5]}},"consolidated_metadata":{{"kind":"inline","metadata":{{}}}}}}"#
+        )),
+        format!(
+            r#"{{"attributes":{{"b":{huge},"a":[1.0, 2e5]}},"node_type":"group","zarr_format":3}}"#
+        )
+    );
+    // Legacy attribute-only `user_data`: members sorted by key (as before), values verbatim.
+    assert_eq!(
+        text(&format!(
+            r#"{{"z":{huge},"a":1.10,"consolidated_metadata":1}}"#
+        )),
+        format!(r#"{{"attributes":{{"a":1.10,"z":{huge}}},"node_type":"group","zarr_format":3}}"#)
+    );
+    // Duplicate members resolve last-wins, exactly like the parsed `GroupMeta`.
+    let (meta, bytes) =
+        parse_group_meta(br#"{"attributes":{"x":1},"attributes":{"x":2}}"#).unwrap();
+    assert_eq!(meta.attributes["x"], 2);
+    assert_eq!(
+        &bytes[..],
+        br#"{"attributes":{"x":2},"node_type":"group","zarr_format":3}"#
+    );
+    for empty in ["", "{}", r#"{"attributes":null}"#, r#"{"attributes":{}}"#] {
+        assert_eq!(
+            text(empty),
+            r#"{"attributes":{},"node_type":"group","zarr_format":3}"#,
+            "{empty:?}"
+        );
+    }
+}
+
+#[test]
+fn splice_object_members_handles_empty_and_padded_objects() {
+    let m = [("k", serde_json::json!(1))];
+    let s = |t: &str, m: &[(&str, Value)]| {
+        String::from_utf8(splice_object_members(t.as_bytes(), m).unwrap()).unwrap()
+    };
+    assert_eq!(s("{}", &m), r#"{"k":1}"#);
+    assert_eq!(s(" { \n } ", &m), " {\"k\":1 \n } ");
+    assert_eq!(s(" {\"a\":2}\n", &m), " {\"k\":1,\"a\":2}\n");
+    assert_eq!(s(" {\"a\":2}\n", &[]), " {\"a\":2}\n");
+    assert_eq!(
+        s("{\"a\":2}", &[("q\"", serde_json::json!("x"))]),
+        r#"{"q\"":"x","a":2}"#
+    );
+}
+
+/// A container prefix that does not percent-decode (`%FF` is not UTF-8) must not survive
+/// normalization verbatim: it would textually match the *decoded* form of
+/// `file:///data/%25FF/blob.bin`, i.e. `file:///data/%FF/blob.bin`.
+#[test]
+fn undecodable_container_prefixes_are_dropped_not_kept_verbatim() {
+    let declared = |p: &[&str]| VccPolicy::Declared(p.iter().map(|s| s.to_string()).collect());
+    assert_eq!(declared(&["file:///data/%FF/"]).normalized(), declared(&[]));
+    assert_eq!(
+        declared(&[
+            "file:///data/%FF/",
+            "file:///ok/%20x/",
+            "file:///a%2Fb/",
+            "s3://b/%FF/"
+        ])
+        .normalized(),
+        declared(&["file:///ok/ x/", "s3://b/%FF/"])
+    );
+    // Empty stays an explicit (deny-all) declaration; undeclared stays undeclared.
+    assert_eq!(declared(&[]).normalized(), declared(&[]));
+    assert_eq!(VccPolicy::Undeclared.normalized(), VccPolicy::Undeclared);
+
+    let (snap, man, node) = ([31u8; 12], [32u8; 12], [33u8; 8]);
+    let mut mem = simple_repo(
+        snap,
+        man,
+        node,
+        &[TestChunk::Virtual(
+            vec![0, 0],
+            "file:///data/%25FF/blob.bin".into(),
+            0,
+            2,
+        )],
+    );
+    mem.insert("file:///data/%FF/blob.bin", vec![1, 2]);
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: file:///data/%FF/\n".to_vec(),
+    );
+    let backing = recording(mem);
+    let store = open(
+        builder(&backing)
+            .version(snapshot_ref(&snap))
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath)),
+    )
+    .unwrap();
+    backing.take_calls();
+    assert_eq!(
+        get(&store, "grp/a/c/0/0").unwrap_err().kind(),
+        ErrorKind::Forbidden
+    );
+    assert!(!backing.take_calls().iter().any(is_external));
+}
+
+/// `serde_json::Value` cannot hold a 401-digit integer (beyond `f64::MAX`), and must not be
+/// confused by an object keyed `"$serde_json::private::RawValue"`: both are ordinary JSON that
+/// Icechunk serves verbatim, so arrays and groups must open and serve them unchanged.
+#[test]
+fn zarr_json_with_unrepresentable_numbers_and_raw_value_keys_opens_verbatim() {
+    let big = format!("1{}", "0".repeat(400));
+    let rv = r#"{"$serde_json::private::RawValue":"123"}"#;
+    let attrs = format!(r#"{{"big":{big},"neg":-{big},"exp":1e400,"rv":{rv},"small":1}}"#);
+    let snap = [34u8; 12];
+    let array = format!(
+        r#"{{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2]}}}},"chunk_key_encoding":{{"name":"default"}},"fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{attrs},"ext":{{"must_understand":false,"n":{big}}}}}"#
+    );
+    // Missing keys still get spliced in front of the untouched original text.
+    let partial = format!(
+        r#"{{"data_type":"uint8","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2]}}}},"fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{attrs}}}"#
+    );
+    let group = format!(
+        r#"{{"zarr_format":3,"node_type":"group","attributes":{attrs},"consolidated_metadata":{{"kind":"inline","metadata":{{"x":{big}}}}}}}"#
+    );
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            group.as_bytes(),
+            &[
+                TestArraySpec {
+                    node_id: [1; 8],
+                    path: "/full".into(),
+                    zarr_json: array.clone().into_bytes(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec![],
+                    manifests: vec![],
+                },
+                TestArraySpec {
+                    node_id: [2; 8],
+                    path: "/partial".into(),
+                    zarr_json: partial.clone().into_bytes(),
+                    shape: vec![(4, 2)],
+                    dim_names: vec![],
+                    manifests: vec![],
+                },
+            ],
+        ),
+    );
+    let store = open(IcechunkStore::builder(mem).version(snapshot_ref(&snap))).unwrap();
+    let text = |key: &str| String::from_utf8(get(&store, key).unwrap().unwrap()).unwrap();
+
+    assert_eq!(text("full/zarr.json"), array);
+    let head = r#"{"zarr_format":3,"node_type":"array","shape":[4],"#;
+    assert_eq!(
+        text("partial/zarr.json"),
+        format!("{head}{}", &partial[1..])
+    );
+    assert_eq!(
+        text("zarr.json"),
+        format!(r#"{{"attributes":{attrs},"node_type":"group","zarr_format":3}}"#)
+    );
+
+    // The typed views keep every representable attribute (the `RawValue`-keyed one as a
+    // plain object) and leave out only the numbers `Value` cannot carry.
+    let rv_val = serde_json::json!({"$serde_json::private::RawValue": "123"});
+    let (group_meta, _) = parse_group_meta(group.as_bytes()).unwrap();
+    let (array_meta, _) = synthesize_array_meta(array.as_bytes(), &[4], None).unwrap();
+    for attrs in [&group_meta.attributes, &array_meta.attributes] {
+        assert_eq!(attrs.keys().collect::<Vec<_>>(), ["rv", "small"]);
+        assert_eq!(attrs["rv"], rv_val);
+    }
+    // The legacy attribute-only group form takes the same path.
+    let (legacy, bytes) =
+        parse_group_meta(format!(r#"{{"b":{big},"rv":{rv}}}"#).as_bytes()).unwrap();
+    assert_eq!(legacy.attributes["rv"], rv_val);
+    assert_eq!(
+        String::from_utf8(bytes.to_vec()).unwrap(),
+        format!(r#"{{"attributes":{{"b":{big},"rv":{rv}}},"node_type":"group","zarr_format":3}}"#)
+    );
+}
+
+#[test]
+fn malformed_or_too_deep_user_data_is_rejected() {
+    let deep = format!(
+        r#"{{"zarr_format":3,"attributes":{{"a":{}1{}}}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let huge_deep = format!(r#"{{"attributes":{{"a":{}"#, "[".repeat(1_000_000));
+    let bad: Vec<Vec<u8>> = [
+        r#"{"attributes":{"a":1,}}"#,
+        r#"{"attributes":{"a":1}} // c"#,
+        "\u{feff}{}",
+        "[]",
+        r#"{"attributes":{"a":"\q"}}"#,
+        r#"{"attributes":{"a":"open}}"#,
+        r#"{"attributes":{"a":[1}}"#,
+        r#"{"attributes":{"a":01}}"#,
+        r#"{"attributes":{"a":1e}}"#,
+        r#"{"consolidated_metadata":{"a":01},"zarr_format":3}"#,
+        deep.as_str(),
+        huge_deep.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .chain([b"{\"attributes\":{\"a\":\"\xFF\"}}".to_vec()])
+    .collect();
+    for doc in &bad {
+        let shown = String::from_utf8_lossy(doc);
+        let shown = &shown[..shown.len().min(80)];
+        assert_eq!(
+            parse_group_meta(doc).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata,
+            "group {shown}"
+        );
+        assert_eq!(
+            synthesize_array_meta(doc, &[4], None).unwrap_err().kind(),
+            ErrorKind::InvalidMetadata,
+            "array {shown}"
+        );
     }
 }
