@@ -2419,6 +2419,73 @@ fn manifest_interns_duplicate_virtual_chunk_uris() {
 }
 
 #[test]
+fn aliased_inline_chunks_share_one_buffer() {
+    let node_id = [9u8; 8];
+    let payload = Arc::new(vec![0xABu8; 1 << 20]);
+    let n = 2000u32;
+    let chunks: Vec<TestChunk> = (0..n)
+        .map(|i| TestChunk::InlineShared(vec![0, i], Arc::clone(&payload)))
+        .collect();
+    let raw = build_test_manifest([10u8; 12], node_id, &chunks);
+    let parsed = parse_manifest_bytes(&raw, 4 << 20).unwrap();
+    let map = &parsed.chunks[&node_id];
+    assert_eq!(map.len(), n as usize);
+    let mut ptrs = std::collections::HashSet::new();
+    for c in map.values() {
+        let DecodedChunkRef::Inline(b) = c else {
+            panic!("expected inline chunk ref");
+        };
+        assert_eq!(b.len(), 1 << 20);
+        ptrs.insert(b.as_ptr() as usize);
+    }
+    // Every aliased chunk points at the same bytes: no per-chunk copy (2000 x 1 MiB = 2 GiB).
+    assert_eq!(ptrs.len(), 1);
+}
+
+#[test]
+fn manifest_interns_duplicate_etags() {
+    let node_id = [4u8; 8];
+    let uri = "https://cdn.example/e.nc";
+    let mut fb = FbBuilder::new();
+    let id = [3u8; 12];
+    let crefs: Vec<usize> = (0..3u32)
+        .map(|i| {
+            let ip = fb.push_u32_vec(&[0, i]);
+            let lp = fb.push_str(uri);
+            let ep = fb.push_str("\"abc123\"");
+            fb.push_table(
+                8,
+                &[
+                    (0, FbField::Offset(ip)),
+                    (2, FbField::U64(0)),
+                    (3, FbField::U64(4)),
+                    (5, FbField::Offset(lp)),
+                    (6, FbField::Offset(ep)),
+                ],
+            )
+        })
+        .collect();
+    let cv = fb.push_offset_vec(&crefs);
+    let at = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&node_id)), (1, FbField::Offset(cv))],
+    );
+    let av = fb.push_offset_vec(&[at]);
+    let root = fb.push_table(2, &[(0, FbField::Inline(&id)), (1, FbField::Offset(av))]);
+    let raw = crate::fixture::wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root));
+    let parsed = parse_manifest_bytes(&raw, 1 << 20).unwrap();
+    let chunks = &parsed.chunks[&node_id];
+    let etag = |i: u32| match &chunks[[0u32, i].as_slice()] {
+        DecodedChunkRef::Virtual {
+            checksum: Some(ChunkValidator::Etag(e)),
+            ..
+        } => Arc::clone(e),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(Arc::ptr_eq(&etag(0), &etag(1)) && Arc::ptr_eq(&etag(1), &etag(2)));
+}
+
+#[test]
 fn icechunk_id_traits_ref_constructors_and_zero_manifest_cache() {
     use std::borrow::Borrow;
     use std::collections::HashSet;

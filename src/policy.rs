@@ -574,7 +574,11 @@ fn targets_private_network(uri: &str) -> bool {
     }
     let decoded = percent_decode_host(raw_host);
     let host = decoded.trim_end_matches('.');
+    // Non-ASCII hosts (ideographic full stops, circled/fullwidth letters, ...) are normalised by
+    // IDNA in URL parsers into ASCII hosts that may be private; fail closed. Callers needing an
+    // IDN must pass ASCII punycode.
     if host.is_empty()
+        || !host.is_ascii()
         || has_control(host)
         || host.eq_ignore_ascii_case("localhost")
         || ends_with_ignore_ascii_case(host, ".localhost")
@@ -660,6 +664,8 @@ fn parse_ipv4_number(part: &str) -> Option<u64> {
         } else {
             (part, 10)
         };
+    // Leading zeros carry no value; strip them so padding cannot dodge the length cap.
+    let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
         return Some(0);
     }
@@ -757,6 +763,21 @@ mod tests {
             p.authorize(Origin::Local, "/data/a.nc").unwrap().as_str(),
             "/data/a.nc"
         );
+    }
+
+    #[test]
+    fn non_ascii_and_padded_hosts_cannot_smuggle_private_targets() {
+        let p = EndpointPolicy::default();
+        for uri in [
+            "http://169\u{3002}254\u{3002}169\u{3002}254/x",
+            "http://0x000000000000000000000a9fea9fe/x",
+            "http://127%E3%80%820.0.1/x",
+            "http://\u{24DB}ocalhost/x",
+            "http://0000000000000000000000000000251.254.169.254/x",
+        ] {
+            assert!(p.authorize(Origin::Remote, uri).is_err(), "{uri}");
+        }
+        assert!(p.authorize(Origin::Remote, "http://example.com/x").is_ok());
     }
 
     #[test]

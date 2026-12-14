@@ -211,6 +211,9 @@ impl FbBuilder {
 pub enum IcechunkTestChunk {
     /// Inline chunk payload stored directly in the manifest.
     Inline(Vec<u32>, Vec<u8>),
+    /// Inline chunk whose payload vector is shared (aliased) with every other `InlineShared`
+    /// entry holding the same `Arc`: the manifest stores the bytes once.
+    InlineShared(Vec<u32>, std::sync::Arc<Vec<u8>>),
     /// Native chunk object stored under `chunks/<crockford-id>`.
     Native(Vec<u32>, [u8; 12], u64, u64),
     /// Virtual chunk reference pointing at an external URI + byte range.
@@ -265,6 +268,7 @@ pub fn build_icechunk_manifest(
     arrays: &[([u8; 8], &[IcechunkTestChunk])],
 ) -> Vec<u8> {
     let mut fb = FbBuilder::new();
+    let mut shared: Vec<(*const Vec<u8>, usize)> = Vec::new();
     let arr_tabs: Vec<usize> = arrays
         .iter()
         .map(|(node_id, chunks)| {
@@ -274,6 +278,19 @@ pub fn build_icechunk_manifest(
                     IcechunkTestChunk::Inline(idx, data) => {
                         let ip = fb.push_u32_vec(idx);
                         let dp = fb.push_bytes(data);
+                        fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
+                    }
+                    IcechunkTestChunk::InlineShared(idx, data) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let key = std::sync::Arc::as_ptr(data);
+                        let dp = match shared.iter().find(|(k, _)| *k == key) {
+                            Some(&(_, dp)) => dp,
+                            None => {
+                                let dp = fb.push_bytes(data);
+                                shared.push((key, dp));
+                                dp
+                            }
+                        };
                         fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
                     }
                     IcechunkTestChunk::Native(idx, cid, off, len) => {
