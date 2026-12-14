@@ -10,6 +10,7 @@ use crate::meta::ZarrVersion;
 use crate::policy::{LocalTargets, RemoteTargets, UrlPrefix};
 use crate::store::GetRange;
 use crate::testutil::{Call, RecordingStore, br, get, get_many, get_range, run, size};
+use std::future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ============================================================================
