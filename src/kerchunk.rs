@@ -87,12 +87,21 @@ impl<S> std::fmt::Debug for KerchunkStore<S> {
 }
 
 /// Configures and parses a [`KerchunkStore`]; see [`KerchunkStore::builder`].
-#[derive(Debug)]
 pub struct KerchunkBuilder<S> {
     inner: S,
     manifest_uri: Option<String>,
     policy: EndpointPolicy,
     limits: ReadLimits,
+}
+
+impl<S> std::fmt::Debug for KerchunkBuilder<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KerchunkBuilder")
+            .field("manifest_uri", &self.manifest_uri)
+            .field("policy", &self.policy)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: Store> KerchunkStore<S> {

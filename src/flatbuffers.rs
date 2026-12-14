@@ -65,6 +65,43 @@ pub(crate) struct FbTable<'a> {
     vtable_len: usize,
 }
 
+/// Borrowed offset vector. Only the vector extent is checked up front.
+#[derive(Debug, Default)]
+pub(crate) struct TableVecIter<'a> {
+    buf: &'a [u8],
+    base: usize,
+    offsets: &'a [[u8; 4]],
+}
+
+impl TableVecIter<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+}
+
+impl<'a> Iterator for TableVecIter<'a> {
+    type Item = Result<FbTable<'a>, FbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (offset, rest) = self.offsets.split_first()?;
+        let pos = self.base;
+        self.offsets = rest;
+        self.base += 4; // Within the payload checked by follow_vec_bytes.
+        Some(
+            pos.checked_add(u32::from_le_bytes(*offset) as usize)
+                .ok_or_else(|| FbError::new("FlatBuffers element offset overflow"))
+                .and_then(|target| FbTable::at(self.buf, target)),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.offsets.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for TableVecIter<'_> {}
+
 impl<'a> FbTable<'a> {
     /// Open the root table of a FlatBuffers payload.
     pub(crate) fn root(buf: &'a [u8]) -> Result<Self, FbError> {
@@ -236,25 +273,22 @@ impl<'a> FbTable<'a> {
         ))
     }
 
-    /// Read a vector of nested tables, returning `None` if the field is absent from the vtable.
-    pub(crate) fn get_table_vec_opt(&self, slot: usize) -> Result<Option<Vec<Self>>, FbError> {
-        let Some((base, elem_slice)) = self.follow_vec_bytes(slot, 4, "table vec")? else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(elem_slice.len() / 4);
-        for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
-            let elem_pos = base + i * 4;
-            let rel = u32::from_le_bytes(rel_bytes) as usize;
-            let tbl_pos = elem_pos
-                .checked_add(rel)
-                .ok_or_else(|| FbError::new("FlatBuffers element offset overflow"))?;
-            out.push(Self::at(self.buf, tbl_pos)?);
-        }
-        Ok(Some(out))
+    /// Check the vector extent now and validate each nested table on iteration.
+    pub(crate) fn get_table_vec_opt(
+        &self,
+        slot: usize,
+    ) -> Result<Option<TableVecIter<'a>>, FbError> {
+        Ok(self
+            .follow_vec_bytes(slot, 4, "table vec")?
+            .map(|(base, bytes)| TableVecIter {
+                buf: self.buf,
+                base,
+                offsets: bytes.as_chunks::<4>().0,
+            }))
     }
 
     /// Read a vector of nested tables (empty if absent).
-    pub(crate) fn get_table_vec(&self, slot: usize) -> Result<Vec<Self>, FbError> {
+    pub(crate) fn get_table_vec(&self, slot: usize) -> Result<TableVecIter<'a>, FbError> {
         Ok(self.get_table_vec_opt(slot)?.unwrap_or_default())
     }
 
@@ -636,6 +670,41 @@ pub(crate) mod flex_test {
 mod tests {
     use super::flex_test::{Flex, MAP, STRING};
     use super::*;
+
+    #[test]
+    fn table_vectors_check_extent_then_decode_each_offset_lazily() {
+        use crate::fixture::{FbBuilder, FbField};
+        let mut fb = FbBuilder::new();
+        let child = fb.push_table(1, &[(0, FbField::U8(42))]);
+        let entries = fb.push_offset_vec(&[child, child, child]);
+        let empty = fb.push_offset_vec(&[]);
+        let root = fb.push_table(
+            2,
+            &[(0, FbField::Offset(entries)), (1, FbField::Offset(empty))],
+        );
+        let mut buf = fb.finish(root);
+        let table = FbTable::root(&buf).unwrap();
+        assert!(table.get_table_vec_opt(2).unwrap().is_none());
+        assert!(table.get_table_vec_opt(1).unwrap().unwrap().is_empty());
+        let base = table.get_table_vec(0).unwrap().base;
+
+        // Corrupt only the middle offset. Both neighbors alias the same table.
+        buf[base + 4..base + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut tables = FbTable::root(&buf)
+            .unwrap()
+            .get_table_vec_opt(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tables.len(), 3);
+        assert_eq!(tables.next().unwrap().unwrap().get_u8(0, 0).unwrap(), 42);
+        assert!(tables.next().unwrap().is_err());
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables.next().unwrap().unwrap().get_u8(0, 0).unwrap(), 42);
+        assert!(tables.next().is_none());
+
+        buf[base - 4..base].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(FbTable::root(&buf).unwrap().get_table_vec_opt(0).is_err());
+    }
 
     #[test]
     fn flex_map_entries_decodes_honest_map_and_memoizes_shared_keys() {

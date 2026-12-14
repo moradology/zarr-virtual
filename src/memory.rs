@@ -60,11 +60,23 @@ impl Default for MemoryStore {
 /// ```
 impl<K: Into<String>, V: Into<Bytes>, const N: usize> From<[(K, V); N]> for MemoryStore {
     fn from(pairs: [(K, V); N]) -> Self {
+        pairs.into_iter().collect()
+    }
+}
+
+impl<K: Into<String>, V: Into<Bytes>> FromIterator<(K, V)> for MemoryStore {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(pairs: I) -> Self {
         let mut store = Self::new();
-        for (k, v) in pairs {
-            store.insert(k, v);
-        }
+        store.extend(pairs);
         store
+    }
+}
+
+impl<K: Into<String>, V: Into<Bytes>> Extend<(K, V)> for MemoryStore {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, pairs: I) {
+        for (key, value) in pairs {
+            self.insert(key, value);
+        }
     }
 }
 
