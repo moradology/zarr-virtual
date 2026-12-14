@@ -1165,9 +1165,16 @@ impl<'a> LocationDecoder<'a> {
                 ));
             }
             self.work_left -= cost;
-            // Frame_Header_Descriptor bits 0-1: whether the frame names its dictionary. Zstd
-            // uses the loaded dictionary either way (and refuses a frame naming another one).
-            let names_dictionary = src.get(4).is_some_and(|d| d & 0b11 != 0);
+            // Frame_Header_Descriptor (meaningless for a skippable frame, which `reset` reports).
+            // Bits 0-1: whether the frame names its dictionary. Zstd uses the loaded dictionary
+            // either way (and refuses a frame naming another one).
+            let descriptor = src.get(4).copied().unwrap_or(0);
+            let names_dictionary = descriptor & 0b11 != 0;
+            // Bit 2: a content checksum follows the last block. Bits 6-7 / bit 5: the header
+            // declares the content size (`Frame_Content_Size_flag` or `Single_Segment_flag`).
+            let has_checksum = descriptor & 0b100 != 0;
+            let declares_size = descriptor >> 6 != 0 || descriptor & 0b10_0000 != 0;
+            let frame_start = written;
             match self.decoder.reset(&mut src) {
                 Ok(()) => {}
                 Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
@@ -1210,6 +1217,24 @@ impl<'a> LocationDecoder<'a> {
                     return Err(too_long(written.saturating_add(self.decoder.can_collect())));
                 }
                 written += n;
+            }
+            // `ruzstd` reads the declared content size and the checksum but verifies neither;
+            // libzstd (and so Icechunk) refuses a frame that contradicts either one.
+            let frame_len = (written - frame_start) as u64;
+            let declared = self.decoder.content_size();
+            if declares_size && declared != frame_len {
+                return Err(bad(format!(
+                    "frame declares {declared} content bytes but decodes to {frame_len}"
+                )));
+            }
+            // The checksum is the low 32 bits of the xxHash64 of the frame's content, which the
+            // decoder has hashed in full now that everything is collected.
+            if has_checksum
+                && (self.decoder.get_checksum_from_data().is_none()
+                    || self.decoder.get_checksum_from_data()
+                        != self.decoder.get_calculated_checksum())
+            {
+                return Err(bad("content checksum mismatch".into()));
             }
         }
         Ok(written)

@@ -621,6 +621,38 @@ fn bare_non_finite_tokens_are_accepted_decoded_and_served_verbatim() {
 }
 
 #[test]
+fn non_finite_tokens_under_duplicate_keys_follow_the_last_member() {
+    // Valid for `json.loads` and `serde_json` alike (last member wins): the dropped `NaN` must
+    // neither fail the manifest nor leak into what is served.
+    for (zattrs, served) in [
+        (r#"{"x":NaN,"x":1}"#, r#"{"x":1}"#),
+        (r#"{"x":1,"x":NaN}"#, r#"{"x":NaN}"#),
+        (
+            r#"{"x":NaN,"s":"NaN","x":"NaN"}"#,
+            r#"{"s":"NaN","x":"NaN"}"#,
+        ),
+    ] {
+        let manifest = format!(
+            r#"{{"version":1,"refs":{{".zgroup":"{{\"zarr_format\":2}}",".zattrs":{zattrs}}}}}"#
+        );
+        let ks = parse(MemoryStore::new(), "refs.json", manifest.as_bytes()).unwrap();
+        assert_eq!(
+            get(&ks, ".zattrs").unwrap().unwrap(),
+            served.as_bytes(),
+            "{zattrs}"
+        );
+    }
+    // The reviewer's document, as is.
+    let manifest = br#"{"version":1,"refs":{".zattrs":{"x":NaN,"x":1}}}"#;
+    let ks = parse(MemoryStore::new(), "refs.json", manifest).unwrap();
+    assert_eq!(get(&ks, ".zattrs").unwrap().unwrap(), br#"{"x":1}"#[..]);
+    // A token that is dropped in favour of a real reference is not "a token as a reference".
+    let manifest = br#"{"version":1,"refs":{"a/0":NaN,"a/0":"abc"}}"#;
+    let ks = parse(MemoryStore::new(), "refs.json", manifest).unwrap();
+    assert_eq!(get(&ks, "a/0").unwrap().unwrap(), b"abc"[..]);
+}
+
+#[test]
 fn non_finite_tokens_are_only_values_of_metadata_and_nothing_else_is_relaxed() {
     let wrap = |refs: &str| {
         format!(r#"{{"version":1,"refs":{{".zgroup":"{{\"zarr_format\":2}}",{refs}}}}}"#)

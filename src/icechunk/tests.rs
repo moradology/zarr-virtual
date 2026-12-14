@@ -4634,6 +4634,118 @@ fn compressed_location_frames_may_omit_the_dictionary_id() {
 }
 
 #[test]
+fn compressed_location_frames_must_match_their_declared_content_size() {
+    let (dictionary, _) = real_dictionary_and_frames();
+    let location = b"s3://bucket/x.nc";
+    let parse = |frame: &[u8]| parse_one_frame(frame, &dictionary);
+    let rejected = |frame: &[u8]| {
+        let err = parse(frame).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
+        err.to_string()
+    };
+
+    // Single-segment frame: byte 5 is the 1-byte Frame_Content_Size.
+    let good = zstd_raw_frame(location, None);
+    assert_eq!(good[5] as usize, location.len());
+    assert_eq!(parse(&good).unwrap(), "s3://bucket/x.nc");
+    // (Declaring less also shrinks a single-segment frame's window, which Zstd refuses first.)
+    for declared in [0, good[5] - 1, good[5] + 1, 255] {
+        let mut bad = good.clone();
+        bad[5] = declared;
+        let message = rejected(&bad);
+        assert!(
+            declared < good[5] || message.contains("content bytes but decodes to 16"),
+            "{message}"
+        );
+    }
+
+    // Windowed frame with a 4-byte Frame_Content_Size (descriptor flag 2).
+    let windowed = |declared: u32| {
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x08];
+        frame.extend_from_slice(&declared.to_le_bytes());
+        frame.extend_from_slice(&((location.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(location);
+        frame
+    };
+    assert_eq!(parse(&windowed(16)).unwrap(), "s3://bucket/x.nc");
+    for declared in [0, 15, 17, u32::MAX] {
+        let message = rejected(&windowed(declared));
+        assert!(
+            message.contains(&format!(
+                "declares {declared} content bytes but decodes to 16"
+            )),
+            "{message}"
+        );
+    }
+
+    // Each concatenated frame is held to its own declaration.
+    let mut two = good.clone();
+    two.extend_from_slice(&windowed(17));
+    rejected(&two);
+    // A frame that declares nothing has nothing to contradict.
+    let undeclared = zstd_windowed_frame(0x08, &[(BLOCK_RAW, 16, location)]);
+    assert_eq!(parse(&undeclared).unwrap(), "s3://bucket/x.nc");
+}
+
+#[test]
+fn compressed_location_content_checksums_are_verified() {
+    let (dictionary, _) = real_dictionary_and_frames();
+    let parse = |frame: &[u8]| parse_one_frame(frame, &dictionary);
+    let rejected = |frame: &[u8]| {
+        let err = parse(frame).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
+    };
+
+    // `printf 's3://bucket/x.nc' | zstd --check` (libzstd 1.5), with only the window
+    // descriptor lowered to fit the location window cap: the checksum covers content alone.
+    let mut good = vec![0x28, 0xB5, 0x2F, 0xFD, 0x04, 0x08, 0x81, 0x00, 0x00];
+    good.extend_from_slice(b"s3://bucket/x.nc");
+    good.extend_from_slice(&[0xE9, 0x6D, 0xB0, 0x85]);
+    assert_eq!(parse(&good).unwrap(), "s3://bucket/x.nc");
+
+    // Any wrong checksum, and any content the checksum does not describe.
+    let n = good.len();
+    for i in n - 4..n {
+        for flip in [0x01, 0x80, 0xFF] {
+            let mut bad = good.clone();
+            bad[i] ^= flip;
+            let err = parse(&bad).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
+            assert!(
+                err.to_string().contains("content checksum mismatch"),
+                "{err}"
+            );
+        }
+    }
+    let mut bad = good.clone();
+    bad[n - 5] = b'x'; // "s3://bucket/x.nx": still a valid location, but not the one written
+    assert!(parse(&bad).unwrap_err().to_string().contains("checksum"));
+    // A missing or truncated checksum.
+    for cut in 1..=4 {
+        rejected(&good[..n - cut]);
+    }
+
+    // Checked per frame: a good frame does not vouch for a bad one, in either order, and the
+    // hash restarts for every frame (also across a skippable one).
+    let mut corrupt = good.clone();
+    corrupt[n - 1] ^= 0xFF;
+    rejected(&[&good[..], &corrupt[..]].concat());
+    rejected(&[&corrupt[..], &good[..]].concat());
+    let skippable = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+    assert_eq!(
+        parse(&[&good[..], &skippable[..], &good[..]].concat()).unwrap(),
+        "s3://bucket/x.ncs3://bucket/x.nc"
+    );
+    // Declared size and checksum together (single segment, descriptor 0x24).
+    let mut both = vec![0x28, 0xB5, 0x2F, 0xFD, 0x24, 16, 0x81, 0x00, 0x00];
+    both.extend_from_slice(b"s3://bucket/x.nc");
+    both.extend_from_slice(&[0xE9, 0x6D, 0xB0, 0x85]);
+    assert_eq!(parse(&both).unwrap(), "s3://bucket/x.nc");
+    both[n - 1] ^= 1;
+    rejected(&both);
+}
+
+#[test]
 fn compressed_locations_need_a_usable_dictionary() {
     let (dictionary, frames) = real_dictionary_and_frames();
     let chunks = [TestChunk::VirtualCompressed(

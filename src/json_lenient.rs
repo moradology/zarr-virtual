@@ -56,25 +56,62 @@ pub(crate) fn from_slice_marked(bytes: &[u8]) -> Result<(Value, NonFinite), serd
         Ok(v) => return Ok((v, NonFinite::default())),
         Err(e) => e,
     };
-    // A document string could, by accident or design, spell a tagged string itself (possibly
-    // through `\u` escapes, so the text cannot be searched for it). Count instead: the decoded
-    // value must hold exactly as many tagged strings as tokens were rewritten, or the prefix is
-    // retried. A document cannot defeat every candidate without being absurdly contrived, and
-    // then it is refused rather than misread.
-    for attempt in 0..8u32 {
-        let prefix = format!("\u{1}zarr-virtual:non-finite:{attempt}:");
-        let Some((normalized, replaced)) = quote_non_finite(bytes, &prefix) else {
-            break;
-        };
-        let v: Value = serde_json::from_slice(&normalized)?;
-        let marks = NonFinite {
+    let Some((plain, _)) = quote_non_finite(bytes, "") else {
+        return Err(strict);
+    };
+    let plain: Value = serde_json::from_slice(&plain)?;
+    // The tag must be a prefix that no string of the document starts with, so that afterwards
+    // "starts with the tag" means "was a bare token" and nothing else. The raw text cannot be
+    // searched for it (`\u` escapes), so the decoded strings are: `plain` holds every string
+    // the tagged parse will hold, apart from the tokens themselves. That stays true when
+    // duplicate keys make `serde_json` drop values (tokens or look-alike strings), because
+    // tokens are never keys: both parses drop exactly the same members.
+    let prefix = unused_prefix(&plain);
+    drop(plain);
+    let (tagged, _) = quote_non_finite(bytes, &prefix).ok_or(strict)?;
+    let v: Value = serde_json::from_slice(&tagged)?;
+    Ok((
+        v,
+        NonFinite {
             prefix: Some(prefix),
-        };
-        if marks.count(&v) == replaced {
-            return Ok((v, marks));
+        },
+    ))
+}
+
+/// Common start of every tag; a control character keeps it out of ordinary metadata.
+#[cfg(any(test, feature = "kerchunk"))]
+const TAG: &str = "\u{1}zarr-virtual:non-finite:";
+
+/// A tag `"<TAG><n>:"` that no string in `v` (key or value) starts with: the smallest `n` not
+/// used that way. One pass over `v`, whatever the document does to occupy candidates.
+#[cfg(any(test, feature = "kerchunk"))]
+fn unused_prefix(v: &Value) -> String {
+    let mut used = std::collections::HashSet::new();
+    let mut note = |s: &str| {
+        // `<TAG><digits>:` is the only shape a candidate has. Digits that do not fit a `u64`
+        // (or are empty) belong to no candidate.
+        if let Some((n, _)) = s.strip_prefix(TAG).and_then(|rest| rest.split_once(':'))
+            && let Ok(n) = n.parse::<u64>()
+        {
+            used.insert(n);
+        }
+    };
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => note(s),
+            Value::Array(a) => stack.extend(a),
+            Value::Object(o) => {
+                for (k, v) in o {
+                    note(k);
+                    stack.push(v);
+                }
+            }
+            _ => {}
         }
     }
-    Err(strict)
+    let n = (0u64..).find(|n| !used.contains(n)).unwrap_or(u64::MAX);
+    format!("{TAG}{n}:")
 }
 
 #[cfg(any(test, feature = "kerchunk"))]
@@ -116,7 +153,7 @@ impl NonFinite {
         let Some(prefix) = self.prefix.as_deref() else {
             return Ok(out);
         };
-        // The tagged strings are the only ones starting with the prefix (checked when parsing),
+        // The tagged strings are the only ones starting with the prefix (chosen so when parsing),
         // and `serde_json` writes each one as a fixed byte sequence.
         let needles: Vec<(Vec<u8>, &str)> = TOKENS
             .iter()
@@ -370,6 +407,96 @@ mod tests {
             br#"{"a":NaN,"b":"\u0001zarr-virtual:non-finite:0:NaN","c":"\u0001zarr-virtual:non-finite:0:Infinity"}"#.to_vec()
         );
         assert_eq!(from_slice(doc).unwrap()["a"], json!("NaN"));
+    }
+
+    #[test]
+    fn a_document_cannot_occupy_every_tag() {
+        // Far more candidates than any fixed number of retries, spelled several ways (plain
+        // escape, `\u003a` for the colon, leading zeros, as keys), next to real tokens.
+        let mut doc = String::from(r#"{"t":[NaN,-Infinity],"k":{"#);
+        for n in 0..300 {
+            let colon = if n % 2 == 0 { ":" } else { "\\u003a" };
+            doc += &format!(
+                r#""\u0001zarr-virtual:non-finite:{n}{colon}NaN":"\u0001zarr-virtual:non-finite:0{n}:Infinity","#
+            );
+        }
+        doc += r#""z":Infinity},"s":"NaN"}"#;
+        let (v, marks) = from_slice_marked(doc.as_bytes()).unwrap();
+        assert_eq!(
+            marks.prefix.as_deref(),
+            Some("\u{1}zarr-virtual:non-finite:300:")
+        );
+        assert_eq!(marks.count(&v), 3);
+        assert_eq!(marks.count(&v["k"]), 1);
+        assert_eq!(v["k"].as_object().unwrap().len(), 301);
+        assert_eq!(marks.to_vec(&v["t"]).unwrap(), b"[NaN,-Infinity]".to_vec());
+        // Re-serializing restores exactly the three tokens and no look-alike.
+        let again = marks.to_vec(&v).unwrap();
+        assert_eq!(
+            from_slice(&again).unwrap(),
+            from_slice(doc.as_bytes()).unwrap()
+        );
+        let (v2, marks2) = from_slice_marked(&again).unwrap();
+        assert_eq!(marks2.count(&v2), 3);
+    }
+
+    #[test]
+    fn duplicate_keys_keep_the_last_value_like_serde_json() {
+        // `serde_json` (like Python) keeps the last member; a dropped token must not matter.
+        for (doc, plain, bare, count) in [
+            (&br#"{"x": NaN, "x": 1}"#[..], json!({"x": 1}), &br#"{"x":1}"#[..], 0),
+            (br#"{"x": 1, "x": NaN}"#, json!({"x": "NaN"}), br#"{"x":NaN}"#, 1),
+            (br#"{"x":NaN,"x":Infinity}"#, json!({"x": "Infinity"}), br#"{"x":Infinity}"#, 1),
+            (br#"{"x":NaN,"x":"NaN"}"#, json!({"x": "NaN"}), br#"{"x":"NaN"}"#, 0),
+            (br#"{"x":"NaN","x":NaN}"#, json!({"x": "NaN"}), br#"{"x":NaN}"#, 1),
+            (
+                br#"{"a":{"x":[NaN,NaN],"x":1},"a":{"y":-Infinity,"y":[1,-Infinity]},"b":NaN}"#,
+                json!({"a": {"y": [1, "-Infinity"]}, "b": "NaN"}),
+                br#"{"a":{"y":[1,-Infinity]},"b":NaN}"#,
+                2,
+            ),
+            // The reviewer's Kerchunk document.
+            (
+                br#"{"version":1,"refs":{".zattrs":{"x":NaN,"x":1}}}"#,
+                json!({"version": 1, "refs": {".zattrs": {"x": 1}}}),
+                br#"{"refs":{".zattrs":{"x":1}},"version":1}"#,
+                0,
+            ),
+            // A dropped look-alike of the tag, and a surviving one, next to dropped tokens.
+            (
+                br#"{"x":"\u0001zarr-virtual:non-finite:0:NaN","x":NaN,"y":NaN,"y":"\u0001zarr-virtual:non-finite:1:NaN"}"#,
+                json!({"x": "NaN", "y": "\u{1}zarr-virtual:non-finite:1:NaN"}),
+                br#"{"x":NaN,"y":"\u0001zarr-virtual:non-finite:1:NaN"}"#,
+                1,
+            ),
+        ] {
+            let shown = String::from_utf8_lossy(doc);
+            assert_eq!(from_slice(doc).unwrap(), plain, "{shown}");
+            let (v, marks) = from_slice_marked(doc).unwrap();
+            assert_eq!(marks.count(&v), count, "{shown}");
+            assert_eq!(marks.to_vec(&v).unwrap(), bare.to_vec(), "{shown}");
+        }
+    }
+
+    #[test]
+    fn literal_token_strings_stay_strings_next_to_bare_tokens() {
+        let doc = br#"{"a":NaN,"b":"NaN","c":["Infinity",Infinity,"-Infinity",-Infinity],"d":{"Infinity":"NaN","NaN":NaN}}"#;
+        assert_eq!(
+            from_slice(doc).unwrap(),
+            json!({
+                "a": "NaN", "b": "NaN",
+                "c": ["Infinity", "Infinity", "-Infinity", "-Infinity"],
+                "d": {"NaN": "NaN", "Infinity": "NaN"},
+            })
+        );
+        let (v, marks) = from_slice_marked(doc).unwrap();
+        assert_eq!(marks.count(&v), 4);
+        assert_eq!(marks.count(&v["b"]), 0);
+        assert_eq!(v["b"], json!("NaN"));
+        assert_ne!(v["a"], json!("NaN"));
+        assert_eq!(marks.count(&v["c"]), 2);
+        assert_eq!(marks.count(&v["d"]), 1);
+        assert_eq!(marks.to_vec(&v).unwrap(), doc.to_vec());
     }
 
     #[test]
