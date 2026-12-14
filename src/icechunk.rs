@@ -12,9 +12,12 @@
 //! - Lazily fetches and caches only the `manifests/<id>` objects whose extents overlap requested
 //!   chunks, and routes inline payloads, native `chunks/<id>` slices and external virtual chunks
 //!   through the shared read pipeline, enforcing the repository's `virtual_chunk_containers` and
-//!   the [`EndpointPolicy`].
+//!   the [`EndpointPolicy`]. Icechunk's URL-encoded `file://` locations are percent-decoded once,
+//!   so [`Store::get_external`] always sees a literal filesystem path.
+//! - Serves each node's `zarr.json` from the snapshot's `user_data` without re-serializing
+//!   numbers (arrays keep the original bytes, with only missing required keys spliced in).
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -24,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
 use crate::flatbuffers::{FbError, FbTable, FlexKeyScan, FlexRef, read_u32_le, read_u64_le};
@@ -64,15 +67,32 @@ const MAX_CONFIG_YAML_BYTES: usize = 4 * 1024 * 1024;
 // Validated identifiers
 // ============================================================================
 
-/// A validated Icechunk branch or tag name: 1 to 256 characters, with no `..`, whitespace,
-/// control characters, `/`, `\`, `%`, `?` or `#`, so it can never escape its `refs/` directory.
+/// A validated Icechunk branch or tag name.
+///
+/// Icechunk itself is permissive: spec-v2 repositories keep refs inside the `repo` object and
+/// accept any string (`feature/x`, `rel/1.0`, `a..b`, `p%q`, ...), while spec-v1 repositories
+/// store each ref as `refs/branch.<name>/ref.json` and refuse names containing `/`. A
+/// [`RefName`] accepts every such name except shapes that are unsafe or ambiguous as a path:
+///
+/// - it must be 1 to 256 bytes long and free of control characters (including NUL);
+/// - split on `/`, no segment may be empty (no leading or trailing `/`, no `//`), `.` or `..`.
+///
+/// Names that are only valid in spec-v2 repositories (containing `/` or `\`) are refused with
+/// [`ErrorKind::InvalidInput`] when resolution falls back to spec-v1 `refs/` objects, so they can
+/// never address a backing key outside the ref's own `refs/branch.<name>/` directory.
 ///
 /// ```
 /// use zarr_virtual::RefName;
 ///
 /// assert_eq!(RefName::new("main").unwrap().as_str(), "main");
+/// assert!(RefName::new("feature/x").is_ok());
+/// assert!(RefName::new("rel/1.0").is_ok());
+/// assert!(RefName::new("a..b").is_ok());
+/// assert!(RefName::new("p%q").is_ok());
 /// assert!(RefName::new("../../etc").is_err());
-/// assert!(RefName::new("v1/foo").is_err());
+/// assert!(RefName::new("a//b").is_err());
+/// assert!(RefName::new("/main").is_err());
+/// assert!(RefName::new("a\0b").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RefName(String);
@@ -83,19 +103,27 @@ impl RefName {
         let name = name.into();
         if name.is_empty() || name.len() > 256 {
             return Err(Error::invalid_input(format!(
-                "invalid Icechunk ref name {name:?}: expected 1..=256 characters"
+                "invalid Icechunk ref name {name:?}: expected 1..=256 bytes"
             )));
         }
-        if name.contains("..")
-            || name.chars().any(|c| {
-                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '%' | '?' | '#')
-            })
-        {
+        if name.chars().any(char::is_control) {
             return Err(Error::invalid_input(format!(
-                "invalid Icechunk ref name {name:?}: contains disallowed characters"
+                "invalid Icechunk ref name {name:?}: contains control characters"
+            )));
+        }
+        if name.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+            return Err(Error::invalid_input(format!(
+                "invalid Icechunk ref name {name:?}: empty, `.` or `..` path segment"
             )));
         }
         Ok(Self(name))
+    }
+
+    /// Whether this name can be stored as a spec-v1 `refs/<kind>.<name>/` object: a single path
+    /// segment, with no `/` or `\` (Icechunk spec v1 refuses `/`; `\` is a separator on some
+    /// filesystems).
+    fn is_spec_v1_segment(&self) -> bool {
+        !self.0.contains(['/', '\\'])
     }
 
     /// The name.
@@ -676,11 +704,19 @@ struct ParsedSnapshot {
 
 type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
 
+/// Synthesize an array's `zarr.json` from its Icechunk `user_data`.
+///
+/// Icechunk itself serves `user_data` verbatim. To match it bit for bit (in particular, numbers
+/// such as `123456789012345678901234567890` that do not fit an `f64` must not be re-serialized
+/// through [`serde_json::Value`]), the returned document is the original `user_data` text with
+/// only the keys it lacks (`zarr_format`, `node_type`, `shape`, a scalar `chunk_grid`,
+/// `dimension_names`) spliced in after the opening `{`. Empty `user_data` is synthesized from
+/// scratch.
 fn synthesize_array_meta(
     user_data: &[u8],
     shape: &[u64],
     dim_names: Option<Vec<Option<String>>>,
-) -> Result<(ArrayMeta, Value), Error> {
+) -> Result<(ArrayMeta, Bytes), Error> {
     let mut val: Value = if user_data.is_empty() {
         serde_json::json!({})
     } else {
@@ -689,40 +725,88 @@ fn synthesize_array_meta(
     let obj = val
         .as_object_mut()
         .ok_or_else(|| Error::invalid_metadata("Icechunk array user_data must be a JSON object"))?;
+    let mut added: Vec<(&'static str, Value)> = Vec::new();
     if !obj.contains_key("zarr_format") {
-        obj.insert("zarr_format".into(), serde_json::json!(3));
+        added.push(("zarr_format", serde_json::json!(3)));
     }
     if !obj.contains_key("node_type") {
-        obj.insert("node_type".into(), serde_json::json!("array"));
+        added.push(("node_type", serde_json::json!("array")));
     }
-    if !obj.contains_key("shape") {
-        obj.insert("shape".into(), serde_json::json!(shape));
-    }
-    let is_scalar = obj
-        .get("shape")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
+    let is_scalar = match obj.get("shape") {
+        Some(s) => s.as_array().is_some_and(Vec::is_empty),
+        None => {
+            added.push(("shape", serde_json::json!(shape)));
+            shape.is_empty()
+        }
+    };
     if !obj.contains_key("chunk_grid") && is_scalar {
-        obj.insert(
-            "chunk_grid".into(),
+        added.push((
+            "chunk_grid",
             serde_json::json!({
                 "name": "regular",
                 "configuration": { "chunk_shape": [] }
             }),
-        );
+        ));
     }
     if !obj.contains_key("dimension_names")
         && let Some(names) = dim_names
     {
-        obj.insert("dimension_names".into(), serde_json::json!(names));
+        added.push(("dimension_names", serde_json::json!(names)));
+    }
+    for (k, v) in &added {
+        obj.insert((*k).to_string(), v.clone());
     }
     let meta = ArrayMeta::from_v3_value(&val)?;
-    Ok((meta, val))
+    let doc = if user_data.is_empty() {
+        serde_json::to_vec(&val)?
+    } else {
+        splice_object_members(user_data, &added)?
+    };
+    Ok((meta, Bytes::from(doc)))
 }
 
-fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, Error> {
+/// Insert `members` at the start of the JSON object `text` (already validated as an object),
+/// leaving every original byte untouched.
+fn splice_object_members(text: &[u8], members: &[(&str, Value)]) -> Result<Vec<u8>, Error> {
+    let open = text
+        .iter()
+        .position(|&b| b == b'{')
+        .ok_or_else(|| Error::invalid_metadata("Icechunk user_data must be a JSON object"))?;
+    let (head, body) = text.split_at(open + 1);
+    if members.is_empty() {
+        return Ok(text.to_vec());
+    }
+    let body_is_empty = body
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'}');
+    let mut out = Vec::with_capacity(text.len() + 64 * members.len());
+    out.extend_from_slice(head);
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, k)?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, v)?;
+    }
+    if !body_is_empty {
+        out.push(b',');
+    }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Parse a group's Icechunk `user_data` into its [`GroupMeta`] and synthesized `zarr.json`.
+///
+/// The document is always `{"attributes":…,"node_type":"group","zarr_format":3}` (other
+/// top-level members such as a stale `consolidated_metadata` are dropped: the snapshot is the
+/// authoritative hierarchy), but attribute values are copied as their original JSON text so
+/// big integers and other numbers keep their exact spelling.
+fn parse_group_meta(user_data: &[u8]) -> Result<(GroupMeta, Bytes), Error> {
     if user_data.is_empty() {
-        return Ok(GroupMeta::default());
+        let group = GroupMeta::default();
+        return Ok((group, group_zarr_json(None)));
     }
     let val: Value = serde_json::from_slice(user_data)?;
     let obj = val
@@ -741,36 +825,44 @@ fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, Error> {
             "Icechunk group user_data has invalid node_type {nt}"
         )));
     }
+    // Same top-level members (last duplicate wins, like `Value`), but as unparsed JSON text.
+    let raw: BTreeMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(user_data)?;
     if is_zarr_v3_doc {
         crate::meta::check_v3_group_extensions(&val)?;
         let attrs = crate::meta::parse_v3_attributes(&val)?;
-        return Ok(GroupMeta::new(attrs));
+        let raw_attrs = if attrs.is_empty() {
+            None
+        } else {
+            raw.get("attributes").map(|r| r.get().to_string())
+        };
+        return Ok((GroupMeta::new(attrs), group_zarr_json(raw_attrs)));
     }
+    let keep = |k: &str| !matches!(k, "zarr_format" | "node_type" | "consolidated_metadata");
     let attrs = obj
         .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "zarr_format" | "node_type" | "consolidated_metadata"
-            )
-        })
+        .filter(|(k, _)| keep(k))
         .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    Ok(GroupMeta::new(attrs))
+        .collect::<BTreeMap<_, _>>();
+    let mut raw_attrs = String::from("{");
+    for (k, v) in raw.iter().filter(|(k, _)| keep(k)) {
+        if raw_attrs.len() > 1 {
+            raw_attrs.push(',');
+        }
+        raw_attrs.push_str(&serde_json::to_string(k)?);
+        raw_attrs.push(':');
+        raw_attrs.push_str(v.get());
+    }
+    raw_attrs.push('}');
+    Ok((GroupMeta::new(attrs), group_zarr_json(Some(raw_attrs))))
 }
 
-fn group_zarr_json(group: &GroupMeta) -> Result<Bytes, Error> {
-    let attrs: Map<String, Value> = group
-        .attributes
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let doc = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": attrs,
-    });
-    Ok(Bytes::from(serde_json::to_vec(&doc)?))
+/// A group `zarr.json` around `attributes` (raw JSON object text; `None` = `{}`).
+fn group_zarr_json(attributes: Option<String>) -> Bytes {
+    let attrs = attributes.as_deref().unwrap_or("{}");
+    Bytes::from(format!(
+        r#"{{"attributes":{attrs},"node_type":"group","zarr_format":3}}"#
+    ))
 }
 
 fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, Error> {
@@ -842,9 +934,9 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     });
                 }
 
-                let (meta, doc) = synthesize_array_meta(user_data, &shape, dim_names)?;
+                let (meta, zarr_json) = synthesize_array_meta(user_data, &shape, dim_names)?;
                 SnapshotNode {
-                    zarr_json: Bytes::from(serde_json::to_vec(&doc)?),
+                    zarr_json,
                     data: NodeData::Array {
                         meta: Box::new(meta),
                         node_id,
@@ -854,9 +946,9 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
             }
             2 => {
                 // NodeData::Group
-                let group = parse_group_meta(user_data)?;
+                let (group, zarr_json) = parse_group_meta(user_data)?;
                 SnapshotNode {
-                    zarr_json: group_zarr_json(&group)?,
+                    zarr_json,
                     data: NodeData::Group(group),
                 }
             }
@@ -1064,6 +1156,90 @@ enum VccPolicy {
     Undeclared,
     /// An explicit allowlist; an empty list denies every virtual target.
     Declared(Vec<String>),
+}
+
+impl VccPolicy {
+    /// Percent-decode `file://` prefixes with [`decode_file_location`] so they compare against
+    /// decoded virtual locations. A prefix that cannot be decoded is kept verbatim, so it can
+    /// never match a decoded location (fail closed).
+    fn normalized(self) -> Self {
+        match self {
+            Self::Undeclared => Self::Undeclared,
+            Self::Declared(prefixes) => Self::Declared(
+                prefixes
+                    .into_iter()
+                    .map(|p| match decode_file_location(&p) {
+                        Ok(Cow::Owned(decoded)) => decoded,
+                        _ => p,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// Decode an Icechunk virtual chunk location into the form handed to [`Store::get_external`].
+///
+/// Icechunk parses `file://` locations as URLs when writing (`url::Url`), so a file named
+/// `sp ace.bin` is stored as `file:///dir/sp%20ace.bin` and `pct%.bin` as `.../pct%25.bin`;
+/// on read it percent-decodes the path once. Kerchunk (fsspec) instead stores literal paths.
+/// To give [`Store::get_external`] one contract, the *path* of a `file://` location
+/// (case-insensitive scheme) is percent-decoded exactly once here:
+///
+/// - each valid `%XX` escape becomes its byte; a `%` not followed by two hex digits is kept
+///   literally (as Icechunk does, so `p%q.bin` stays `p%q.bin`); the result is never decoded
+///   again, so `%2520` becomes the literal text `%20`;
+/// - escapes that would decode to a path separator (`%2F`, `%5C`), NUL or another control
+///   character are refused with [`ErrorKind::Forbidden`]; a path that does not decode to
+///   UTF-8 is [`ErrorKind::InvalidMetadata`];
+/// - the authority (`localhost` or empty) is left untouched.
+///
+/// Every other scheme (`s3://`, `gs://`, `http(s)://`, ...) is returned verbatim: those are
+/// object keys / URLs whose encoding is the adapter's concern. Traversal (`..` segments after
+/// decoding) is refused later by the [`EndpointPolicy`], which inspects the decoded form.
+fn decode_file_location(location: &str) -> Result<Cow<'_, str>, Error> {
+    let is_file = location
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"));
+    if !is_file || !location.contains('%') {
+        return Ok(Cow::Borrowed(location));
+    }
+    let path_start = location[7..].find('/').map_or(location.len(), |i| i + 7);
+    let (head, path) = location.split_at(path_start);
+    let hex = |b: u8| (b as char).to_digit(16);
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(location.len());
+    out.extend_from_slice(head.as_bytes());
+    let mut decoded_any = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some((h, l)) = b.get(i + 1).zip(b.get(i + 2))
+            && let (Some(h), Some(l)) = (hex(*h), hex(*l))
+        {
+            let byte = ((h << 4) | l) as u8;
+            if matches!(byte, b'/' | b'\\') || byte <= 0x1f || byte == 0x7f {
+                return Err(Error::forbidden(
+                    location,
+                    "virtual chunk location refused: percent-encoded path separator or control character",
+                ));
+            }
+            out.push(byte);
+            decoded_any = true;
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if !decoded_any {
+        return Ok(Cow::Borrowed(location));
+    }
+    String::from_utf8(out).map(Cow::Owned).map_err(|_| {
+        Error::invalid_metadata(format!(
+            "virtual chunk location {location:?} does not percent-decode to UTF-8"
+        ))
+    })
 }
 
 /// How an Icechunk store treats virtual chunks when the repository declares no
@@ -1471,7 +1647,8 @@ impl<S: Store> IcechunkBuilder<S> {
                 parse_vcc_policy(text).map_err(|e| e.with_key("config.yaml"))?
             }
             ConfigSource::Absent => VccPolicy::Undeclared,
-        };
+        }
+        .normalized();
 
         let snap_key = format!("snapshots/{snapshot_id}");
         let snap_raw = get_bounded(&backing, &snap_key, max_raw_object_bytes(max))
@@ -1644,6 +1821,13 @@ impl<S: Store> IcechunkStore<S> {
             return Ok((id, RepoProbe::V2(raw)));
         }
 
+        if let IcechunkRef::Branch(name) | IcechunkRef::Tag(name) = version
+            && !name.is_spec_v1_segment()
+        {
+            return Err(Error::invalid_input(format!(
+                "invalid Icechunk ref name {name:?}: names containing `/` or `\\` are only supported in spec-v2 repositories, and this repository has no `repo` object"
+            )));
+        }
         match version {
             IcechunkRef::Snapshot(id) => Ok((id.clone(), RepoProbe::V1)),
             IcechunkRef::Tag(name) => {
@@ -2060,11 +2244,15 @@ impl<S: Store> IcechunkStore<S> {
                 length,
                 checksum,
             } => {
-                self.check_container(&location)?;
+                let uri = match decode_file_location(&location).map_err(|e| e.or_key(key))? {
+                    Cow::Borrowed(_) => location,
+                    Cow::Owned(decoded) => Arc::from(decoded),
+                };
+                self.check_container(&uri)?;
                 ResolvedChunk {
                     loc: ChunkLocation::External {
                         range: Some(range(offset, length)?),
-                        uri: location,
+                        uri,
                     },
                     validator: checksum,
                 }

@@ -405,21 +405,22 @@ async fn check_icechunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
             let want = k["bytes"]
                 .as_str()
                 .map_or("<missing>".to_string(), str::to_owned);
-            // `zarr.json` is re-serialized by each implementation; compare it as JSON below.
+            // `zarr.json` may be re-serialized (group documents are rebuilt from the snapshot),
+            // so compare it structurally, but with every number kept as its exact source text
+            // (zarr-virtual#84: `123456789012345678901234567890` must not become `1.2e29`).
             if key.ends_with("zarr.json") && k["bytes"].is_string() {
-                let w: Value =
-                    serde_json::from_slice(&unhex(k["bytes"].as_str().unwrap())).unwrap();
-                let g: Option<Value> = got
+                let w = canonical_json(&unhex(k["bytes"].as_str().unwrap())).unwrap();
+                let g = got
                     .as_ref()
                     .ok()
                     .and_then(|o| o.as_ref())
-                    .and_then(|b| serde_json::from_slice(b).ok());
+                    .and_then(|b| canonical_json(b));
                 mismatch(
                     mismatches,
                     &kc,
                     "metadata json",
-                    w.to_string(),
-                    g.map_or("<unparseable>".into(), |g| g.to_string()),
+                    w,
+                    g.unwrap_or_else(|| "<unparseable>".into()),
                 );
             } else {
                 mismatch(mismatches, &kc, "bytes", want, show(&got));
@@ -448,6 +449,34 @@ async fn check_icechunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
         }
     }
     checked
+}
+
+/// Canonical JSON text (sorted keys, no insignificant whitespace, normalized string escapes)
+/// that keeps every number exactly as written, so precision loss is a visible mismatch.
+fn canonical_json(bytes: &[u8]) -> Option<String> {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+    fn canon(raw: &RawValue) -> Option<String> {
+        let text = raw.get().trim();
+        Some(match text.as_bytes().first()? {
+            b'{' => {
+                let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(text).ok()?;
+                let mut out = Vec::with_capacity(map.len());
+                for (k, v) in &map {
+                    out.push(format!("{}:{}", serde_json::to_string(k).ok()?, canon(v)?));
+                }
+                format!("{{{}}}", out.join(","))
+            }
+            b'[' => {
+                let items: Vec<Box<RawValue>> = serde_json::from_str(text).ok()?;
+                let out: Option<Vec<String>> = items.iter().map(|v| canon(v)).collect();
+                format!("[{}]", out?.join(","))
+            }
+            b'"' => serde_json::to_string(&serde_json::from_str::<String>(text).ok()?).ok()?,
+            _ => text.to_string(),
+        })
+    }
+    canon(serde_json::from_slice::<&RawValue>(bytes).ok()?)
 }
 
 fn unhex(s: &str) -> Vec<u8> {

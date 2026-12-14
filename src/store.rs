@@ -433,6 +433,15 @@ pub trait Store: MaybeSend + MaybeSync {
     /// [`EndpointPolicy`](crate::EndpointPolicy) authorized. `Ok(None)` means the object does not
     /// exist.
     ///
+    /// **URI encoding.** For `file://` targets the path is a *literal* filesystem path, never
+    /// percent-encoded: `file:///data/a b.bin` names the file `a b.bin`, and
+    /// `file:///data/a%20b.bin` names the file `a%20b.bin`. Kerchunk references are passed through
+    /// as written (fsspec treats them literally); Icechunk stores `file://` locations
+    /// URL-encoded (`file:///data/a%20b.bin` for `a b.bin`), so `IcechunkStore` percent-decodes
+    /// their path exactly once before authorization. Adapters must therefore not decode `file://`
+    /// paths again. Other schemes (`s3://`, `gs://`, `http(s)://`, ...) are passed through exactly
+    /// as the manifest stores them.
+    ///
     /// The default refuses with [`ErrorKind::Unsupported`]. Network adapters must still check
     /// the *resolved* address of every connection with
     /// [`is_private_network_addr`](crate::policy::is_private_network_addr) and authorize each
@@ -716,7 +725,8 @@ pub enum ChunkLocation {
     /// An external target (URL or path), read through [`Store::get_external`] once the
     /// [`EndpointPolicy`](crate::EndpointPolicy) authorizes it. A missing object is an error.
     External {
-        /// Target URI exactly as the manifest resolved it.
+        /// Target URI as the manifest resolved it. `file://` paths are literal (Icechunk's
+        /// percent-encoded `file://` locations are decoded once; see [`Store::get_external`]).
         uri: Arc<str>,
         /// Slice of the target, or `None` for all of it.
         range: Option<ByteRange>,
