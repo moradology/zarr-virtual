@@ -26,27 +26,9 @@ use crate::error::{Error, ErrorKind};
 use crate::limits::ReadLimits;
 use crate::policy::{AuthorizedUri, EndpointPolicy};
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetRange, GetResult, MaybeSend, Origin,
-    Store, check_len,
+    ByteRange, ChunkLocation, ChunkResolver, ChunkValidator, GetOptions, GetRange, GetResult,
+    MaybeSend, Origin, Store, check_len,
 };
-
-/// Manifest-pinned conditional validator for an external virtual chunk (e.g. Icechunk
-/// `checksum_etag` / `checksum_last_modified`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "icechunk"), allow(dead_code))]
-pub(crate) enum ChunkValidator {
-    /// Expected ETag (`GetOptions::if_match`).
-    Etag(Arc<str>),
-    /// Expected last-modified upper bound in seconds since Unix epoch
-    /// (`GetOptions::if_unmodified_since`).
-    LastModified(u64),
-}
-
-/// A resolved chunk location paired with an optional manifest-level source validator.
-pub(crate) struct ResolvedChunk {
-    pub(crate) loc: ChunkLocation,
-    pub(crate) validator: Option<ChunkValidator>,
-}
 
 fn has_validator(opts: &GetOptions<'_>) -> bool {
     opts.if_match.is_some() || opts.if_unmodified_since.is_some()
@@ -171,29 +153,21 @@ fn finish_whole(
     cap: u64,
 ) -> Result<GetResult, Error> {
     check_cap(key, res.bytes.len() as u64, cap)?;
-    match range {
-        Some(GetRange::Bounded(r)) => {
-            let bytes = check_len(key, res.bytes, r.len())?;
-            Ok(GetResult { bytes, ..res })
-        }
+    let expected = match range {
+        Some(GetRange::Bounded(r)) => r.len(),
         Some(GetRange::Suffix(n)) => {
-            let got = res.bytes.len() as u64;
-            // With a known object size the tail length is exact; otherwise only bound it.
-            let bad = match res.total_size {
-                Some(total) => got != n.min(total),
-                None => got > n,
-            };
-            if bad {
-                return Err(Error::new(
-                    ErrorKind::Backend,
-                    format!("store returned {got} bytes for a {n}-byte suffix"),
-                )
-                .with_key(key));
-            }
-            Ok(res)
+            let total = res.total_size.ok_or_else(|| {
+                Error::new(ErrorKind::Backend, "suffix response missing total_size").with_key(key)
+            })?;
+            n.min(total)
         }
-        _ => Ok(res),
-    }
+        None => match res.total_size {
+            Some(total) => total,
+            None => return Ok(res),
+        },
+    };
+    let bytes = check_len(key, res.bytes, expected)?;
+    Ok(GetResult { bytes, ..res })
 }
 
 /// Validate a batch of range payloads: one per wanted range, each exactly its length.
@@ -337,6 +311,12 @@ pub(crate) async fn read_location<S: Store + ?Sized>(
     loc: ChunkLocation,
     opts: GetOptions<'_>,
 ) -> Result<Option<GetResult>, Error> {
+    let opts = match loc {
+        ChunkLocation::ValidatedExternal { ref validator, .. } => {
+            apply_validator(key, opts, Some(validator))?
+        }
+        _ => opts,
+    };
     let cap = ctx.cap(&opts);
     match loc {
         ChunkLocation::Inline(bytes) => {
@@ -355,7 +335,8 @@ pub(crate) async fn read_location<S: Store + ?Sized>(
             key: skey,
             range: Some(slice),
         } => read_slice(ctx, key, Target::Store(&skey), slice, opts, cap).await,
-        ChunkLocation::External { uri, range } => {
+        ChunkLocation::External { uri, range }
+        | ChunkLocation::ValidatedExternal { uri, range, .. } => {
             let auth = ctx.authorize_arc(uri)?;
             match range {
                 Some(slice) => {
@@ -484,6 +465,12 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
     ranges: &[ByteRange],
     opts: GetOptions<'_>,
 ) -> Result<Option<Vec<Bytes>>, Error> {
+    let opts = match loc {
+        ChunkLocation::ValidatedExternal { ref validator, .. } => {
+            apply_validator(key, opts, Some(validator))?
+        }
+        _ => opts,
+    };
     // Same refusal order as `read_location`: authorization, then bounds of a known extent,
     // then the byte cap. Authorize external targets once and reuse the capability below.
     let (auth, extent) = match &loc {
@@ -491,7 +478,8 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
         ChunkLocation::Store {
             range: Some(slice), ..
         } => (None, Some(slice.len())),
-        ChunkLocation::External { uri, range } => {
+        ChunkLocation::External { uri, range }
+        | ChunkLocation::ValidatedExternal { uri, range, .. } => {
             let auth = ctx.authorize_arc(Arc::clone(uri))?;
             (Some(auth), range.map(|slice| slice.len()))
         }
@@ -543,7 +531,8 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
         } => read_slice_ranges(ctx, key, Target::Store(&skey), slice, ranges, opts)
             .await
             .map(Some),
-        ChunkLocation::External { uri, range } => {
+        ChunkLocation::External { uri, range }
+        | ChunkLocation::ValidatedExternal { uri, range, .. } => {
             let auth = match auth {
                 Some(a) => a,
                 None => ctx.authorize_arc(uri)?,
@@ -671,7 +660,7 @@ async fn read_single_work<S: Store + ?Sized>(
 /// cap check happens before the first backend read.
 pub(crate) async fn read_many_resolved<S: Store + ?Sized>(
     ctx: &ReadCtx<'_, S>,
-    locs: Vec<Option<ResolvedChunk>>,
+    locs: Vec<Option<ChunkLocation>>,
     keys: &[&str],
     concurrency: usize,
 ) -> Result<Vec<Option<Bytes>>, Error> {
@@ -696,7 +685,7 @@ pub(crate) async fn read_many_resolved<S: Store + ?Sized>(
 
     for (slot, resolved) in locs.into_iter().enumerate() {
         let key = keys[slot];
-        let Some(ResolvedChunk { loc, validator }) = resolved else {
+        let Some(loc) = resolved else {
             continue;
         };
         match loc {
@@ -721,39 +710,46 @@ pub(crate) async fn read_many_resolved<S: Store + ?Sized>(
             } => {
                 singles.push((slot, SingleWork::StoreWhole(skey)));
             }
+            ChunkLocation::ValidatedExternal {
+                uri,
+                range,
+                validator,
+            } => {
+                let auth = ctx.authorize_arc(uri)?;
+                let work = match range {
+                    Some(r) => {
+                        check_cap(key, r.len(), cap)?;
+                        SingleWork::ExternalSliceValidated(auth, r, validator)
+                    }
+                    None => SingleWork::ExternalWhole(auth, Some(validator)),
+                };
+                singles.push((slot, work));
+            }
             ChunkLocation::External {
                 uri,
                 range: Some(r),
-            } => {
-                if let Some(val) = validator {
-                    let auth = ctx.authorize_arc(uri)?;
+            } => match external_groups.entry(uri) {
+                Entry::Occupied(mut e) => {
                     check_cap(key, r.len(), cap)?;
-                    singles.push((slot, SingleWork::ExternalSliceValidated(auth, r, val)));
-                } else {
-                    match external_groups.entry(uri) {
-                        Entry::Occupied(mut e) => {
-                            check_cap(key, r.len(), cap)?;
-                            if r.is_empty() {
-                                out[slot] = Some(Bytes::new());
-                            } else {
-                                e.get_mut().1.push((slot, r));
-                            }
-                        }
-                        Entry::Vacant(e) => {
-                            let auth = ctx.authorize_arc(Arc::clone(e.key()))?;
-                            check_cap(key, r.len(), cap)?;
-                            if r.is_empty() {
-                                out[slot] = Some(Bytes::new());
-                            } else {
-                                e.insert((auth, vec![(slot, r)]));
-                            }
-                        }
+                    if r.is_empty() {
+                        out[slot] = Some(Bytes::new());
+                    } else {
+                        e.get_mut().1.push((slot, r));
                     }
                 }
-            }
+                Entry::Vacant(e) => {
+                    let auth = ctx.authorize_arc(Arc::clone(e.key()))?;
+                    check_cap(key, r.len(), cap)?;
+                    if r.is_empty() {
+                        out[slot] = Some(Bytes::new());
+                    } else {
+                        e.insert((auth, vec![(slot, r)]));
+                    }
+                }
+            },
             ChunkLocation::External { uri, range: None } => {
                 let auth = ctx.authorize_arc(uri)?;
-                singles.push((slot, SingleWork::ExternalWhole(auth, validator)));
+                singles.push((slot, SingleWork::ExternalWhole(auth, None)));
             }
         }
     }
@@ -815,37 +811,12 @@ pub(crate) trait VirtualParts: ChunkResolver {
     type Backing: Store + ?Sized;
     fn ctx(&self) -> ReadCtx<'_, Self::Backing>;
 
-    #[cfg(any(feature = "kerchunk", feature = "icechunk"))]
-    fn resolve_chunk<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> impl Future<Output = Result<Option<ResolvedChunk>, Error>> + MaybeSend {
-        async move {
-            Ok(self.resolve(key).await?.map(|loc| ResolvedChunk {
-                loc,
-                validator: None,
-            }))
-        }
-    }
-
     fn resolve_chunks<'a>(
         &'a self,
         keys: &'a [&'a str],
         _concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Option<ResolvedChunk>>, Error>> + MaybeSend {
-        async move {
-            Ok(self
-                .resolve_many(keys)
-                .await?
-                .into_iter()
-                .map(|opt| {
-                    opt.map(|loc| ResolvedChunk {
-                        loc,
-                        validator: None,
-                    })
-                })
-                .collect())
-        }
+    ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
+        self.resolve_many(keys)
     }
 }
 
@@ -855,10 +826,9 @@ pub(crate) async fn get_via<T: VirtualParts + ?Sized>(
     key: &str,
     opts: GetOptions<'_>,
 ) -> Result<Option<GetResult>, Error> {
-    let Some(ResolvedChunk { loc, validator }) = this.resolve_chunk(key).await? else {
+    let Some(loc) = this.resolve(key).await? else {
         return Ok(None);
     };
-    let opts = apply_validator(key, opts, validator.as_ref())?;
     read_location(&this.ctx(), key, loc, opts).await
 }
 
@@ -869,10 +839,9 @@ pub(crate) async fn get_ranges_via<T: VirtualParts + ?Sized>(
     ranges: &[ByteRange],
     opts: GetOptions<'_>,
 ) -> Result<Option<Vec<Bytes>>, Error> {
-    let Some(ResolvedChunk { loc, validator }) = this.resolve_chunk(key).await? else {
+    let Some(loc) = this.resolve(key).await? else {
         return Ok(None);
     };
-    let opts = apply_validator(key, opts, validator.as_ref())?;
     read_location_ranges(&this.ctx(), key, loc, ranges, opts).await
 }
 

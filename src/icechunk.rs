@@ -40,11 +40,12 @@ use crate::limits::ReadLimits;
 use crate::meta::{ArrayMeta, ChunkKeyEncoding, GroupMeta};
 use crate::policy::{AuthorizedUri, EndpointPolicy, uri_prefix_matches};
 use crate::read::{
-    ChunkValidator, ReadCtx, ResolvedChunk, VirtualParts, get_external_ranges_via,
-    get_external_via, get_many_via, get_ranges_via, get_via,
+    ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
+    get_via,
 };
 use crate::store::{
-    ByteRange, ChunkLocation, ChunkResolver, GetOptions, GetResult, MaybeSend, Origin, Store,
+    ByteRange, ChunkLocation, ChunkResolver, ChunkValidator, GetOptions, GetResult, MaybeSend,
+    Origin, Store,
 };
 
 pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
@@ -2573,22 +2574,23 @@ impl<S: Store> IcechunkStore<S> {
     }
 
     /// `zarr.json` keys resolve from the snapshot with no manifest I/O.
-    fn zarr_json_resolved(&self, key: &str) -> Option<Option<ResolvedChunk>> {
+    fn zarr_json_resolved(&self, key: &str) -> Option<Option<ChunkLocation>> {
         let norm = key.trim_matches('/');
         if norm == "zarr.json" || norm.ends_with("/zarr.json") {
             let node_path = norm
                 .strip_suffix("zarr.json")
                 .unwrap_or("")
                 .trim_end_matches('/');
-            return Some(self.nodes.get(node_path).map(|n| ResolvedChunk {
-                loc: ChunkLocation::Inline(n.zarr_json.clone()),
-                validator: None,
-            }));
+            return Some(
+                self.nodes
+                    .get(node_path)
+                    .map(|n| ChunkLocation::Inline(n.zarr_json.clone())),
+            );
         }
         None
     }
 
-    async fn locate_resolved(&self, key: &str) -> Result<Option<ResolvedChunk>, Error> {
+    async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
         if let Some(r) = self.zarr_json_resolved(key) {
             return Ok(r);
         }
@@ -2600,7 +2602,7 @@ impl<S: Store> IcechunkStore<S> {
         &self,
         key: &str,
         cref: Option<DecodedChunkRef>,
-    ) -> Result<Option<ResolvedChunk>, Error> {
+    ) -> Result<Option<ChunkLocation>, Error> {
         let Some(cref) = cref else {
             return Ok(None);
         };
@@ -2613,20 +2615,14 @@ impl<S: Store> IcechunkStore<S> {
             })
         };
         Ok(Some(match cref {
-            DecodedChunkRef::Inline(b) => ResolvedChunk {
-                loc: ChunkLocation::Inline(b),
-                validator: None,
-            },
+            DecodedChunkRef::Inline(b) => ChunkLocation::Inline(b),
             DecodedChunkRef::Native {
                 key,
                 offset,
                 length,
-            } => ResolvedChunk {
-                loc: ChunkLocation::Store {
-                    key,
-                    range: Some(range(offset, length)?),
-                },
-                validator: None,
+            } => ChunkLocation::Store {
+                key,
+                range: Some(range(offset, length)?),
             },
             DecodedChunkRef::Virtual {
                 location,
@@ -2639,19 +2635,17 @@ impl<S: Store> IcechunkStore<S> {
                     Cow::Owned(decoded) => Arc::from(decoded),
                 };
                 self.check_container(&uri)?;
-                ResolvedChunk {
-                    loc: ChunkLocation::External {
-                        range: Some(range(offset, length)?),
+                let range = Some(range(offset, length)?);
+                match checksum {
+                    Some(validator) => ChunkLocation::ValidatedExternal {
                         uri,
+                        range,
+                        validator,
                     },
-                    validator: checksum,
+                    None => ChunkLocation::External { uri, range },
                 }
             }
         }))
-    }
-
-    async fn locate(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
-        Ok(self.locate_resolved(key).await?.map(|r| r.loc))
     }
 }
 
@@ -2665,8 +2659,7 @@ impl<S: Store> ChunkResolver for IcechunkStore<S> {
 
     /// Manifests are fetched in waves (first candidate per key, then second, ...), concurrently and deduplicated per wave, stopping at each key's first hit.
     async fn resolve_many(&self, keys: &[&str]) -> Result<Vec<Option<ChunkLocation>>, Error> {
-        let resolved = VirtualParts::resolve_chunks(self, keys, 16).await?;
-        Ok(resolved.into_iter().map(|r| r.map(|r| r.loc)).collect())
+        VirtualParts::resolve_chunks(self, keys, 16).await
     }
 }
 
@@ -2681,18 +2674,11 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
         }
     }
 
-    fn resolve_chunk<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> impl Future<Output = Result<Option<ResolvedChunk>, Error>> + MaybeSend {
-        self.locate_resolved(key)
-    }
-
     async fn resolve_chunks(
         &self,
         keys: &[&str],
         concurrency: usize,
-    ) -> Result<Vec<Option<ResolvedChunk>>, Error> {
+    ) -> Result<Vec<Option<ChunkLocation>>, Error> {
         let refs = self.lookup_chunk_refs(keys, concurrency).await;
         let mut out = Vec::with_capacity(keys.len());
         for (key, cref) in keys.iter().zip(refs) {

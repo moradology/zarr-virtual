@@ -170,11 +170,11 @@ fn not_a_zarr_store(searched: &str) -> Error {
 }
 
 /// Metadata documents that live next to nodes rather than naming them.
-fn is_metadata_name(name: &str) -> bool {
-    matches!(
-        name,
-        "zarr.json" | ".zgroup" | ".zarray" | ".zattrs" | ".zmetadata"
-    )
+fn is_metadata_name(version: ZarrVersion, name: &str) -> bool {
+    match version {
+        ZarrVersion::V2 => matches!(name, ".zgroup" | ".zarray" | ".zattrs" | ".zmetadata"),
+        ZarrVersion::V3 => name == "zarr.json",
+    }
 }
 
 async fn fetch<S: Store + ?Sized>(
@@ -620,7 +620,7 @@ async fn walk_group<S: Store + ?Sized>(
             continue;
         };
         for child in children {
-            if is_metadata_name(&child) {
+            if is_metadata_name(version, &child) {
                 continue;
             }
             let child_path = join_path(&dir, &child);
@@ -744,6 +744,23 @@ mod tests {
         assert_eq!(
             open(&MemoryStore::new()).unwrap_err().kind(),
             ErrorKind::NotAZarrStore
+        );
+    }
+
+    #[test]
+    fn v3_walk_keeps_children_named_after_v2_metadata() {
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        );
+        for name in [".zattrs", ".zarray", ".zgroup", ".zmetadata"] {
+            mem.insert(format!("{name}/zarr.json"), v3_array(&[2], &[1], "/"));
+        }
+        let h = open(&mem).unwrap();
+        assert_eq!(
+            h.array_paths().collect::<Vec<_>>(),
+            [".zarray", ".zattrs", ".zgroup", ".zmetadata"]
         );
     }
 

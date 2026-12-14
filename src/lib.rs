@@ -217,8 +217,8 @@ pub use meta::{
 pub use policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
 pub use read::{Unresolved, VirtualStore};
 pub use store::{
-    ByteRange, ChunkLocation, ChunkResolver, DynChunkResolver, DynStore, GetOptions, GetRange,
-    GetResult, MaybeSend, MaybeSync, Origin, Store, StoreFuture,
+    ByteRange, ChunkLocation, ChunkResolver, ChunkValidator, DynChunkResolver, DynStore,
+    GetOptions, GetRange, GetResult, MaybeSend, MaybeSync, Origin, Store, StoreFuture,
 };
 
 #[cfg(all(doctest, feature = "kerchunk"))]
