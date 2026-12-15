@@ -3769,6 +3769,126 @@ fn parse_vcc_policy_ignores_nested_prefix_keys() {
     }
 }
 
+#[test]
+fn resolve_many_deduplicates_across_arrays_and_candidate_positions() {
+    let (snap, a, b) = ([40; 12], [41; 12], [42; 12]);
+    let (x, y) = ([43; 8], [44; 8]);
+    let full = vec![(0, 2), (0, 2)];
+    let array = |path: &str, node_id, manifests| TestArraySpec {
+        node_id,
+        path: path.into(),
+        zarr_json: float_array_json(),
+        shape: vec![(4, 2), (4, 2)],
+        dim_names: vec!["lat".into(), "lon".into()],
+        manifests,
+    };
+    let mut mem = MemoryStore::new();
+    mem.insert(
+        format!("snapshots/{}", encode_crockford(&snap)),
+        build_test_snapshot(
+            snap,
+            br#"{}"#,
+            &[
+                array(
+                    "/x",
+                    x,
+                    vec![
+                        (a, vec![(0, 1), (0, 2)]),
+                        (b, full.clone()),
+                        (a, full.clone()),
+                    ],
+                ),
+                array("/y", y, vec![(b, full.clone()), (a, full)]),
+            ],
+        ),
+    );
+    let inline = |i, j, value| TestChunk::Inline(vec![i, j], vec![value]);
+    let target = |id: &[u8; 12]| format!("manifests/{}", encode_crockford(id));
+    mem.insert(
+        target(&a),
+        build_icechunk_manifest(
+            a,
+            &[
+                (x, &[inline(0, 0, 1), inline(1, 0, 2), inline(1, 1, 3)]),
+                (y, &[inline(0, 0, 4), inline(0, 1, 5)]),
+            ],
+        ),
+    );
+    mem.insert(
+        target(&b),
+        build_icechunk_manifest(
+            b,
+            &[
+                (x, &[inline(0, 0, 6), inline(0, 1, 7), inline(1, 0, 8)]),
+                (y, &[inline(0, 0, 9)]),
+            ],
+        ),
+    );
+    let backing = recording(mem);
+    let fresh = |cap| {
+        open(
+            builder(&backing)
+                .version(snapshot_ref(&snap))
+                .limits(ReadLimits::default().with_max_cached_manifests(cap)),
+        )
+        .unwrap()
+    };
+    let oracle = fresh(2);
+    let (ka, kb) = ("x/c/0/0", "x/c/1/0");
+    let check_reads = |mut expected: Vec<String>| {
+        let mut got: Vec<_> = backing
+            .take_calls()
+            .iter()
+            .map(|c| c.target().to_owned())
+            .collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected);
+    };
+    for cap in [0, 1] {
+        for (keys, reads) in [
+            (vec![ka, ka, ka], vec![target(&a)]),
+            (vec![ka, kb, ka, kb], vec![target(&a), target(&b)]),
+            // Both manifests win conflicts and serve as fallbacks in the same batch.
+            (
+                vec![
+                    kb,
+                    "y/c/0/1",
+                    "x/c/0/1",
+                    ka,
+                    "y/c/0/0",
+                    "x/c/1/1",
+                    "y/c/1/1",
+                    "unknown/c/0/0",
+                    "x/zarr.json",
+                    kb,
+                ],
+                vec![target(&a), target(&b)],
+            ),
+        ] {
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|key| run(oracle.locate(key)).unwrap())
+                .collect();
+            let store = fresh(cap);
+            backing.take_calls();
+            assert_eq!(run(store.resolve_many(&keys)).unwrap(), expected);
+            check_reads(reads);
+            assert_eq!(store.manifests.lock().unwrap().map.len(), cap);
+        }
+        let store = fresh(cap);
+        backing.take_calls();
+        let mut out = Vec::new();
+        run(store.resolve_coords_batch("x", &[[1, 0], [0, 0], [1, 1], [0, 1]], &mut out)).unwrap();
+        assert_eq!(
+            out,
+            [8, 1, 3, 7].map(|v| Some(ChunkLocation::Inline(Bytes::from(vec![v]))))
+        );
+        check_reads(vec![target(&a), target(&b)]);
+        assert_eq!(store.manifests.lock().unwrap().map.len(), cap);
+    }
+}
+
 /// A batch spanning two manifests fetches each exactly once, even with the shared cache off.
 #[test]
 fn get_many_loads_each_distinct_manifest_once_even_with_zero_cache() {
