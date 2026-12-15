@@ -36,7 +36,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true, default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", optional = true, default-features = false, features = ["alloc"] }
 bytes = { version = "1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `hash`: ruzstd only computes a frame's content checksum (xxHash64, via `twox-hash`) with it.
