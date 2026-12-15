@@ -1875,6 +1875,7 @@ async fn get_bounded<S: Store + ?Sized>(
 
 /// Where [`IcechunkBuilder`] gets the repository's `config.yaml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigYaml<'a> {
     /// Read `config.yaml` from the repository (the default).
     Fetch,

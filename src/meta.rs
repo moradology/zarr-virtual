@@ -10,6 +10,7 @@ use crate::hierarchy::unsupported_version;
 
 /// Which revision of the Zarr specification a node was written to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum ZarrVersion {
     /// Zarr format 2 (`.zarray` / `.zgroup` / `.zattrs`).
     V2,
@@ -39,6 +40,7 @@ pub struct CodecSpec {
 
 /// How chunk indices map to store keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ChunkKeyEncoding {
     /// v3 `default` encoding: `c<sep>i<sep>j` (separator `/` unless configured as `.`).
     Default {
