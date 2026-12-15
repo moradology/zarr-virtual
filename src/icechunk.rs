@@ -33,6 +33,10 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
+use crate::accounting::{
+    BTREE_ENTRY_OVERHEAD, ParsedBudget, arc_str_bytes, array_meta_heap_bytes,
+    group_meta_heap_bytes, hashmap_table_bytes, vec_table_bytes,
+};
 use crate::error::{Error, ErrorKind};
 use crate::flatbuffers::{FbError, FbTable, FlexKeyScan, FlexRef, read_u32_le, read_u64_le};
 use crate::hierarchy::{ZarrHierarchy, ZarrNode, unsupported_version};
@@ -706,6 +710,7 @@ enum NodeData {
 struct ParsedSnapshot {
     snapshot_id: SnapshotId,
     nodes: BTreeMap<String, SnapshotNode>,
+    retained_bytes: usize,
 }
 
 type NodeChunkMap = HashMap<[u8; 8], HashMap<Box<[u32]>, DecodedChunkRef>>;
@@ -945,18 +950,103 @@ fn group_zarr_json(attributes: Option<String>) -> Bytes {
     ))
 }
 
+#[cfg(test)]
 fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, Error> {
-    let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_SNAPSHOT, max_bytes)?;
+    let limits = ReadLimits::default().with_max_manifest_bytes(max_bytes);
+    parse_snapshot_bytes_with_limits(raw, &limits, 0)
+}
+
+fn snapshot_node_retained_bytes(path: &str, node: &SnapshotNode) -> Option<usize> {
+    let base = std::mem::size_of::<(String, SnapshotNode)>()
+        .checked_add(BTREE_ENTRY_OVERHEAD)?
+        .checked_add(path.len())?
+        .checked_add(node.zarr_json.len())?;
+    let payload = match &node.data {
+        NodeData::Group(g) => group_meta_heap_bytes(g)?,
+        NodeData::Array {
+            meta, manifests, ..
+        } => {
+            let mut mbytes = vec_table_bytes::<ManifestRefEntry>(manifests.capacity())?;
+            for m in manifests {
+                mbytes = mbytes
+                    .checked_add(m.manifest_id.capacity())?
+                    .checked_add(vec_table_bytes::<(u32, u32)>(m.extents.capacity())?)?;
+            }
+            std::mem::size_of::<ArrayMeta>()
+                .checked_add(array_meta_heap_bytes(meta)?)?
+                .checked_add(mbytes)?
+        }
+    };
+    base.checked_add(payload)
+}
+
+fn vcc_retained_bytes(vcc: &VccPolicy) -> Option<usize> {
+    match vcc {
+        VccPolicy::Undeclared => Some(0),
+        VccPolicy::Declared(prefixes) => {
+            let mut total = vec_table_bytes::<String>(prefixes.capacity())?;
+            for p in prefixes {
+                total = total.checked_add(p.capacity())?;
+            }
+            Some(total)
+        }
+    }
+}
+
+fn parse_snapshot_bytes_with_limits(
+    raw: &[u8],
+    limits: &ReadLimits,
+    base_bytes: usize,
+) -> Result<ParsedSnapshot, Error> {
+    let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_SNAPSHOT, limits.max_manifest_bytes())?;
     let root = FbTable::root(&decoded)?;
     let id_bytes = root
         .get_bytes_inline::<12>(0)?
         .ok_or_else(|| fb_err("Snapshot missing id"))?;
     let snapshot_id = SnapshotId::from_bytes(id_bytes);
 
+    let mut budget = ParsedBudget::new(
+        "parsed Icechunk metadata bytes",
+        limits.max_parsed_metadata_bytes(),
+    );
+    budget.try_charge(base_bytes)?;
+    budget.try_charge(std::mem::size_of::<ZarrHierarchy>())?;
+    budget.try_charge(snapshot_id.as_str().len())?;
+
     let mut nodes = BTreeMap::new();
     let node_tabs = root
         .get_table_vec_opt(2)?
         .ok_or_else(|| fb_err("Snapshot missing nodes"))?;
+    if let Some(cap) = limits.max_snapshot_nodes()
+        && node_tabs.len() > cap
+    {
+        return Err(Error::limit(
+            "Icechunk snapshot nodes",
+            u64::try_from(node_tabs.len()).unwrap_or(u64::MAX),
+            u64::try_from(cap).unwrap_or(u64::MAX),
+        ));
+    }
+    // Fail fast on huge/aliased node vectors before iterating by verifying minimum per-node
+    // entry overhead fits within the budget.
+    let min_node_entry = std::mem::size_of::<(String, SnapshotNode)>()
+        .saturating_add(BTREE_ENTRY_OVERHEAD)
+        .saturating_add(std::mem::size_of::<(String, ZarrNode)>())
+        .saturating_add(BTREE_ENTRY_OVERHEAD);
+    if let Some(cap) = limits.max_parsed_metadata_bytes() {
+        let min_total = node_tabs
+            .len()
+            .checked_mul(min_node_entry)
+            .and_then(|n| n.checked_add(budget.used()));
+        if min_total.is_none_or(|t| t > cap) {
+            return Err(Error::limit(
+                "parsed Icechunk metadata bytes",
+                u64::try_from(min_total.unwrap_or(usize::MAX)).unwrap_or(u64::MAX),
+                u64::try_from(cap).unwrap_or(u64::MAX),
+            ));
+        }
+    }
+
+    let mut total_manifest_refs = 0usize;
     for node_tab in node_tabs {
         let node_tab = node_tab?;
         let node_id = node_tab
@@ -965,10 +1055,15 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
         let raw_path = node_tab
             .get_str(1)?
             .ok_or_else(|| fb_err("NodeSnapshot missing path"))?;
-        let path = raw_path.trim_matches('/').to_string();
-        if nodes.contains_key(&path) {
-            return Err(fb_err(format!("duplicate node path {path:?} in snapshot")));
+        let trimmed_path = raw_path.trim_matches('/');
+        if nodes.contains_key(trimmed_path) {
+            return Err(fb_err(format!(
+                "duplicate node path {trimmed_path:?} in snapshot"
+            )));
         }
+        // Charge path storage (for both `nodes` and `hierarchy`) before allocating owned Strings.
+        budget.try_charge_mul(trimmed_path.len(), 2)?;
+        let path = trimmed_path.to_string();
         let user_data = node_tab
             .get_bytes_vec(2)?
             .ok_or_else(|| fb_err("NodeSnapshot missing user_data"))?;
@@ -978,39 +1073,86 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 let arr_tab = node_tab
                     .get_table(4)?
                     .ok_or_else(|| fb_err("Array node missing node_data"))?;
-                let mut shape = Vec::new();
                 let shape_v2 = arr_tab.get_table_vec(3)?;
-                if !shape_v2.is_empty() {
+                let mut shape = if !shape_v2.is_empty() {
+                    budget.try_charge_mul(shape_v2.len(), std::mem::size_of::<u64>())?;
+                    let mut shape = Vec::with_capacity(shape_v2.len());
                     for ds in shape_v2 {
                         shape.push(ds?.get_u64(0, 0)?);
                     }
+                    shape
                 } else {
-                    for s_bytes in arr_tab.get_struct_vec_slice(0, 16)? {
-                        shape.push(read_u64_le(s_bytes, 0)?);
+                    let s_bytes = arr_tab.get_struct_vec_bytes(0, 16)?;
+                    let count = s_bytes.len() / 16;
+                    budget.try_charge_mul(count, std::mem::size_of::<u64>())?;
+                    let mut shape = Vec::with_capacity(count);
+                    for chunk in s_bytes.as_chunks::<16>().0 {
+                        shape.push(read_u64_le(chunk, 0)?);
                     }
-                }
+                    shape
+                };
+                shape.shrink_to_fit();
+
                 let dim_names_tabs = arr_tab.get_table_vec(1)?;
                 let dim_names = if dim_names_tabs.is_empty() {
                     None
                 } else {
-                    let mut names = Vec::new();
+                    budget.try_charge_mul(
+                        dim_names_tabs.len(),
+                        std::mem::size_of::<Option<String>>(),
+                    )?;
+                    let mut names = Vec::with_capacity(dim_names_tabs.len());
                     for dn in dim_names_tabs {
-                        names.push(dn?.get_str(0)?.map(str::to_string));
+                        let s = dn?.get_str(0)?;
+                        if let Some(s) = s {
+                            budget.try_charge(s.len())?;
+                            names.push(Some(s.to_string()));
+                        } else {
+                            names.push(None);
+                        }
                     }
                     Some(names)
                 };
 
-                let mut manifests = Vec::new();
+                let mr_tabs = arr_tab.get_table_vec(2)?;
+                total_manifest_refs =
+                    total_manifest_refs
+                        .checked_add(mr_tabs.len())
+                        .ok_or_else(|| {
+                            Error::limit(
+                                "Icechunk snapshot manifest refs",
+                                u64::MAX,
+                                u64::try_from(
+                                    limits.max_snapshot_manifest_refs().unwrap_or(usize::MAX),
+                                )
+                                .unwrap_or(u64::MAX),
+                            )
+                        })?;
+                if let Some(cap) = limits.max_snapshot_manifest_refs()
+                    && total_manifest_refs > cap
+                {
+                    return Err(Error::limit(
+                        "Icechunk snapshot manifest refs",
+                        u64::try_from(total_manifest_refs).unwrap_or(u64::MAX),
+                        u64::try_from(cap).unwrap_or(u64::MAX),
+                    ));
+                }
+                budget.try_charge_mul(mr_tabs.len(), std::mem::size_of::<ManifestRefEntry>())?;
+                let mut manifests = Vec::with_capacity(mr_tabs.len());
                 let mut ids = HashSet::new();
                 let mut repeated_ids = false;
-                for mr in arr_tab.get_table_vec(2)? {
+                for mr in mr_tabs {
                     let mr = mr?;
                     let mid_bytes = mr
                         .get_bytes_inline::<12>(0)?
                         .ok_or_else(|| fb_err("ManifestRef missing object_id"))?;
                     repeated_ids |= !ids.insert(mid_bytes);
-                    let mut extents = Vec::new();
-                    for ex_bytes in mr.get_struct_vec_slice(1, 8)? {
+                    let ex_raw = mr.get_struct_vec_bytes(1, 8)?;
+                    let ex_count = ex_raw.len() / 8;
+                    budget.try_charge(SNAPSHOT_ID_LEN)?;
+                    budget.try_charge_mul(ex_count, std::mem::size_of::<(u32, u32)>())?;
+                    let mut extents = Vec::with_capacity(ex_count);
+                    for ex_bytes in ex_raw.as_chunks::<8>().0 {
                         extents.push((read_u32_le(ex_bytes, 0)?, read_u32_le(ex_bytes, 4)?));
                     }
                     manifests.push(ManifestRefEntry {
@@ -1019,7 +1161,35 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                     });
                 }
 
+                // Charge user_data before synthesizing zarr_json so aliased user_data cannot
+                // amplify memory before the budget check.
+                budget.try_charge(user_data.len())?;
                 let (meta, zarr_json) = synthesize_array_meta(user_data, &shape, dim_names)?;
+                let extra_json = zarr_json.len().saturating_sub(user_data.len());
+                budget.try_charge(extra_json)?;
+                let meta_heap = array_meta_heap_bytes(&meta);
+                let node_fixed = std::mem::size_of::<(String, SnapshotNode)>()
+                    .checked_add(BTREE_ENTRY_OVERHEAD)
+                    .and_then(|n| n.checked_add(std::mem::size_of::<ArrayMeta>()))
+                    .and_then(|n| n.checked_add(std::mem::size_of::<(String, ZarrNode)>()))
+                    .and_then(|n| n.checked_add(BTREE_ENTRY_OVERHEAD));
+                budget.try_charge_opt(node_fixed)?;
+                // Account for both the SnapshotNode's ArrayMeta and the hierarchy's cloned copy
+                // (minus the shape/dim_names already pre-charged once above).
+                let precharged_dims = meta.dimension_names.as_ref().map_or(Some(0usize), |d| {
+                    let vec_bytes = d.len().checked_mul(std::mem::size_of::<Option<String>>())?;
+                    d.iter()
+                        .flatten()
+                        .try_fold(vec_bytes, |acc, s| acc.checked_add(s.len()))
+                });
+                let precharged = shape
+                    .len()
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .and_then(|s| precharged_dims.and_then(|d| s.checked_add(d)));
+                let both_meta = meta_heap
+                    .and_then(|h| h.checked_mul(2))
+                    .and_then(|h| precharged.map(|p| h.saturating_sub(p)));
+                budget.try_charge_opt(both_meta)?;
                 SnapshotNode {
                     zarr_json,
                     data: NodeData::Array {
@@ -1033,6 +1203,14 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
             2 => {
                 // NodeData::Group
                 let (group, zarr_json) = parse_group_meta(user_data)?;
+                let node_fixed = std::mem::size_of::<(String, SnapshotNode)>()
+                    .checked_add(BTREE_ENTRY_OVERHEAD)
+                    .and_then(|n| n.checked_add(std::mem::size_of::<(String, ZarrNode)>()))
+                    .and_then(|n| n.checked_add(BTREE_ENTRY_OVERHEAD))
+                    .and_then(|n| n.checked_add(zarr_json.len()));
+                budget.try_charge_opt(node_fixed)?;
+                let both_group = group_meta_heap_bytes(&group).and_then(|h| h.checked_mul(2));
+                budget.try_charge_opt(both_group)?;
                 SnapshotNode {
                     zarr_json,
                     data: NodeData::Group(group),
@@ -1043,7 +1221,11 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
         nodes.insert(path, node);
     }
 
-    Ok(ParsedSnapshot { snapshot_id, nodes })
+    Ok(ParsedSnapshot {
+        snapshot_id,
+        nodes,
+        retained_bytes: budget.used(),
+    })
 }
 
 /// `Manifest.compression_algorithm`: locations are plain `ChunkRef.location` strings.
@@ -1133,9 +1315,16 @@ impl<'a> LocationDecoder<'a> {
     }
 
     /// Decode one `compressed_location` (borrowed from the manifest buffer) to its location.
+    #[cfg(test)]
     fn decode(&mut self, compressed: &'a [u8]) -> Result<Arc<str>, Error> {
+        self.decode_tracked(compressed).map(|(loc, _)| loc)
+    }
+
+    /// Decode one `compressed_location` (borrowed from the manifest buffer) to its location,
+    /// returning `(location, newly_decoded)`.
+    fn decode_tracked(&mut self, compressed: &'a [u8]) -> Result<(Arc<str>, bool), Error> {
         if let Some(location) = self.decoded.get(compressed) {
-            return Ok(Arc::clone(location));
+            return Ok((Arc::clone(location), false));
         }
         let mut buf = [0u8; MAX_COMPRESSED_LOCATION_BYTES];
         let len = self.decompress(compressed, &mut buf)?;
@@ -1143,7 +1332,7 @@ impl<'a> LocationDecoder<'a> {
             .map_err(|e| fb_err(format!("compressed chunk location is not valid UTF-8: {e}")))?;
         let location: Arc<str> = Arc::from(location);
         self.decoded.insert(compressed, Arc::clone(&location));
-        Ok(location)
+        Ok((location, true))
     }
 
     /// Decompress every frame of `src` into `out`, returning the number of bytes written.
@@ -1253,32 +1442,67 @@ impl<'a> LocationDecoder<'a> {
 struct ParsedManifest {
     manifest_id: String,
     chunks: NodeChunkMap,
+    retained_bytes: usize,
 }
 
+#[cfg(test)]
 fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, Error> {
-    let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
+    let limits = ReadLimits::default().with_max_manifest_bytes(max_bytes);
+    parse_manifest_bytes_with_limits(raw, &limits, limits.max_parsed_metadata_bytes())
+}
+
+fn parse_manifest_bytes_with_limits(
+    raw: &[u8],
+    limits: &ReadLimits,
+    max_parsed_bytes: Option<usize>,
+) -> Result<ParsedManifest, Error> {
+    let max_bytes = limits.max_manifest_bytes();
+    let (_, mut decoded_vec) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST, max_bytes)?;
+    decoded_vec.shrink_to_fit();
+    let decoded_backing_bytes = decoded_vec.capacity();
     // Inline payloads are zero-copy slices of this one buffer, so many `ChunkRef`s aliasing the
     // same inline vector cannot multiply memory (the buffer is already capped by `max_bytes`).
-    let decoded = Bytes::from(decoded);
+    // We charge `decoded_backing_bytes` once on the first inline chunk so retaining a tiny slice
+    // never hides the full backing buffer from memory accounting.
+    let decoded = Bytes::from(decoded_vec);
     let root = FbTable::root(&decoded)?;
     let id_bytes = root
         .get_bytes_inline::<12>(0)?
         .ok_or_else(|| fb_err("Manifest missing id"))?;
     let manifest_id = encode_crockford(&id_bytes);
-    let mut out: NodeChunkMap = HashMap::new();
+
+    let mut budget = ParsedBudget::new("parsed Icechunk metadata bytes", max_parsed_bytes);
+    budget.try_charge(std::mem::size_of::<NodeChunkMap>())?;
+    let mut inline_backing_charged = false;
+    let mut total_chunk_refs = 0usize;
+
+    let arr_tabs = root
+        .get_table_vec_opt(1)?
+        .ok_or_else(|| fb_err("Manifest missing arrays"))?;
+    let mut out_charged_cap = arr_tabs.len();
+    budget.try_charge_opt(hashmap_table_bytes::<
+        [u8; 8],
+        HashMap<Box<[u32]>, DecodedChunkRef>,
+    >(out_charged_cap))?;
+    let mut out: NodeChunkMap = HashMap::with_capacity(arr_tabs.len());
+    if out.capacity() > out_charged_cap {
+        budget.try_charge_opt(hashmap_table_bytes::<
+            [u8; 8],
+            HashMap<Box<[u32]>, DecodedChunkRef>,
+        >(out.capacity() - out_charged_cap))?;
+        out_charged_cap = out.capacity();
+    }
+
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
     // Decode encoded file paths once per distinct URI. Keep failures lazy: an
     // unrelated invalid target must not prevent reading a different chunk.
-    let mut file_locations = HashMap::new();
+    let mut file_locations: HashMap<Arc<str>, Result<Arc<str>, Arc<Error>>> = HashMap::new();
     let mut etag_intern: HashMap<&str, Arc<str>> = HashMap::new();
     // Spec v2: built on the first `compressed_location`, so manifests without any (every
     // spec-v1 manifest, and v2 manifests below Icechunk's compression threshold) pay nothing.
     let mut location_decoder: Option<LocationDecoder<'_>> = None;
 
-    let arr_tabs = root
-        .get_table_vec_opt(1)?
-        .ok_or_else(|| fb_err("Manifest missing arrays"))?;
     for arr_tab in arr_tabs {
         let arr_tab = arr_tab?;
         let node_id = arr_tab
@@ -1290,15 +1514,55 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                 encode_crockford(&node_id)
             )));
         }
-        let mut chunks = HashMap::new();
         let cref_tabs = arr_tab
             .get_table_vec_opt(1)?
             .ok_or_else(|| fb_err("ArrayManifest missing refs"))?;
+        total_chunk_refs = total_chunk_refs
+            .checked_add(cref_tabs.len())
+            .ok_or_else(|| {
+                Error::limit(
+                    "Icechunk manifest chunk refs",
+                    u64::MAX,
+                    u64::try_from(limits.max_manifest_chunk_refs().unwrap_or(usize::MAX))
+                        .unwrap_or(u64::MAX),
+                )
+            })?;
+        if let Some(cap) = limits.max_manifest_chunk_refs()
+            && total_chunk_refs > cap
+        {
+            return Err(Error::limit(
+                "Icechunk manifest chunk refs",
+                u64::try_from(total_chunk_refs).unwrap_or(u64::MAX),
+                u64::try_from(cap).unwrap_or(u64::MAX),
+            ));
+        }
+
+        let mut chunks_charged_cap = cref_tabs.len();
+        budget.try_charge_opt(hashmap_table_bytes::<Box<[u32]>, DecodedChunkRef>(
+            chunks_charged_cap,
+        ))?;
+        let mut chunks: HashMap<Box<[u32]>, DecodedChunkRef> =
+            HashMap::with_capacity(cref_tabs.len());
+        if chunks.capacity() > chunks_charged_cap {
+            budget.try_charge_opt(hashmap_table_bytes::<Box<[u32]>, DecodedChunkRef>(
+                chunks.capacity() - chunks_charged_cap,
+            ))?;
+            chunks_charged_cap = chunks.capacity();
+        }
+
         for cref in cref_tabs {
             let cref = cref?;
-            let coords = cref
-                .get_u32_vec_opt(0)?
+            let coords_raw = cref
+                .get_u32_vec_bytes(0)?
                 .ok_or_else(|| fb_err("ChunkRef missing index"))?;
+            budget.try_charge(coords_raw.len())?;
+            let coords: Box<[u32]> = coords_raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
             let inline = cref.get_bytes_vec(1)?;
             let native = cref.get_bytes_inline::<12>(4)?;
             let virtual_loc = cref.get_str(5)?;
@@ -1316,12 +1580,22 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                 )));
             }
             let payload = if let Some(inline) = inline {
-                DecodedChunkRef::Inline(decoded.slice_ref(inline))
+                if inline.is_empty() {
+                    DecodedChunkRef::Inline(Bytes::new())
+                } else {
+                    if !inline_backing_charged {
+                        budget.try_charge(decoded_backing_bytes)?;
+                        inline_backing_charged = true;
+                    }
+                    DecodedChunkRef::Inline(decoded.slice_ref(inline))
+                }
             } else if let Some(cid) = native {
                 let key = match native_intern.get(&cid) {
                     Some(k) => Arc::clone(k),
                     None => {
-                        let k: Arc<str> = Arc::from(format!("chunks/{}", encode_crockford(&cid)));
+                        let key_str = format!("chunks/{}", encode_crockford(&cid));
+                        budget.try_charge_opt(arc_str_bytes(&key_str))?;
+                        let k: Arc<str> = Arc::from(key_str);
                         native_intern.insert(cid, Arc::clone(&k));
                         k
                     }
@@ -1332,13 +1606,16 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     length: cref.get_u64(3, 0)?,
                 }
             } else {
-                let location = if let Some(loc) = virtual_loc {
+                let (location, newly_interned) = if let Some(loc) = virtual_loc {
                     match virtual_intern.get(loc) {
-                        Some(u) => Arc::clone(u),
+                        Some(u) => (Arc::clone(u), false),
                         None => {
+                            if !needs_file_decoding(loc) {
+                                budget.try_charge_opt(arc_str_bytes(loc))?;
+                            }
                             let u: Arc<str> = Arc::from(loc);
                             virtual_intern.insert(loc, Arc::clone(&u));
-                            u
+                            (u, true)
                         }
                     }
                 } else if let Some(compressed) = compressed_loc {
@@ -1346,19 +1623,41 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                         Some(d) => d,
                         None => location_decoder.insert(new_location_decoder(&root, max_bytes)?),
                     };
-                    decoder.decode(compressed)?
+                    let (loc, is_new) = decoder.decode_tracked(compressed)?;
+                    if is_new && !needs_file_decoding(&loc) {
+                        budget.try_charge_opt(arc_str_bytes(&loc))?;
+                    }
+                    (loc, is_new)
                 } else {
                     return Err(fb_err(format!("ChunkRef at {coords:?} has no payload")));
                 };
+                let _ = newly_interned;
                 let location = if needs_file_decoding(&location) {
-                    file_locations
-                        .entry(location.clone())
-                        .or_insert_with(|| {
-                            decode_file_location(&location)
-                                .map(Arc::<str>::from)
-                                .map_err(Arc::new)
-                        })
-                        .clone()
+                    if let Some(existing) = file_locations.get(&location) {
+                        existing.clone()
+                    } else {
+                        let decoded_loc = decode_file_location(&location)
+                            .map(|cow| match cow {
+                                Cow::Borrowed(_) => Arc::clone(&location),
+                                Cow::Owned(s) => Arc::<str>::from(s),
+                            })
+                            .map_err(Arc::new);
+                        // Charge only the final retained string or error once per distinct
+                        // percent-encoded file location (the raw string is dropped after parse).
+                        match &decoded_loc {
+                            Ok(u) => {
+                                budget.try_charge_opt(arc_str_bytes(u))?;
+                            }
+                            Err(e) => {
+                                let err_bytes = std::mem::size_of::<Error>()
+                                    .checked_add(e.message().len())
+                                    .and_then(|n| n.checked_add(e.key().map_or(0, str::len)));
+                                budget.try_charge_opt(err_bytes)?;
+                            }
+                        }
+                        file_locations.insert(location, decoded_loc.clone());
+                        decoded_loc
+                    }
                 } else {
                     Ok(location)
                 };
@@ -1374,6 +1673,7 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                         let etag = match etag_intern.get(e) {
                             Some(t) => Arc::clone(t),
                             None => {
+                                budget.try_charge_opt(arc_str_bytes(e))?;
                                 let t: Arc<str> = Arc::from(e);
                                 etag_intern.insert(e, Arc::clone(&t));
                                 t
@@ -1391,17 +1691,31 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     checksum,
                 }
             };
-            if chunks.insert(coords.into_boxed_slice(), payload).is_some() {
+            if chunks.insert(coords, payload).is_some() {
                 return Err(fb_err(
                     "duplicate ChunkRef coordinates in Icechunk ArrayManifest",
                 ));
             }
+            if chunks.capacity() > chunks_charged_cap {
+                budget.try_charge_opt(hashmap_table_bytes::<Box<[u32]>, DecodedChunkRef>(
+                    chunks.capacity() - chunks_charged_cap,
+                ))?;
+                chunks_charged_cap = chunks.capacity();
+            }
         }
         out.insert(node_id, chunks);
+        if out.capacity() > out_charged_cap {
+            budget.try_charge_opt(hashmap_table_bytes::<
+                [u8; 8],
+                HashMap<Box<[u32]>, DecodedChunkRef>,
+            >(out.capacity() - out_charged_cap))?;
+            out_charged_cap = out.capacity();
+        }
     }
     Ok(ParsedManifest {
         manifest_id,
         chunks: out,
+        retained_bytes: budget.used(),
     })
 }
 
@@ -2014,11 +2328,20 @@ impl<S: Store> IcechunkBuilder<S> {
         }
         .normalized();
 
+        let vcc_bytes = vcc_retained_bytes(&vcc).ok_or_else(|| {
+            Error::limit(
+                "parsed Icechunk metadata bytes",
+                u64::MAX,
+                u64::try_from(limits.max_parsed_metadata_bytes().unwrap_or(usize::MAX))
+                    .unwrap_or(u64::MAX),
+            )
+        })?;
         let snap_key = format!("snapshots/{snapshot_id}");
         let snap_raw = get_bounded(&backing, &snap_key, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&snap_key))?;
-        let snapshot = parse_snapshot_bytes(&snap_raw, max).map_err(|e| e.or_key(&snap_key))?;
+        let snapshot = parse_snapshot_bytes_with_limits(&snap_raw, &limits, vcc_bytes)
+            .map_err(|e| e.or_key(&snap_key))?;
         if snapshot.snapshot_id != snapshot_id {
             return Err(fb_err(format!(
                 "expected snapshot {snapshot_id}, found {}",
@@ -2039,12 +2362,43 @@ impl<S: Store> IcechunkBuilder<S> {
                 })
                 .collect(),
         );
-        let manifests = Mutex::new(BoundedFifoCache::new(limits.max_cached_manifests()));
+        let mut snapshot_retained_bytes = vcc_bytes
+            .saturating_add(snapshot_id.as_str().len())
+            .saturating_add(hierarchy.retained_bytes());
+        for (path, node) in &snapshot.nodes {
+            let entry = snapshot_node_retained_bytes(path, node).unwrap_or(usize::MAX);
+            snapshot_retained_bytes = snapshot_retained_bytes.saturating_add(entry);
+        }
+        snapshot_retained_bytes = snapshot_retained_bytes.max(snapshot.retained_bytes);
+        if let Some(cap) = limits.max_parsed_metadata_bytes()
+            && snapshot_retained_bytes > cap
+        {
+            return Err(Error::limit(
+                "parsed Icechunk metadata bytes",
+                u64::try_from(snapshot_retained_bytes).unwrap_or(u64::MAX),
+                u64::try_from(cap).unwrap_or(u64::MAX),
+            )
+            .with_key(snap_key));
+        }
+        let remaining_for_cache = limits
+            .max_parsed_metadata_bytes()
+            .map(|cap| cap.saturating_sub(snapshot_retained_bytes));
+        let cache_byte_cap = match (limits.max_cached_manifest_bytes(), remaining_for_cache) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let manifests = Mutex::new(BoundedFifoCache::new(
+            limits.max_cached_manifests(),
+            cache_byte_cap,
+        ));
         Ok(IcechunkStore {
             backing,
             snapshot_id,
             nodes: snapshot.nodes,
             hierarchy,
+            snapshot_retained_bytes,
             vcc,
             undeclared,
             policy,
@@ -2054,38 +2408,84 @@ impl<S: Store> IcechunkBuilder<S> {
     }
 }
 
-/// Bounded FIFO map keyed by manifest id.
+/// Bounded FIFO map keyed by manifest id, capped by entry count and optionally by retained bytes.
 #[derive(Debug)]
 struct BoundedFifoCache<V> {
-    map: HashMap<String, V>,
+    map: HashMap<String, (V, usize)>,
     order: VecDeque<String>,
-    cap: usize,
+    max_entries: usize,
+    max_bytes: Option<usize>,
+    retained_bytes: usize,
 }
 
 impl<V> BoundedFifoCache<V> {
-    fn new(cap: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: Option<usize>) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
-            cap,
+            max_entries,
+            max_bytes,
+            retained_bytes: 0,
         }
     }
 
     fn get(&self, key: &str) -> Option<&V> {
-        self.map.get(key)
+        self.map.get(key).map(|(v, _)| v)
     }
 
-    fn insert_if_absent(&mut self, key: String, value: V) {
-        if self.cap == 0 || self.map.contains_key(&key) {
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.retained_bytes = 0;
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some((_, bytes)) = self.map.remove(&oldest) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+        }
+        true
+    }
+
+    fn insert_if_absent(&mut self, key: String, value: V, payload_bytes: usize) {
+        if self.max_entries == 0 || self.map.contains_key(&key) {
             return;
         }
-        while self.map.len() >= self.cap
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.map.remove(&oldest);
+        let entry_bytes = payload_bytes
+            .saturating_add(key.capacity().saturating_mul(2))
+            .saturating_add(std::mem::size_of::<(String, (V, usize))>())
+            .saturating_add(std::mem::size_of::<String>());
+        if let Some(max_bytes) = self.max_bytes {
+            if entry_bytes > max_bytes {
+                return;
+            }
+            while self.map.len() >= self.max_entries
+                || self.retained_bytes.saturating_add(entry_bytes) > max_bytes
+            {
+                if !self.evict_oldest() {
+                    break;
+                }
+            }
+        } else {
+            while self.map.len() >= self.max_entries {
+                if !self.evict_oldest() {
+                    break;
+                }
+            }
         }
         self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        self.map.insert(key, (value, entry_bytes));
+        self.retained_bytes = self.retained_bytes.saturating_add(entry_bytes);
     }
 }
 
@@ -2140,6 +2540,7 @@ pub struct IcechunkStore<S> {
     snapshot_id: SnapshotId,
     nodes: BTreeMap<String, SnapshotNode>,
     hierarchy: ZarrHierarchy,
+    snapshot_retained_bytes: usize,
     vcc: VccPolicy,
     undeclared: UndeclaredContainers,
     policy: EndpointPolicy,
@@ -2294,6 +2695,44 @@ impl<S: Store> IcechunkStore<S> {
     #[inline]
     pub fn hierarchy(&self) -> &ZarrHierarchy {
         &self.hierarchy
+    }
+
+    /// Estimated metadata bytes retained by the pinned snapshot (nodes, hierarchy, manifest
+    /// references, and virtual chunk container configuration), excluding cached manifests.
+    #[inline]
+    pub fn snapshot_metadata_bytes(&self) -> usize {
+        self.snapshot_retained_bytes
+    }
+
+    /// Estimated metadata bytes currently retained by parsed manifests in the manifest cache.
+    pub fn cached_manifest_bytes(&self) -> usize {
+        self.manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_bytes()
+    }
+
+    /// Number of parsed manifests currently retained in the manifest cache.
+    pub fn cached_manifest_count(&self) -> usize {
+        self.manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Total estimated metadata bytes retained by this store (pinned snapshot plus cached
+    /// manifests).
+    pub fn retained_metadata_bytes(&self) -> usize {
+        self.snapshot_retained_bytes
+            .saturating_add(self.cached_manifest_bytes())
+    }
+
+    /// Drop all parsed manifests from the in-memory manifest cache.
+    pub fn clear_manifest_cache(&self) {
+        self.manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Resolve chunk-grid coordinates for one array, replacing `out` in caller order.
@@ -2572,7 +3011,55 @@ impl<S: Store> IcechunkStore<S> {
         let raw = get_bounded(&self.backing, &mkey, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&mkey))?;
-        let parsed = parse_manifest_bytes(&raw, max).map_err(|e| e.or_key(&mkey))?;
+        let parsed = match self.limits.max_parsed_metadata_bytes() {
+            None => parse_manifest_bytes_with_limits(&raw, &self.limits, None),
+            Some(total_cap) => {
+                let remaining_after_snap = total_cap.saturating_sub(self.snapshot_retained_bytes);
+                let cached = self.cached_manifest_bytes();
+                let headroom = remaining_after_snap.saturating_sub(cached);
+                match parse_manifest_bytes_with_limits(&raw, &self.limits, Some(headroom)) {
+                    Ok(parsed) => Ok(parsed),
+                    Err(e) if e.kind() == ErrorKind::LimitExceeded && cached > 0 => {
+                        // Evict cached manifests FIFO to reclaim headroom within
+                        // `max_parsed_metadata_bytes` before retrying once.
+                        let needed = e
+                            .limit_exceeded()
+                            .map(|(obs, _)| usize::try_from(obs).unwrap_or(usize::MAX));
+                        {
+                            let mut cache =
+                                self.manifests.lock().unwrap_or_else(|e| e.into_inner());
+                            let target_cache = needed
+                                .map(|n| remaining_after_snap.saturating_sub(n))
+                                .unwrap_or(0);
+                            while cache.retained_bytes() > target_cache && cache.evict_oldest() {}
+                        }
+                        let new_headroom =
+                            remaining_after_snap.saturating_sub(self.cached_manifest_bytes());
+                        match parse_manifest_bytes_with_limits(
+                            &raw,
+                            &self.limits,
+                            Some(new_headroom),
+                        ) {
+                            Ok(parsed) => Ok(parsed),
+                            Err(e2)
+                                if e2.kind() == ErrorKind::LimitExceeded
+                                    && self.cached_manifest_bytes() > 0 =>
+                            {
+                                self.clear_manifest_cache();
+                                parse_manifest_bytes_with_limits(
+                                    &raw,
+                                    &self.limits,
+                                    Some(remaining_after_snap),
+                                )
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                }
+            }
+        }
+        .map_err(|e| e.or_key(&mkey))?;
         if parsed.manifest_id != manifest_id {
             return Err(fb_err(format!(
                 "expected manifest {manifest_id}, found {}",
@@ -2584,7 +3071,11 @@ impl<S: Store> IcechunkStore<S> {
         self.manifests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert_if_absent(manifest_id.to_string(), Arc::clone(&chunks));
+            .insert_if_absent(
+                manifest_id.to_string(),
+                Arc::clone(&chunks),
+                parsed.retained_bytes,
+            );
         Ok(chunks)
     }
 

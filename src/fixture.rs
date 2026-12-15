@@ -206,6 +206,15 @@ impl FbBuilder {
     }
 }
 
+/// Checksum validator attached to a virtual chunk reference in [`IcechunkTestChunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IcechunkTestChecksum {
+    /// Strong ETag (`ChunkRef.checksum_etag`, slot 6).
+    Etag(String),
+    /// Last-modified Unix timestamp in seconds (`ChunkRef.checksum_last_modified`, slot 7).
+    LastModified(u32),
+}
+
 /// Chunk reference entry for [`build_icechunk_manifest`].
 #[derive(Debug, Clone)]
 pub enum IcechunkTestChunk {
@@ -218,10 +227,14 @@ pub enum IcechunkTestChunk {
     Native(Vec<u32>, [u8; 12], u64, u64),
     /// Virtual chunk reference pointing at an external URI + byte range.
     Virtual(Vec<u32>, String, u64, u64),
+    /// Virtual chunk reference with an explicit checksum validator (ETag or LastModified).
+    VirtualChecked(Vec<u32>, String, u64, u64, IcechunkTestChecksum),
     /// Spec-v2 virtual chunk reference whose location is stored in `compressed_location`
     /// (slot 8) as the given bytes: normally a Zstd frame compressed against the manifest's
     /// location dictionary (see [`build_icechunk_manifest_with`]).
     VirtualCompressed(Vec<u32>, Vec<u8>, u64, u64),
+    /// Spec-v2 compressed virtual chunk reference with an explicit checksum validator.
+    VirtualCompressedChecked(Vec<u32>, Vec<u8>, u64, u64, IcechunkTestChecksum),
 }
 
 /// Spec-v2 manifest-level fields for [`build_icechunk_manifest_with`]. The default omits both,
@@ -275,13 +288,24 @@ pub struct IcechunkArraySpec {
 
 /// Wrap a FlatBuffers payload in an Icechunk v1 binary header (with optional zstd compression).
 pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
+    wrap_icechunk_binary_versioned(1, file_type, zstd, fb_payload)
+}
+
+/// Wrap a FlatBuffers payload in an Icechunk binary header with an explicit `spec_version`
+/// (`1` or `2`) and optional zstd compression.
+pub fn wrap_icechunk_binary_versioned(
+    spec_version: u8,
+    file_type: u8,
+    zstd: bool,
+    fb_payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
     out.extend_from_slice(ICECHUNK_MAGIC);
     let mut impl_name = [b' '; IMPL_NAME_LEN];
     let tag = b"zarr-virtual-test-1.0";
     impl_name[..tag.len()].copy_from_slice(tag);
     out.extend_from_slice(&impl_name);
-    out.push(1); // spec_version = V1
+    out.push(spec_version);
     out.push(file_type);
     out.push(if zstd { COMP_ZSTD } else { COMP_NONE });
     if zstd {
@@ -303,8 +327,18 @@ pub fn build_icechunk_manifest(
     build_icechunk_manifest_with(id, arrays, &IcechunkManifestExtras::default())
 }
 
-/// [`build_icechunk_manifest`] plus the spec-v2 manifest-level `extras`.
+/// [`build_icechunk_manifest`] plus the spec-v2 manifest-level `extras` (spec v1 envelope).
 pub fn build_icechunk_manifest_with(
+    id: [u8; 12],
+    arrays: &[([u8; 8], &[IcechunkTestChunk])],
+    extras: &IcechunkManifestExtras,
+) -> Vec<u8> {
+    build_icechunk_manifest_versioned(1, id, arrays, extras)
+}
+
+/// [`build_icechunk_manifest_with`] with an explicit binary header `spec_version` (`1` or `2`).
+pub fn build_icechunk_manifest_versioned(
+    spec_version: u8,
     id: [u8; 12],
     arrays: &[([u8; 8], &[IcechunkTestChunk])],
     extras: &IcechunkManifestExtras,
@@ -360,6 +394,38 @@ pub fn build_icechunk_manifest_with(
                             ],
                         )
                     }
+                    IcechunkTestChunk::VirtualChecked(idx, loc, off, len, checksum) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let lp = fb.push_str(loc);
+                        match checksum {
+                            IcechunkTestChecksum::Etag(etag) => {
+                                let ep = fb.push_str(etag);
+                                fb.push_table(
+                                    7,
+                                    &[
+                                        (0, FbField::Offset(ip)),
+                                        (2, FbField::U64(*off)),
+                                        (3, FbField::U64(*len)),
+                                        (5, FbField::Offset(lp)),
+                                        (6, FbField::Offset(ep)),
+                                    ],
+                                )
+                            }
+                            IcechunkTestChecksum::LastModified(ts) => {
+                                let ts_bytes = ts.to_le_bytes();
+                                fb.push_table(
+                                    8,
+                                    &[
+                                        (0, FbField::Offset(ip)),
+                                        (2, FbField::U64(*off)),
+                                        (3, FbField::U64(*len)),
+                                        (5, FbField::Offset(lp)),
+                                        (7, FbField::Inline(&ts_bytes)),
+                                    ],
+                                )
+                            }
+                        }
+                    }
                     IcechunkTestChunk::VirtualCompressed(idx, compressed, off, len) => {
                         let ip = fb.push_u32_vec(idx);
                         let cp = fb.push_bytes(compressed);
@@ -372,6 +438,44 @@ pub fn build_icechunk_manifest_with(
                                 (8, FbField::Offset(cp)),
                             ],
                         )
+                    }
+                    IcechunkTestChunk::VirtualCompressedChecked(
+                        idx,
+                        compressed,
+                        off,
+                        len,
+                        checksum,
+                    ) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let cp = fb.push_bytes(compressed);
+                        match checksum {
+                            IcechunkTestChecksum::Etag(etag) => {
+                                let ep = fb.push_str(etag);
+                                fb.push_table(
+                                    9,
+                                    &[
+                                        (0, FbField::Offset(ip)),
+                                        (2, FbField::U64(*off)),
+                                        (3, FbField::U64(*len)),
+                                        (6, FbField::Offset(ep)),
+                                        (8, FbField::Offset(cp)),
+                                    ],
+                                )
+                            }
+                            IcechunkTestChecksum::LastModified(ts) => {
+                                let ts_bytes = ts.to_le_bytes();
+                                fb.push_table(
+                                    9,
+                                    &[
+                                        (0, FbField::Offset(ip)),
+                                        (2, FbField::U64(*off)),
+                                        (3, FbField::U64(*len)),
+                                        (7, FbField::Inline(&ts_bytes)),
+                                        (8, FbField::Offset(cp)),
+                                    ],
+                                )
+                            }
+                        }
                     }
                 })
                 .collect();
@@ -400,11 +504,21 @@ pub fn build_icechunk_manifest_with(
     // Two slots unless a spec-v2 field is present, like a manifest written before spec v2.
     let slots = if fields.len() > 2 { 4 } else { 2 };
     let root = fb.push_table(slots, &fields);
-    wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
+    wrap_icechunk_binary_versioned(spec_version, FILE_TYPE_MANIFEST, true, &fb.finish(root))
 }
 
-/// Build an Icechunk binary snapshot containing a root group and the given arrays.
+/// Build an Icechunk binary snapshot containing a root group and the given arrays (spec v1 envelope).
 pub fn build_icechunk_snapshot(
+    snap_id: [u8; 12],
+    root_attrs_json: &[u8],
+    arrays: &[IcechunkArraySpec],
+) -> Vec<u8> {
+    build_icechunk_snapshot_versioned(1, snap_id, root_attrs_json, arrays)
+}
+
+/// [`build_icechunk_snapshot`] with an explicit binary header `spec_version` (`1` or `2`).
+pub fn build_icechunk_snapshot_versioned(
+    spec_version: u8,
     snap_id: [u8; 12],
     root_attrs_json: &[u8],
     arrays: &[IcechunkArraySpec],
@@ -502,37 +616,152 @@ pub fn build_icechunk_snapshot(
             (2, FbField::Offset(nodes_vec)),
         ],
     );
-    wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
+    wrap_icechunk_binary_versioned(spec_version, FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
 }
 
-/// Build an Icechunk v2 `repo` metadata file referencing `snaps` and `branches`.
+/// Specification for building a genuinely versioned Icechunk spec-v2 `repo` metadata file.
+#[derive(Debug, Clone, Default)]
+pub struct IcechunkRepoV2Spec<'a> {
+    /// Snapshot ids referenced by `branches` and `tags` (slot 4).
+    pub snaps: &'a [[u8; 12]],
+    /// `(branch_name, snapshot_index)` pairs (slot 2).
+    pub branches: &'a [(&'a str, u32)],
+    /// `(tag_name, snapshot_index)` pairs (slot 1).
+    pub tags: &'a [(&'a str, u32)],
+    /// Optional `virtual_chunk_containers` embedded as FlexBuffers in slot 9:
+    /// - `None`: omit slot 9 (`Undeclared`)
+    /// - `Some(&[])`: declare an empty container map (deny all virtual targets)
+    /// - `Some(prefixes)`: declare each prefix as a virtual chunk container
+    pub virtual_chunk_containers: Option<&'a [&'a str]>,
+}
+
+fn store_kind_for_prefix(prefix: &str) -> &'static str {
+    let lower = prefix.to_ascii_lowercase();
+    if lower.starts_with("s3://") {
+        "s3"
+    } else if lower.starts_with("gs://") {
+        "gcs"
+    } else if lower.starts_with("az://")
+        || lower.starts_with("abfs://")
+        || lower.starts_with("abfss://")
+    {
+        "azure"
+    } else if lower.starts_with("file://") {
+        "local_filesystem"
+    } else {
+        "http"
+    }
+}
+
+fn encode_v2_vcc_flexbuffer(prefixes: &[&str]) -> Vec<u8> {
+    use crate::flatbuffers::flex_test::{Flex, MAP, STRING};
+
+    let mut flex = Flex::default();
+    let mut sorted: Vec<&str> = prefixes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut container_entries = Vec::with_capacity(sorted.len());
+    for prefix in sorted {
+        // Spec-conformant VirtualChunkContainer map with sorted keys:
+        // `name`, `store`, `url_prefix`.
+        let name_k = flex.key("name");
+        let name_v = flex.string(prefix);
+
+        let kind_k = flex.key(store_kind_for_prefix(prefix));
+        let kind_cfg = flex.map(&[]);
+        let store_map = flex.map(&[(kind_k, MAP, kind_cfg)]);
+        let store_k = flex.key("store");
+
+        let up_k = flex.key("url_prefix");
+        let up_v = flex.string(prefix);
+
+        let container_map = flex.map(&[
+            (name_k, STRING, name_v),
+            (store_k, MAP, store_map),
+            (up_k, STRING, up_v),
+        ]);
+        let k = flex.key(prefix);
+        container_entries.push((k, MAP, container_map));
+    }
+    let vcc_map = flex.map(&container_entries);
+    let vcc_key = flex.key("virtual_chunk_containers");
+    let root = flex.map(&[(vcc_key, MAP, vcc_map)]);
+    flex.finish(root)
+}
+
+/// Build an Icechunk spec-v2 `repo` metadata file referencing `snaps` and `branches`.
 pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
+    build_icechunk_repo_v2_with(&IcechunkRepoV2Spec {
+        snaps,
+        branches,
+        tags: &[],
+        virtual_chunk_containers: None,
+    })
+}
+
+/// Build a genuinely versioned, spec-conformant Icechunk spec-v2 `repo` metadata file with
+/// optional tags and embedded `virtual_chunk_containers` FlexBuffers config (slot 9).
+pub fn build_icechunk_repo_v2_with(spec: &IcechunkRepoV2Spec<'_>) -> Vec<u8> {
     let mut fb = FbBuilder::new();
-    let snap_tabs: Vec<usize> = snaps
+    let snap_tabs: Vec<usize> = spec
+        .snaps
         .iter()
-        .map(|sid| fb.push_table(1, &[(0, FbField::Inline(sid))]))
-        .collect();
-    let snap_vec = fb.push_offset_vec(&snap_tabs);
-    let branch_tabs: Vec<usize> = branches
-        .iter()
-        .map(|(name, idx)| {
-            let np = fb.push_str(name);
+        .enumerate()
+        .map(|(i, sid)| {
+            let msg = fb.push_str(&format!("snapshot-{i}"));
+            let parent_off = (-1i32).to_le_bytes();
             fb.push_table(
-                2,
+                4,
                 &[
-                    (0, FbField::Offset(np)),
-                    (1, FbField::Inline(&idx.to_le_bytes())),
+                    (0, FbField::Inline(sid)),
+                    (1, FbField::Inline(&parent_off)),
+                    (2, FbField::U64(0)),
+                    (3, FbField::Offset(msg)),
                 ],
             )
         })
         .collect();
-    let branch_vec = fb.push_offset_vec(&branch_tabs);
-    let root = fb.push_table(
-        5,
-        &[
-            (2, FbField::Offset(branch_vec)),
-            (4, FbField::Offset(snap_vec)),
-        ],
-    );
-    wrap_icechunk_binary(FILE_TYPE_REPO, true, &fb.finish(root))
+    let snap_vec = fb.push_offset_vec(&snap_tabs);
+    let push_refs = |fb: &mut FbBuilder, refs: &[(&str, u32)]| -> usize {
+        let tabs: Vec<usize> = refs
+            .iter()
+            .map(|(name, idx)| {
+                let np = fb.push_str(name);
+                fb.push_table(
+                    2,
+                    &[
+                        (0, FbField::Offset(np)),
+                        (1, FbField::Inline(&idx.to_le_bytes())),
+                    ],
+                )
+            })
+            .collect();
+        fb.push_offset_vec(&tabs)
+    };
+    // Required vectors in Icechunk v2 `Repo`: tags (slot 1), branches (slot 2),
+    // deleted_tags (slot 3), snapshots (slot 4), status (slot 5), latest_updates (slot 6).
+    let tag_vec = push_refs(&mut fb, spec.tags);
+    let branch_vec = push_refs(&mut fb, spec.branches);
+    let deleted_tags_vec = fb.push_offset_vec(&[]);
+    let status_tab = fb.push_table(2, &[(0, FbField::U8(0)), (1, FbField::U64(0))]);
+    let latest_updates_vec = fb.push_offset_vec(&[]);
+    let config_off = spec.virtual_chunk_containers.map(|prefixes| {
+        let blob = encode_v2_vcc_flexbuffer(prefixes);
+        fb.push_bytes(&blob)
+    });
+    let mut fields = vec![
+        (0, FbField::U8(2)), // inner Repo.spec_version = 2
+        (1, FbField::Offset(tag_vec)),
+        (2, FbField::Offset(branch_vec)),
+        (3, FbField::Offset(deleted_tags_vec)),
+        (4, FbField::Offset(snap_vec)),
+        (5, FbField::Offset(status_tab)),
+        (6, FbField::Offset(latest_updates_vec)),
+    ];
+    if let Some(cfg) = config_off {
+        fields.push((9, FbField::Offset(cfg)));
+    }
+    let slots = if config_off.is_some() { 10 } else { 7 };
+    let root = fb.push_table(slots, &fields);
+    wrap_icechunk_binary_versioned(2, FILE_TYPE_REPO, true, &fb.finish(root))
 }

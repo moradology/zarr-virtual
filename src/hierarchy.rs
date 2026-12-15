@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use serde_json::Value;
 
+use crate::accounting::{BTREE_ENTRY_OVERHEAD, ParsedBudget, hierarchy_node_entry_bytes};
 use crate::error::{Error, ErrorKind};
 use crate::limits::ReadLimits;
 use crate::memory::normalize_path;
@@ -101,6 +102,7 @@ fn parse_v3_node(val: &Value, path: &str) -> Result<ZarrNode, Error> {
 struct HierarchyAccumulator<'a> {
     nodes: BTreeMap<String, ZarrNode>,
     meta_bytes: usize,
+    parsed_budget: ParsedBudget,
     limits: &'a ReadLimits,
 }
 
@@ -109,6 +111,10 @@ impl<'a> HierarchyAccumulator<'a> {
         Self {
             nodes: BTreeMap::new(),
             meta_bytes: 0,
+            parsed_budget: ParsedBudget::new(
+                "parsed metadata bytes",
+                limits.max_parsed_metadata_bytes(),
+            ),
             limits,
         }
     }
@@ -149,7 +155,13 @@ impl<'a> HierarchyAccumulator<'a> {
             ));
         }
         self.charge_bytes(added_bytes)?;
+        if self.nodes.is_empty() {
+            self.parsed_budget
+                .try_charge(std::mem::size_of::<ZarrHierarchy>())?;
+        }
         let node = build()?;
+        let entry_bytes = hierarchy_node_entry_bytes(path.capacity(), &node);
+        self.parsed_budget.try_charge_opt(entry_bytes)?;
         self.nodes.insert(path, node);
         Ok(true)
     }
@@ -451,6 +463,23 @@ impl ZarrHierarchy {
         &self.unlistable
     }
 
+    /// Estimated bytes retained in memory by this hierarchy (all nodes, paths, attributes, and
+    /// unlistable group paths).
+    pub fn retained_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        for (path, node) in &self.nodes {
+            let entry = hierarchy_node_entry_bytes(path.capacity(), node).unwrap_or(usize::MAX);
+            total = total.saturating_add(entry);
+        }
+        let unlist_fixed = std::mem::size_of::<String>().saturating_add(BTREE_ENTRY_OVERHEAD);
+        for u in &self.unlistable {
+            total = total
+                .saturating_add(unlist_fixed)
+                .saturating_add(u.capacity());
+        }
+        total
+    }
+
     /// Look up any node by path (leading and trailing `/` ignored).
     pub fn node(&self, path: &str) -> Option<&ZarrNode> {
         self.nodes.get(normalize_path(path))
@@ -630,7 +659,14 @@ async fn walk_group<S: Store + ?Sized>(
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
-            unlistable.insert(normalize_path(&dir).to_string());
+            let path = normalize_path(&dir).to_string();
+            if !unlistable.contains(&path) {
+                let entry = std::mem::size_of::<String>()
+                    .checked_add(BTREE_ENTRY_OVERHEAD)
+                    .and_then(|n| n.checked_add(path.capacity()));
+                acc.parsed_budget.try_charge_opt(entry)?;
+                unlistable.insert(path);
+            }
             continue;
         };
         for child in children {
@@ -1315,5 +1351,34 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn retained_bytes_and_parsed_metadata_budget_are_enforced() {
+        let mut small = MemoryStore::new();
+        small.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
+        small.insert(
+            "a/.zarray",
+            br#"{"zarr_format":2,"shape":[4],"chunks":[2],"dtype":"|u1","compressor":null,"fill_value":0}"#.to_vec(),
+        );
+        let h_small = block_on(ZarrHierarchy::open(&small, &ReadLimits::default())).unwrap();
+        let small_bytes = h_small.retained_bytes();
+        assert!(small_bytes >= std::mem::size_of::<ZarrHierarchy>());
+
+        let mut larger = small.clone();
+        larger.insert(
+            "a/.zattrs",
+            format!(r#"{{"note":"{}"}}"#, "x".repeat(4096)).into_bytes(),
+        );
+        let h_larger = block_on(ZarrHierarchy::open(&larger, &ReadLimits::default())).unwrap();
+        assert!(h_larger.retained_bytes() >= small_bytes + 4096);
+
+        // Tight parsed-metadata budget rejects the larger hierarchy with LimitExceeded.
+        let tight = ReadLimits::default().with_max_parsed_metadata_bytes(Some(small_bytes + 512));
+        let err = block_on(ZarrHierarchy::open(&larger, &tight)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+        // The smaller hierarchy fits within the same budget.
+        assert!(block_on(ZarrHierarchy::open(&small, &tight)).is_ok());
     }
 }

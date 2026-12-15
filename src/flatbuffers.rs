@@ -257,9 +257,15 @@ impl<'a> FbTable<'a> {
             .map(|(_, s)| s))
     }
 
+    /// Read the raw little-endian bytes of a `u32` vector without allocating.
+    pub(crate) fn get_u32_vec_bytes(&self, slot: usize) -> Result<Option<&'a [u8]>, FbError> {
+        Ok(self.follow_vec_bytes(slot, 4, "u32 vec")?.map(|(_, s)| s))
+    }
+
     /// Read a vector of `u32` values, returning `None` if the field is absent from the vtable.
+    #[cfg(test)]
     pub(crate) fn get_u32_vec_opt(&self, slot: usize) -> Result<Option<Vec<u32>>, FbError> {
-        let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
+        let Some(slice) = self.get_u32_vec_bytes(slot)? else {
             return Ok(None);
         };
         Ok(Some(
@@ -271,6 +277,22 @@ impl<'a> FbTable<'a> {
                 .map(u32::from_le_bytes)
                 .collect(),
         ))
+    }
+
+    /// Read the raw bytes of a vector of fixed-size inline structs without allocating.
+    pub(crate) fn get_struct_vec_bytes(
+        &self,
+        slot: usize,
+        elem_size: usize,
+    ) -> Result<&'a [u8], FbError> {
+        if elem_size == 0 {
+            return Err(FbError::new(
+                "FlatBuffers struct elem_size must be non-zero",
+            ));
+        }
+        Ok(self
+            .follow_vec_bytes(slot, elem_size, "struct vec")?
+            .map_or(&[][..], |(_, s)| s))
     }
 
     /// Check the vector extent now and validate each nested table on iteration.
@@ -290,23 +312,6 @@ impl<'a> FbTable<'a> {
     /// Read a vector of nested tables (empty if absent).
     pub(crate) fn get_table_vec(&self, slot: usize) -> Result<TableVecIter<'a>, FbError> {
         Ok(self.get_table_vec_opt(slot)?.unwrap_or_default())
-    }
-
-    /// Read a vector of fixed-size inline structs as byte slices (empty if absent).
-    pub(crate) fn get_struct_vec_slice(
-        &self,
-        slot: usize,
-        elem_size: usize,
-    ) -> Result<Vec<&'a [u8]>, FbError> {
-        if elem_size == 0 {
-            return Err(FbError::new(
-                "FlatBuffers struct elem_size must be non-zero",
-            ));
-        }
-        let Some((_, slice)) = self.follow_vec_bytes(slot, elem_size, "struct vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice.chunks_exact(elem_size).collect())
     }
 }
 
@@ -595,9 +600,9 @@ impl<'a> FlexRef<'a> {
     }
 }
 
-/// Minimal FlexBuffers encoder for tests (all widths 4 bytes), able to express hostile layouts
-/// such as aliased key pointers that real encoders never produce.
-#[cfg(test)]
+/// Minimal FlexBuffers encoder for tests and fixtures (all widths 4 bytes), able to express
+/// hostile layouts such as aliased key pointers that real encoders never produce.
+#[cfg(any(test, feature = "__fixtures"))]
 pub(crate) mod flex_test {
     /// Packed type of a 4-byte-wide indirect map child.
     pub(crate) const MAP: u8 = (super::FBT_MAP << 2) | 2;
@@ -613,8 +618,11 @@ pub(crate) mod flex_test {
 
     impl Flex {
         fn u32(&mut self, v: usize) {
-            self.buf
-                .extend_from_slice(&u32::try_from(v).unwrap().to_le_bytes());
+            assert!(
+                v <= u32::MAX as usize,
+                "FlexBuffers fixture offset overflow"
+            );
+            self.buf.extend_from_slice(&(v as u32).to_le_bytes());
         }
 
         /// Append a NUL-terminated key; returns its start offset.

@@ -22,6 +22,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde_json::Value;
 
+use crate::accounting::{ParsedBudget, arc_str_bytes, hashmap_table_bytes, value_heap_bytes};
 use crate::error::{Error, ErrorKind};
 use crate::hierarchy::{ArrayRef, ZarrHierarchy, unsupported_version};
 use crate::limits::ReadLimits;
@@ -70,9 +71,22 @@ pub struct KerchunkStore<S> {
     refs: KerchunkMap<String, ChunkLocation>,
     meta: MetaMode,
     unique_external_uris: usize,
+    retained_base_bytes: usize,
     manifest_origin: Origin,
     policy: EndpointPolicy,
     limits: ReadLimits,
+}
+
+impl<S> KerchunkStore<S> {
+    /// Estimated metadata bytes retained in memory by this store (parsed references, interned
+    /// target URIs, inline payloads, and any synthesized consolidated metadata).
+    pub fn retained_metadata_bytes(&self) -> usize {
+        let consolidated = match &self.meta {
+            MetaMode::InlineV2 { consolidated, .. } => consolidated.get().map_or(0, Bytes::len),
+            MetaMode::V3Root | MetaMode::External => 0,
+        };
+        self.retained_base_bytes.saturating_add(consolidated)
+    }
 }
 
 impl<S> std::fmt::Debug for KerchunkStore<S> {
@@ -80,11 +94,15 @@ impl<S> std::fmt::Debug for KerchunkStore<S> {
         f.debug_struct("KerchunkStore")
             .field("refs", &self.refs.len())
             .field("unique_external_uris", &self.unique_external_uris)
+            .field("retained_metadata_bytes", &self.retained_metadata_bytes())
             .field("manifest_origin", &self.manifest_origin)
             .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
 }
+
+type TargetResolverFn =
+    std::panic::AssertUnwindSafe<Box<dyn Fn(&str, &str) -> Result<String, Error> + Send + Sync>>;
 
 /// Configures and parses a [`KerchunkStore`]; see [`KerchunkStore::builder`].
 pub struct KerchunkBuilder<S> {
@@ -92,6 +110,7 @@ pub struct KerchunkBuilder<S> {
     manifest_uri: Option<String>,
     policy: EndpointPolicy,
     limits: ReadLimits,
+    target_resolver: Option<TargetResolverFn>,
 }
 
 impl<S> std::fmt::Debug for KerchunkBuilder<S> {
@@ -100,6 +119,7 @@ impl<S> std::fmt::Debug for KerchunkBuilder<S> {
             .field("manifest_uri", &self.manifest_uri)
             .field("policy", &self.policy)
             .field("limits", &self.limits)
+            .field("has_target_resolver", &self.target_resolver.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -124,6 +144,7 @@ impl<S: Store> KerchunkStore<S> {
             manifest_uri: None,
             policy: EndpointPolicy::default(),
             limits: ReadLimits::default(),
+            target_resolver: None,
         }
     }
 }
@@ -151,13 +172,62 @@ impl<S: Store> KerchunkBuilder<S> {
         self
     }
 
+    /// Override how external target URIs are resolved after `{{template}}` expansion and before
+    /// target normalization/interning.
+    ///
+    /// The hook receives `(manifest_uri, expanded_target)` and returns the resolved target URI.
+    /// When unset, [`resolve_target_uri`] is used.
+    #[must_use]
+    pub fn target_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&str, &str) -> Result<String, Error> + Send + Sync + 'static,
+    {
+        self.target_resolver = Some(std::panic::AssertUnwindSafe(Box::new(resolver)));
+        self
+    }
+
     /// Parse the manifest `json`. Performs no I/O.
-    pub fn parse(self, json: &[u8]) -> Result<KerchunkStore<S>, Error> {
+    pub fn parse(mut self, json: &[u8]) -> Result<KerchunkStore<S>, Error> {
+        match self.target_resolver.take() {
+            Some(hook) => self.parse_inner(json, true, |manifest_uri, target| {
+                hook(manifest_uri, target)
+            }),
+            None => self.parse_inner(json, false, resolve_target_uri),
+        }
+    }
+
+    /// Parse the manifest `json` using `resolver` to resolve each external target URI after
+    /// `{{template}}` expansion and before target interning.
+    ///
+    /// Unlike [`Self::target_resolver`], `resolver` may borrow local state without requiring
+    /// `'static`, `Send`, or `Sync`.
+    pub fn parse_with_target_resolver<F>(
+        mut self,
+        json: &[u8],
+        resolver: F,
+    ) -> Result<KerchunkStore<S>, Error>
+    where
+        F: FnMut(&str, &str) -> Result<String, Error>,
+    {
+        self.target_resolver = None;
+        self.parse_inner(json, true, resolver)
+    }
+
+    fn parse_inner<F>(
+        self,
+        json: &[u8],
+        custom_resolver: bool,
+        mut resolve_target: F,
+    ) -> Result<KerchunkStore<S>, Error>
+    where
+        F: FnMut(&str, &str) -> Result<String, Error>,
+    {
         let Self {
             inner,
             manifest_uri,
             policy,
             limits,
+            target_resolver: _,
         } = self;
         let manifest_uri = manifest_uri.unwrap_or_default();
         if json.len() > limits.max_kerchunk_manifest_bytes() {
@@ -240,10 +310,31 @@ impl<S: Store> KerchunkBuilder<S> {
             .and_then(Value::as_object)
             .ok_or_else(|| Error::invalid_metadata("Kerchunk manifest is missing \"refs\""))?;
 
+        let mut parsed_budget = ParsedBudget::new(
+            "parsed Kerchunk metadata bytes",
+            limits.max_parsed_metadata_bytes(),
+        );
+        parsed_budget.try_charge(
+            std::mem::size_of::<KerchunkMap<String, ChunkLocation>>()
+                .saturating_add(std::mem::size_of::<MetaMode>()),
+        )?;
+
         let mut uri_interner: KerchunkMap<String, Arc<str>> = KerchunkMap::default();
+        let mut refs_charged_cap = refs_obj.len();
+        parsed_budget.try_charge_opt(hashmap_table_bytes::<String, ChunkLocation>(
+            refs_charged_cap,
+        ))?;
         let mut refs: KerchunkMap<String, ChunkLocation> =
             KerchunkMap::with_capacity_and_hasher(refs_obj.len(), Default::default());
+        if refs.capacity() > refs_charged_cap {
+            parsed_budget.try_charge_opt(hashmap_table_bytes::<String, ChunkLocation>(
+                refs.capacity() - refs_charged_cap,
+            ))?;
+            refs_charged_cap = refs.capacity();
+        }
         let mut v2_inline: Vec<(String, Value)> = Vec::new();
+        let mut v2_inline_bytes = 0usize;
+        let mut v2_inline_charged_cap = 0usize;
         let mut external_meta = false;
         let mut v3_root = false;
         let mut budget = ExpansionBudget {
@@ -253,15 +344,17 @@ impl<S: Store> KerchunkBuilder<S> {
         };
 
         for (raw_key, raw_val) in refs_obj {
-            let key = raw_key.trim_start_matches('/').to_string();
-            if key.is_empty() {
+            let trimmed_key = raw_key.trim_start_matches('/');
+            if trimmed_key.is_empty() {
                 continue;
             }
-            if refs.contains_key(&key) {
+            if refs.contains_key(trimmed_key) {
                 return Err(Error::invalid_metadata(format!(
-                    "duplicate Kerchunk reference {key:?} after path normalization"
+                    "duplicate Kerchunk reference {trimmed_key:?} after path normalization"
                 )));
             }
+            parsed_budget.try_charge(trimmed_key.len())?;
+            let key = trimmed_key.to_string();
             v3_root |= key == "zarr.json";
 
             let loc = parse_ref_entry(
@@ -271,7 +364,10 @@ impl<S: Store> KerchunkBuilder<S> {
                 &templates,
                 &mut uri_interner,
                 &mut budget,
+                &mut parsed_budget,
                 &non_finite,
+                custom_resolver,
+                &mut resolve_target,
             )?;
 
             if is_metadata_key(&key) {
@@ -282,7 +378,21 @@ impl<S: Store> KerchunkBuilder<S> {
                             Error::invalid_metadata(format!("invalid JSON metadata for {key:?}"))
                                 .with_source(e)
                         })?;
+                        let entry_extra = key
+                            .len()
+                            .checked_add(value_heap_bytes(&v).unwrap_or(usize::MAX));
+                        parsed_budget.try_charge_opt(entry_extra)?;
+                        v2_inline_bytes =
+                            v2_inline_bytes.saturating_add(entry_extra.unwrap_or(usize::MAX));
                         v2_inline.push((key.clone(), v));
+                        if v2_inline.capacity() > v2_inline_charged_cap {
+                            let cap_delta = (v2_inline.capacity() - v2_inline_charged_cap)
+                                .checked_mul(std::mem::size_of::<(String, Value)>());
+                            parsed_budget.try_charge_opt(cap_delta)?;
+                            v2_inline_bytes =
+                                v2_inline_bytes.saturating_add(cap_delta.unwrap_or(usize::MAX));
+                            v2_inline_charged_cap = v2_inline.capacity();
+                        }
                     }
                     (ChunkLocation::Inline(_), ".zmetadata") if key == ".zmetadata" => {}
                     _ => external_meta = true,
@@ -290,17 +400,32 @@ impl<S: Store> KerchunkBuilder<S> {
             }
 
             refs.insert(key, loc);
+            if refs.capacity() > refs_charged_cap {
+                parsed_budget.try_charge_opt(hashmap_table_bytes::<String, ChunkLocation>(
+                    refs.capacity() - refs_charged_cap,
+                ))?;
+                refs_charged_cap = refs.capacity();
+            }
         }
 
-        let meta = if v3_root {
-            MetaMode::V3Root
+        let (meta, retained_base_bytes) = if v3_root {
+            (
+                MetaMode::V3Root,
+                parsed_budget.used().saturating_sub(v2_inline_bytes),
+            )
         } else if external_meta {
-            MetaMode::External
+            (
+                MetaMode::External,
+                parsed_budget.used().saturating_sub(v2_inline_bytes),
+            )
         } else {
-            MetaMode::InlineV2 {
-                entries: v2_inline,
-                consolidated: OnceLock::new(),
-            }
+            (
+                MetaMode::InlineV2 {
+                    entries: v2_inline,
+                    consolidated: OnceLock::new(),
+                },
+                parsed_budget.used(),
+            )
         };
 
         Ok(KerchunkStore {
@@ -308,6 +433,7 @@ impl<S: Store> KerchunkBuilder<S> {
             refs,
             meta,
             unique_external_uris: uri_interner.len(),
+            retained_base_bytes,
             manifest_origin: if is_remote_uri(&manifest_uri) {
                 Origin::Remote
             } else {
@@ -408,52 +534,84 @@ impl<S: Store> KerchunkStore<S> {
     }
 
     /// `.zmetadata` synthesized from inline v2 documents (lazily computed once and cached).
-    fn synthesize_v2_consolidated(&self) -> Option<Bytes> {
+    fn synthesize_v2_consolidated(&self) -> Result<Option<Bytes>, Error> {
         let MetaMode::InlineV2 {
             entries,
             consolidated,
         } = &self.meta
         else {
-            return None;
+            return Ok(None);
         };
         if entries.is_empty() {
-            return None;
+            return Ok(None);
         }
+        if let Some(cached) = consolidated.get() {
+            return Ok(Some(cached.clone()));
+        }
+        // Each document is spliced in as its original text (validated when the manifest was
+        // parsed), so what a reader finds in `.zmetadata` is what the individual key serves:
+        // bare `NaN` / `Infinity` stay numbers and big integers keep every digit.
+        let raw: BTreeMap<&str, &Bytes> = entries
+            .iter()
+            .filter_map(|(k, _)| match self.refs.get(k) {
+                Some(ChunkLocation::Inline(bytes)) => Some((k.as_str(), bytes)),
+                _ => None,
+            })
+            .collect();
+        const PREFIX: &[u8] = br#"{"metadata":{"#;
+        const SUFFIX: &[u8] = br#"},"zarr_consolidated_format":1}"#;
+        let encoded_entries: Vec<(String, &Bytes)> = raw
+            .into_iter()
+            .map(|(k, bytes)| (Value::from(k).to_string(), bytes))
+            .collect();
+        let mut total_len = PREFIX.len().checked_add(SUFFIX.len());
+        for (i, (enc_k, bytes)) in encoded_entries.iter().enumerate() {
+            total_len = total_len
+                .and_then(|n| n.checked_add(usize::from(i > 0)))
+                .and_then(|n| n.checked_add(enc_k.len()))
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_add(bytes.len()));
+        }
+        if let Some(cap) = self.limits.max_parsed_metadata_bytes() {
+            let next = total_len.and_then(|len| self.retained_base_bytes.checked_add(len));
+            if next.is_none_or(|n| n > cap) {
+                return Err(Error::limit(
+                    "parsed Kerchunk metadata bytes",
+                    u64::try_from(next.unwrap_or(usize::MAX)).unwrap_or(u64::MAX),
+                    u64::try_from(cap).unwrap_or(u64::MAX),
+                )
+                .with_key(".zmetadata"));
+            }
+        }
+        let capacity = total_len.unwrap_or(0);
         let bytes = consolidated.get_or_init(|| {
-            // Each document is spliced in as its original text (validated when the manifest was
-            // parsed), so what a reader finds in `.zmetadata` is what the individual key serves:
-            // bare `NaN` / `Infinity` stay numbers and big integers keep every digit.
-            let raw: BTreeMap<&str, &Bytes> = entries
-                .iter()
-                .filter_map(|(k, _)| match self.refs.get(k) {
-                    Some(ChunkLocation::Inline(bytes)) => Some((k.as_str(), bytes)),
-                    _ => None,
-                })
-                .collect();
-            let mut doc = Vec::from(&br#"{"metadata":{"#[..]);
-            for (i, (k, bytes)) in raw.into_iter().enumerate() {
+            let mut doc = Vec::with_capacity(capacity);
+            doc.extend_from_slice(PREFIX);
+            for (i, (enc_k, bytes)) in encoded_entries.iter().enumerate() {
                 if i > 0 {
                     doc.push(b',');
                 }
-                doc.extend_from_slice(Value::from(k).to_string().as_bytes());
+                doc.extend_from_slice(enc_k.as_bytes());
                 doc.push(b':');
                 doc.extend_from_slice(bytes);
             }
-            doc.extend_from_slice(br#"},"zarr_consolidated_format":1}"#);
+            doc.extend_from_slice(SUFFIX);
             Bytes::from(doc)
         });
-        Some(bytes.clone())
+        Ok(Some(bytes.clone()))
     }
 
-    fn lookup(&self, key: &str) -> Option<ChunkLocation> {
+    fn lookup(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
         let trimmed = key.trim_start_matches('/');
         if let Some(loc) = self.refs.get(trimmed) {
-            return Some(loc.clone());
+            return Ok(Some(loc.clone()));
         }
         if trimmed == ".zmetadata" {
-            return self.synthesize_v2_consolidated().map(ChunkLocation::Inline);
+            return self
+                .synthesize_v2_consolidated()
+                .map(|opt| opt.map(ChunkLocation::Inline));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -514,15 +672,15 @@ impl<S: Store> ChunkResolver for KerchunkStore<S> {
         &'a self,
         key: &'a str,
     ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
-        future::ready(Ok(self.lookup(key)))
+        future::ready(self.lookup(key))
     }
 
     fn resolve_many<'a>(
         &'a self,
         keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
-        let locs = keys.iter().map(|k| self.lookup(k)).collect();
-        future::ready(Ok(locs))
+        let locs: Result<Vec<_>, _> = keys.iter().map(|k| self.lookup(k)).collect();
+        future::ready(locs)
     }
 }
 
@@ -640,15 +798,22 @@ fn is_metadata_key(key: &str) -> bool {
         || key.ends_with("/zarr.json")
 }
 
-fn parse_ref_entry(
+#[allow(clippy::too_many_arguments)]
+fn parse_ref_entry<F>(
     key: &str,
     val: &Value,
     manifest_uri: &str,
     templates: &KerchunkMap<String, String>,
     interner: &mut KerchunkMap<String, Arc<str>>,
     budget: &mut ExpansionBudget,
+    parsed_budget: &mut ParsedBudget,
     non_finite: &crate::json_lenient::NonFinite,
-) -> Result<ChunkLocation, Error> {
+    custom_resolver: bool,
+    resolve_target: &mut F,
+) -> Result<ChunkLocation, Error>
+where
+    F: FnMut(&str, &str) -> Result<String, Error>,
+{
     if !val.is_object() && non_finite.count(val) > 0 {
         return Err(Error::invalid_metadata(format!(
             "unsupported reference value at {key:?}: bare NaN/Infinity is not a reference"
@@ -657,9 +822,12 @@ fn parse_ref_entry(
     match val {
         Value::String(s) => {
             if let Some(b64) = s.strip_prefix("base64:") {
-                let decoded = decode_base64_str(b64, key)?;
+                let mut decoded = decode_base64_str(b64, key)?;
+                decoded.shrink_to_fit();
+                parsed_budget.try_charge(decoded.capacity())?;
                 Ok(ChunkLocation::Inline(Bytes::from(decoded)))
             } else {
+                parsed_budget.try_charge(s.len())?;
                 Ok(ChunkLocation::Inline(Bytes::copy_from_slice(s.as_bytes())))
             }
         }
@@ -669,9 +837,14 @@ fn parse_ref_entry(
                     Error::invalid_metadata(format!("reference URI at {key:?} must be a string"))
                 })?;
                 let expanded = expand_templates(raw_uri, templates, key, budget)?;
-                let resolved = resolve_target_uri(manifest_uri, &expanded)?;
+                let resolved = resolve_and_check_target(
+                    manifest_uri,
+                    &expanded,
+                    custom_resolver.then_some(budget.per_target),
+                    resolve_target,
+                )?;
                 Ok(ChunkLocation::External {
-                    uri: intern_uri(interner, resolved),
+                    uri: intern_uri(interner, resolved, parsed_budget)?,
                     range: None,
                 })
             }
@@ -695,9 +868,14 @@ fn parse_ref_entry(
                     ))
                 })?;
                 let expanded = expand_templates(raw_uri, templates, key, budget)?;
-                let resolved = resolve_target_uri(manifest_uri, &expanded)?;
+                let resolved = resolve_and_check_target(
+                    manifest_uri,
+                    &expanded,
+                    custom_resolver.then_some(budget.per_target),
+                    resolve_target,
+                )?;
                 Ok(ChunkLocation::External {
-                    uri: intern_uri(interner, resolved),
+                    uri: intern_uri(interner, resolved, parsed_budget)?,
                     range: Some(range),
                 })
             }
@@ -706,13 +884,42 @@ fn parse_ref_entry(
             ))),
         },
         Value::Object(_) if is_metadata_key(key) => {
-            let bytes = non_finite.to_vec(val)?;
+            let mut bytes = non_finite.to_vec(val)?;
+            bytes.shrink_to_fit();
+            parsed_budget.try_charge(bytes.capacity())?;
             Ok(ChunkLocation::Inline(Bytes::from(bytes)))
         }
         _ => Err(Error::invalid_metadata(format!(
             "unsupported reference value at {key:?}"
         ))),
     }
+}
+
+fn resolve_and_check_target<F>(
+    manifest_uri: &str,
+    expanded: &str,
+    resolved_cap: Option<usize>,
+    resolve_target: &mut F,
+) -> Result<String, Error>
+where
+    F: FnMut(&str, &str) -> Result<String, Error>,
+{
+    let resolved = resolve_target(manifest_uri, expanded)?;
+    if resolved.trim().is_empty() {
+        return Err(Error::invalid_metadata(
+            "empty external target URI in Kerchunk reference",
+        ));
+    }
+    if let Some(cap) = resolved_cap
+        && resolved.len() > cap
+    {
+        return Err(Error::limit(
+            "Kerchunk target URI bytes",
+            resolved.len() as u64,
+            cap as u64,
+        ));
+    }
+    Ok(resolved)
 }
 
 fn decode_base64_str(raw: &str, key: &str) -> Result<Vec<u8>, Error> {
@@ -804,13 +1011,18 @@ fn expand_templates(
     Ok(out)
 }
 
-fn intern_uri(interner: &mut KerchunkMap<String, Arc<str>>, uri: String) -> Arc<str> {
+fn intern_uri(
+    interner: &mut KerchunkMap<String, Arc<str>>,
+    uri: String,
+    parsed_budget: &mut ParsedBudget,
+) -> Result<Arc<str>, Error> {
     if let Some(existing) = interner.get(&uri) {
-        return Arc::clone(existing);
+        return Ok(Arc::clone(existing));
     }
+    parsed_budget.try_charge_opt(arc_str_bytes(&uri))?;
     let arc: Arc<str> = Arc::from(uri.as_str());
     interner.insert(uri, Arc::clone(&arc));
-    arc
+    Ok(arc)
 }
 
 /// Resolve a Kerchunk reference `target` relative to `manifest_uri` per RFC 3986 without letting

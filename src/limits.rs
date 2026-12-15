@@ -33,6 +33,11 @@ pub struct ReadLimits {
     max_kerchunk_expanded_bytes: usize,
     max_hierarchy_nodes: usize,
     max_hierarchy_metadata_bytes: usize,
+    max_parsed_metadata_bytes: Option<usize>,
+    max_cached_manifest_bytes: Option<usize>,
+    max_snapshot_nodes: Option<usize>,
+    max_snapshot_manifest_refs: Option<usize>,
+    max_manifest_chunk_refs: Option<usize>,
 }
 
 impl Default for ReadLimits {
@@ -46,6 +51,11 @@ impl Default for ReadLimits {
             max_kerchunk_expanded_bytes: DEFAULT_MAX_KERCHUNK_EXPANDED_BYTES,
             max_hierarchy_nodes: DEFAULT_MAX_HIERARCHY_NODES,
             max_hierarchy_metadata_bytes: DEFAULT_MAX_HIERARCHY_METADATA_BYTES,
+            max_parsed_metadata_bytes: None,
+            max_cached_manifest_bytes: None,
+            max_snapshot_nodes: None,
+            max_snapshot_manifest_refs: None,
+            max_manifest_chunk_refs: None,
         }
     }
 }
@@ -108,5 +118,35 @@ impl ReadLimits {
         /// Maximum cumulative metadata bytes read while walking an unconsolidated hierarchy
         /// (default 64 MiB).
         max_hierarchy_metadata_bytes, with_max_hierarchy_metadata_bytes, usize
+    }
+    limit! {
+        /// Optional cap on retained parsed metadata bytes across a store or hierarchy
+        /// (default `None`).
+        ///
+        /// When set, Icechunk enforces it across the parsed snapshot (including its hierarchy)
+        /// and live/cached manifests, Kerchunk enforces it across parsed references and inline
+        /// metadata, and [`ZarrHierarchy`](crate::ZarrHierarchy) enforces it across admitted
+        /// nodes.
+        max_parsed_metadata_bytes, with_max_parsed_metadata_bytes, Option<usize>
+    }
+    limit! {
+        /// Optional byte cap on parsed Icechunk manifests retained in the manifest cache, in
+        /// addition to [`Self::max_cached_manifests`] and [`Self::max_parsed_metadata_bytes`]
+        /// (default `None`).
+        max_cached_manifest_bytes, with_max_cached_manifest_bytes, Option<usize>
+    }
+    limit! {
+        /// Optional cap on the number of nodes in an Icechunk snapshot (default `None`).
+        max_snapshot_nodes, with_max_snapshot_nodes, Option<usize>
+    }
+    limit! {
+        /// Optional cap on total manifest references across all arrays in an Icechunk snapshot
+        /// (default `None`).
+        max_snapshot_manifest_refs, with_max_snapshot_manifest_refs, Option<usize>
+    }
+    limit! {
+        /// Optional cap on total chunk entries across all arrays in a single Icechunk manifest
+        /// (default `None`).
+        max_manifest_chunk_refs, with_max_manifest_chunk_refs, Option<usize>
     }
 }
