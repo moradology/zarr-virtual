@@ -1086,7 +1086,7 @@ fn parse_snapshot_bytes_with_limits(
                     let count = s_bytes.len() / 16;
                     budget.try_charge_mul(count, std::mem::size_of::<u64>())?;
                     let mut shape = Vec::with_capacity(count);
-                    for chunk in s_bytes.chunks_exact(16) {
+                    for chunk in s_bytes.as_chunks::<16>().0 {
                         shape.push(read_u64_le(chunk, 0)?);
                     }
                     shape
@@ -1115,16 +1115,19 @@ fn parse_snapshot_bytes_with_limits(
                 };
 
                 let mr_tabs = arr_tab.get_table_vec(2)?;
-                total_manifest_refs = total_manifest_refs
-                    .checked_add(mr_tabs.len())
-                    .ok_or_else(|| {
-                        Error::limit(
-                            "Icechunk snapshot manifest refs",
-                            u64::MAX,
-                            u64::try_from(limits.max_snapshot_manifest_refs().unwrap_or(usize::MAX))
+                total_manifest_refs =
+                    total_manifest_refs
+                        .checked_add(mr_tabs.len())
+                        .ok_or_else(|| {
+                            Error::limit(
+                                "Icechunk snapshot manifest refs",
+                                u64::MAX,
+                                u64::try_from(
+                                    limits.max_snapshot_manifest_refs().unwrap_or(usize::MAX),
+                                )
                                 .unwrap_or(u64::MAX),
-                        )
-                    })?;
+                            )
+                        })?;
                 if let Some(cap) = limits.max_snapshot_manifest_refs()
                     && total_manifest_refs > cap
                 {
@@ -1149,7 +1152,7 @@ fn parse_snapshot_bytes_with_limits(
                     budget.try_charge(SNAPSHOT_ID_LEN)?;
                     budget.try_charge_mul(ex_count, std::mem::size_of::<(u32, u32)>())?;
                     let mut extents = Vec::with_capacity(ex_count);
-                    for ex_bytes in ex_raw.chunks_exact(8) {
+                    for ex_bytes in ex_raw.as_chunks::<8>().0 {
                         extents.push((read_u32_le(ex_bytes, 0)?, read_u32_le(ex_bytes, 4)?));
                     }
                     manifests.push(ManifestRefEntry {
@@ -1174,9 +1177,7 @@ fn parse_snapshot_bytes_with_limits(
                 // Account for both the SnapshotNode's ArrayMeta and the hierarchy's cloned copy
                 // (minus the shape/dim_names already pre-charged once above).
                 let precharged_dims = meta.dimension_names.as_ref().map_or(Some(0usize), |d| {
-                    let vec_bytes = d
-                        .len()
-                        .checked_mul(std::mem::size_of::<Option<String>>())?;
+                    let vec_bytes = d.len().checked_mul(std::mem::size_of::<Option<String>>())?;
                     d.iter()
                         .flatten()
                         .try_fold(vec_bytes, |acc, s| acc.checked_add(s.len()))
@@ -3025,10 +3026,8 @@ impl<S: Store> IcechunkStore<S> {
                             .limit_exceeded()
                             .map(|(obs, _)| usize::try_from(obs).unwrap_or(usize::MAX));
                         {
-                            let mut cache = self
-                                .manifests
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut cache =
+                                self.manifests.lock().unwrap_or_else(|e| e.into_inner());
                             let target_cache = needed
                                 .map(|n| remaining_after_snap.saturating_sub(n))
                                 .unwrap_or(0);

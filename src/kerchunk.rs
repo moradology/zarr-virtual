@@ -188,9 +188,9 @@ impl<S: Store> KerchunkBuilder<S> {
     /// Parse the manifest `json`. Performs no I/O.
     pub fn parse(mut self, json: &[u8]) -> Result<KerchunkStore<S>, Error> {
         match self.target_resolver.take() {
-            Some(hook) => {
-                self.parse_inner(json, true, |manifest_uri, target| hook(manifest_uri, target))
-            }
+            Some(hook) => self.parse_inner(json, true, |manifest_uri, target| {
+                hook(manifest_uri, target)
+            }),
             None => self.parse_inner(json, false, resolve_target_uri),
         }
     }

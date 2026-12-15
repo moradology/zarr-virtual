@@ -5380,9 +5380,9 @@ fn snapshot_structural_and_parsed_metadata_limits_are_enforced() {
 
     // 4. Tight max_parsed_metadata_bytes fails before completing snapshot open.
     let err = open(
-        builder(&rec).version(snapshot_ref(&snap_id)).limits(
-            ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes / 2)),
-        ),
+        builder(&rec)
+            .version(snapshot_ref(&snap_id))
+            .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes / 2))),
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
@@ -5390,9 +5390,9 @@ fn snapshot_structural_and_parsed_metadata_limits_are_enforced() {
     // Exact budget succeeds.
     assert!(
         open(
-            builder(&rec).version(snapshot_ref(&snap_id)).limits(
-                ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes)),
-            ),
+            builder(&rec)
+                .version(snapshot_ref(&snap_id))
+                .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes)),),
         )
         .is_ok()
     );
@@ -5492,12 +5492,8 @@ fn alias_heavy_snapshot_and_manifest_respect_parsed_metadata_budget() {
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
     assert_eq!(err.limit_exceeded(), Some((128, 100)));
 
-    let err = parse_manifest_bytes_with_limits(
-        &man_raw,
-        &ReadLimits::default(),
-        Some(1024),
-    )
-    .unwrap_err();
+    let err =
+        parse_manifest_bytes_with_limits(&man_raw, &ReadLimits::default(), Some(1024)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
 }
 
@@ -5512,12 +5508,9 @@ fn shared_inline_backing_buffer_is_charged_once_and_small_slice_charges_full_buf
 
     // 100 chunks aliasing one 64 KiB inline buffer must charge the backing buffer ONCE (~64 KiB
     // + map entries), NOT 100 * 64 KiB = 6.4 MiB.
-    let parsed_shared = parse_manifest_bytes_with_limits(
-        &shared_man,
-        &ReadLimits::default(),
-        Some(256 * 1024),
-    )
-    .unwrap();
+    let parsed_shared =
+        parse_manifest_bytes_with_limits(&shared_man, &ReadLimits::default(), Some(256 * 1024))
+            .unwrap();
     assert!(
         parsed_shared.retained_bytes >= 64 * 1024,
         "must charge shared backing buffer at least once, got {}",
@@ -5529,12 +5522,9 @@ fn shared_inline_backing_buffer_is_charged_once_and_small_slice_charges_full_buf
         parsed_shared.retained_bytes
     );
     // A budget smaller than the backing buffer must fail.
-    let err = parse_manifest_bytes_with_limits(
-        &shared_man,
-        &ReadLimits::default(),
-        Some(32 * 1024),
-    )
-    .unwrap_err();
+    let err =
+        parse_manifest_bytes_with_limits(&shared_man, &ReadLimits::default(), Some(32 * 1024))
+            .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
 
     // A manifest containing one tiny 4-byte inline chunk alongside a large virtual-chunk padding
@@ -5617,7 +5607,14 @@ fn manifest_cache_byte_budget_eviction_and_accounting() {
     let m_big = [44u8; 12];
 
     let mk_man = |id: [u8; 12], coord: u32, payload_len: usize| {
-        build_test_manifest(id, node_id, &[TestChunk::Inline(vec![coord], vec![coord as u8; payload_len])])
+        build_test_manifest(
+            id,
+            node_id,
+            &[TestChunk::Inline(
+                vec![coord],
+                vec![coord as u8; payload_len],
+            )],
+        )
     };
     let man0 = mk_man(m0, 0, 8 * 1024);
     let man1 = mk_man(m1, 1, 8 * 1024);
@@ -5763,9 +5760,16 @@ fn fixture_v2_repo_manifests_containers_and_checksums_round_trip() {
     let (repo_ver, repo_fb) = unwrap_icechunk_file(&repo, FILE_TYPE_REPO, 1 << 20).unwrap();
     assert_eq!(repo_ver, 2);
     let repo_root = FbTable::root(&repo_fb).unwrap();
-    assert_eq!(repo_root.get_u8(0, 0).unwrap(), 2, "inner Repo.spec_version");
+    assert_eq!(
+        repo_root.get_u8(0, 0).unwrap(),
+        2,
+        "inner Repo.spec_version"
+    );
     assert!(repo_root.get_table_vec_opt(1).unwrap().is_some(), "tags");
-    assert!(repo_root.get_table_vec_opt(2).unwrap().is_some(), "branches");
+    assert!(
+        repo_root.get_table_vec_opt(2).unwrap().is_some(),
+        "branches"
+    );
     assert!(
         repo_root.get_table_vec_opt(3).unwrap().is_some(),
         "deleted_tags"
@@ -5775,13 +5779,11 @@ fn fixture_v2_repo_manifests_containers_and_checksums_round_trip() {
         repo_root.get_table_vec_opt(6).unwrap().is_some(),
         "latest_updates"
     );
-    let first_snap = repo_root
-        .get_table_vec(4)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    assert!(first_snap.get_str(3).unwrap().is_some(), "SnapshotInfo.message");
+    let first_snap = repo_root.get_table_vec(4).unwrap().next().unwrap().unwrap();
+    assert!(
+        first_snap.get_str(3).unwrap().is_some(),
+        "SnapshotInfo.message"
+    );
 
     let manifest = build_icechunk_manifest_versioned(
         2,
@@ -5803,12 +5805,7 @@ fn fixture_v2_repo_manifests_containers_and_checksums_round_trip() {
                     64,
                     IcechunkTestChecksum::LastModified(1_700_000_000),
                 ),
-                TestChunk::Virtual(
-                    vec![2],
-                    "https://denied.example/other/c.bin".into(),
-                    0,
-                    16,
-                ),
+                TestChunk::Virtual(vec![2], "https://denied.example/other/c.bin".into(), 0, 16),
             ],
         )],
         &IcechunkManifestExtras::default(),

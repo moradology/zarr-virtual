@@ -24,11 +24,7 @@ pub(crate) struct ParsedBudget {
 
 impl ParsedBudget {
     pub(crate) fn new(what: &'static str, cap: Option<usize>) -> Self {
-        Self {
-            what,
-            used: 0,
-            cap,
-        }
+        Self { what, used: 0, cap }
     }
 
     #[cfg(any(feature = "icechunk", feature = "kerchunk"))]
@@ -118,9 +114,7 @@ pub(crate) fn value_heap_bytes(root: &Value) -> Option<usize> {
             Value::Object(map) => {
                 let entry_fixed = size_of::<(String, Value)>().checked_add(BTREE_ENTRY_OVERHEAD)?;
                 for (k, v) in map {
-                    total = total
-                        .checked_add(entry_fixed)?
-                        .checked_add(k.capacity())?;
+                    total = total.checked_add(entry_fixed)?.checked_add(k.capacity())?;
                     stack.push(v);
                 }
             }
@@ -130,7 +124,9 @@ pub(crate) fn value_heap_bytes(root: &Value) -> Option<usize> {
 }
 
 /// Heap bytes owned by a `BTreeMap<String, Value>` (excluding the map struct itself).
-pub(crate) fn attr_map_heap_bytes(map: &std::collections::BTreeMap<String, Value>) -> Option<usize> {
+pub(crate) fn attr_map_heap_bytes(
+    map: &std::collections::BTreeMap<String, Value>,
+) -> Option<usize> {
     let entry_fixed = size_of::<(String, Value)>().checked_add(BTREE_ENTRY_OVERHEAD)?;
     let mut total = 0usize;
     for (k, v) in map {

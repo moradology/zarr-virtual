@@ -618,7 +618,10 @@ pub(crate) mod flex_test {
 
     impl Flex {
         fn u32(&mut self, v: usize) {
-            assert!(v <= u32::MAX as usize, "FlexBuffers fixture offset overflow");
+            assert!(
+                v <= u32::MAX as usize,
+                "FlexBuffers fixture offset overflow"
+            );
             self.buf.extend_from_slice(&(v as u32).to_le_bytes());
         }
 

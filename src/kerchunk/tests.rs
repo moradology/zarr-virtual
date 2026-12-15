@@ -877,11 +877,11 @@ fn kerchunk_target_resolver_hook_preserves_relative_provenance_and_signed_query(
     let loc4 = run(store.resolve("a/4")).unwrap().unwrap();
 
     match (&loc0, &loc1) {
-        (
-            ChunkLocation::External { uri: u0, .. },
-            ChunkLocation::External { uri: u1, .. },
-        ) => {
-            assert_eq!(&**u0, "https://cdn.example/data/tiles/chunk0.bin?sig=abc&exp=999");
+        (ChunkLocation::External { uri: u0, .. }, ChunkLocation::External { uri: u1, .. }) => {
+            assert_eq!(
+                &**u0,
+                "https://cdn.example/data/tiles/chunk0.bin?sig=abc&exp=999"
+            );
             assert!(Arc::ptr_eq(u0, u1));
         }
         other => panic!("unexpected locations: {other:?}"),
@@ -997,10 +997,7 @@ fn kerchunk_retained_metadata_bytes_and_budget_enforcement() {
 
     // Lazily synthesizing `.zmetadata` is reflected in retained_metadata_bytes().
     let zmeta = get(&store, ".zmetadata").unwrap().unwrap();
-    assert_eq!(
-        store.retained_metadata_bytes(),
-        before_synth + zmeta.len()
-    );
+    assert_eq!(store.retained_metadata_bytes(), before_synth + zmeta.len());
 
     // A tight parsed-metadata budget rejects the manifest during parse.
     let err = KerchunkStore::builder(MemoryStore::new())
