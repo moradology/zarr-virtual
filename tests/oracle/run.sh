@@ -11,7 +11,8 @@ if [[ -e "$out/kerchunk" || -e "$out/icechunk" ]]; then
   echo "error: refusing to overwrite existing $out/kerchunk or $out/icechunk" >&2
   exit 1
 fi
-mkdir -p "$out"
+mkdir -p -- "$out"
+out="$(CDPATH= cd -- "$out" && pwd -P)"
 
 # Reference pins. Bump deliberately; the oracle is only meaningful against known versions.
 FSSPEC=2026.9.0
