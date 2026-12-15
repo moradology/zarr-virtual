@@ -101,7 +101,8 @@ impl<S> std::fmt::Debug for KerchunkStore<S> {
     }
 }
 
-type TargetResolverFn = Box<dyn Fn(&str, &str) -> Result<String, Error> + Send + Sync>;
+type TargetResolverFn =
+    std::panic::AssertUnwindSafe<Box<dyn Fn(&str, &str) -> Result<String, Error> + Send + Sync>>;
 
 /// Configures and parses a [`KerchunkStore`]; see [`KerchunkStore::builder`].
 pub struct KerchunkBuilder<S> {
@@ -181,7 +182,7 @@ impl<S: Store> KerchunkBuilder<S> {
     where
         F: Fn(&str, &str) -> Result<String, Error> + Send + Sync + 'static,
     {
-        self.target_resolver = Some(Box::new(resolver));
+        self.target_resolver = Some(std::panic::AssertUnwindSafe(Box::new(resolver)));
         self
     }
 
