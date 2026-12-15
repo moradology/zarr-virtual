@@ -5156,3 +5156,37 @@ fn coordinate_batches_match_single_resolutions() {
     check::<3>();
     check::<4>();
 }
+
+#[test]
+fn float64_fill_roundtrip() {
+    use crate::testutil::{assert_fill_bits, float64_fills};
+
+    let id = [1; 12];
+    for fill in float64_fills() {
+        let snapshot = build_test_snapshot(
+            id,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: [1; 8],
+                path: "/a".into(),
+                zarr_json: serde_json::to_vec(&serde_json::json!({
+                    "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": fill
+                }))
+                .unwrap(),
+                shape: vec![(1, 1)],
+                dim_names: vec!["x".into()],
+                manifests: vec![],
+            }],
+        );
+        let mut backing = MemoryStore::new();
+        backing.insert(format!("snapshots/{}", encode_crockford(&id)), snapshot);
+        let store =
+            open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&id))).unwrap();
+        assert_fill_bits(store.hierarchy().array("a").unwrap(), fill);
+        let bytes = get(&store, "a/zarr.json").unwrap().unwrap();
+        assert_fill_bits(&ArrayMeta::from_v3(&bytes).unwrap(), fill);
+    }
+}

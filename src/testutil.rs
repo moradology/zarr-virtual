@@ -187,3 +187,34 @@ pub(crate) fn get_many(
 pub(crate) fn br(offset: u64, len: u64) -> ByteRange {
     ByteRange::new(offset, len).unwrap()
 }
+
+/// Start with the exact little-endian bytes from #89, then sweep adjacent
+/// representable values across the exponent range, including both signs.
+#[cfg(any(feature = "icechunk", feature = "kerchunk"))]
+pub(crate) fn float64_fills() -> impl Iterator<Item = f64> {
+    let reported = f64::from_bits(0xbfed_16b9_4464_ddc3);
+    assert_eq!(reported, -0.9090238891430363);
+    [
+        reported,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        1e-150,
+        1.0,
+        1e150,
+        f64::MAX,
+    ]
+    .into_iter()
+    .flat_map(|x| [x, x.next_down(), x.next_up()])
+    .filter(|x| x.is_finite())
+    .flat_map(|x| [x, -x])
+}
+
+#[cfg(any(feature = "icechunk", feature = "kerchunk"))]
+pub(crate) fn assert_fill_bits(meta: &crate::ArrayMeta, expected: f64) {
+    let actual = meta.fill_value.as_ref().unwrap().as_f64().unwrap();
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{expected:?} became {actual:?}"
+    );
+}
