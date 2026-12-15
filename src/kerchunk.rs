@@ -101,7 +101,7 @@ impl<S> std::fmt::Debug for KerchunkStore<S> {
     }
 }
 
-type TargetResolverFn = Box<dyn FnMut(&str, &str) -> Result<String, Error> + Send>;
+type TargetResolverFn = Box<dyn Fn(&str, &str) -> Result<String, Error> + Send + Sync>;
 
 /// Configures and parses a [`KerchunkStore`]; see [`KerchunkStore::builder`].
 pub struct KerchunkBuilder<S> {
@@ -179,7 +179,7 @@ impl<S: Store> KerchunkBuilder<S> {
     #[must_use]
     pub fn target_resolver<F>(mut self, resolver: F) -> Self
     where
-        F: FnMut(&str, &str) -> Result<String, Error> + Send + 'static,
+        F: Fn(&str, &str) -> Result<String, Error> + Send + Sync + 'static,
     {
         self.target_resolver = Some(Box::new(resolver));
         self
@@ -188,10 +188,10 @@ impl<S: Store> KerchunkBuilder<S> {
     /// Parse the manifest `json`. Performs no I/O.
     pub fn parse(mut self, json: &[u8]) -> Result<KerchunkStore<S>, Error> {
         match self.target_resolver.take() {
-            Some(mut hook) => self.parse_inner(json, |manifest_uri, target| {
-                hook(manifest_uri, target)
-            }),
-            None => self.parse_inner(json, resolve_target_uri),
+            Some(hook) => {
+                self.parse_inner(json, true, |manifest_uri, target| hook(manifest_uri, target))
+            }
+            None => self.parse_inner(json, false, resolve_target_uri),
         }
     }
 
@@ -199,7 +199,7 @@ impl<S: Store> KerchunkBuilder<S> {
     /// `{{template}}` expansion and before target interning.
     ///
     /// Unlike [`Self::target_resolver`], `resolver` may borrow local state without requiring
-    /// `'static` or `Send`.
+    /// `'static`, `Send`, or `Sync`.
     pub fn parse_with_target_resolver<F>(
         mut self,
         json: &[u8],
@@ -209,10 +209,15 @@ impl<S: Store> KerchunkBuilder<S> {
         F: FnMut(&str, &str) -> Result<String, Error>,
     {
         self.target_resolver = None;
-        self.parse_inner(json, resolver)
+        self.parse_inner(json, true, resolver)
     }
 
-    fn parse_inner<F>(self, json: &[u8], mut resolve_target: F) -> Result<KerchunkStore<S>, Error>
+    fn parse_inner<F>(
+        self,
+        json: &[u8],
+        custom_resolver: bool,
+        mut resolve_target: F,
+    ) -> Result<KerchunkStore<S>, Error>
     where
         F: FnMut(&str, &str) -> Result<String, Error>,
     {
@@ -360,6 +365,7 @@ impl<S: Store> KerchunkBuilder<S> {
                 &mut budget,
                 &mut parsed_budget,
                 &non_finite,
+                custom_resolver,
                 &mut resolve_target,
             )?;
 
@@ -527,52 +533,84 @@ impl<S: Store> KerchunkStore<S> {
     }
 
     /// `.zmetadata` synthesized from inline v2 documents (lazily computed once and cached).
-    fn synthesize_v2_consolidated(&self) -> Option<Bytes> {
+    fn synthesize_v2_consolidated(&self) -> Result<Option<Bytes>, Error> {
         let MetaMode::InlineV2 {
             entries,
             consolidated,
         } = &self.meta
         else {
-            return None;
+            return Ok(None);
         };
         if entries.is_empty() {
-            return None;
+            return Ok(None);
         }
+        if let Some(cached) = consolidated.get() {
+            return Ok(Some(cached.clone()));
+        }
+        // Each document is spliced in as its original text (validated when the manifest was
+        // parsed), so what a reader finds in `.zmetadata` is what the individual key serves:
+        // bare `NaN` / `Infinity` stay numbers and big integers keep every digit.
+        let raw: BTreeMap<&str, &Bytes> = entries
+            .iter()
+            .filter_map(|(k, _)| match self.refs.get(k) {
+                Some(ChunkLocation::Inline(bytes)) => Some((k.as_str(), bytes)),
+                _ => None,
+            })
+            .collect();
+        const PREFIX: &[u8] = br#"{"metadata":{"#;
+        const SUFFIX: &[u8] = br#"},"zarr_consolidated_format":1}"#;
+        let encoded_entries: Vec<(String, &Bytes)> = raw
+            .into_iter()
+            .map(|(k, bytes)| (Value::from(k).to_string(), bytes))
+            .collect();
+        let mut total_len = PREFIX.len().checked_add(SUFFIX.len());
+        for (i, (enc_k, bytes)) in encoded_entries.iter().enumerate() {
+            total_len = total_len
+                .and_then(|n| n.checked_add(usize::from(i > 0)))
+                .and_then(|n| n.checked_add(enc_k.len()))
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_add(bytes.len()));
+        }
+        if let Some(cap) = self.limits.max_parsed_metadata_bytes() {
+            let next = total_len.and_then(|len| self.retained_base_bytes.checked_add(len));
+            if next.is_none_or(|n| n > cap) {
+                return Err(Error::limit(
+                    "parsed Kerchunk metadata bytes",
+                    u64::try_from(next.unwrap_or(usize::MAX)).unwrap_or(u64::MAX),
+                    u64::try_from(cap).unwrap_or(u64::MAX),
+                )
+                .with_key(".zmetadata"));
+            }
+        }
+        let capacity = total_len.unwrap_or(0);
         let bytes = consolidated.get_or_init(|| {
-            // Each document is spliced in as its original text (validated when the manifest was
-            // parsed), so what a reader finds in `.zmetadata` is what the individual key serves:
-            // bare `NaN` / `Infinity` stay numbers and big integers keep every digit.
-            let raw: BTreeMap<&str, &Bytes> = entries
-                .iter()
-                .filter_map(|(k, _)| match self.refs.get(k) {
-                    Some(ChunkLocation::Inline(bytes)) => Some((k.as_str(), bytes)),
-                    _ => None,
-                })
-                .collect();
-            let mut doc = Vec::from(&br#"{"metadata":{"#[..]);
-            for (i, (k, bytes)) in raw.into_iter().enumerate() {
+            let mut doc = Vec::with_capacity(capacity);
+            doc.extend_from_slice(PREFIX);
+            for (i, (enc_k, bytes)) in encoded_entries.iter().enumerate() {
                 if i > 0 {
                     doc.push(b',');
                 }
-                doc.extend_from_slice(Value::from(k).to_string().as_bytes());
+                doc.extend_from_slice(enc_k.as_bytes());
                 doc.push(b':');
                 doc.extend_from_slice(bytes);
             }
-            doc.extend_from_slice(br#"},"zarr_consolidated_format":1}"#);
+            doc.extend_from_slice(SUFFIX);
             Bytes::from(doc)
         });
-        Some(bytes.clone())
+        Ok(Some(bytes.clone()))
     }
 
-    fn lookup(&self, key: &str) -> Option<ChunkLocation> {
+    fn lookup(&self, key: &str) -> Result<Option<ChunkLocation>, Error> {
         let trimmed = key.trim_start_matches('/');
         if let Some(loc) = self.refs.get(trimmed) {
-            return Some(loc.clone());
+            return Ok(Some(loc.clone()));
         }
         if trimmed == ".zmetadata" {
-            return self.synthesize_v2_consolidated().map(ChunkLocation::Inline);
+            return self
+                .synthesize_v2_consolidated()
+                .map(|opt| opt.map(ChunkLocation::Inline));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -633,15 +671,15 @@ impl<S: Store> ChunkResolver for KerchunkStore<S> {
         &'a self,
         key: &'a str,
     ) -> impl Future<Output = Result<Option<ChunkLocation>, Error>> + MaybeSend {
-        future::ready(Ok(self.lookup(key)))
+        future::ready(self.lookup(key))
     }
 
     fn resolve_many<'a>(
         &'a self,
         keys: &'a [&'a str],
     ) -> impl Future<Output = Result<Vec<Option<ChunkLocation>>, Error>> + MaybeSend {
-        let locs = keys.iter().map(|k| self.lookup(k)).collect();
-        future::ready(Ok(locs))
+        let locs: Result<Vec<_>, _> = keys.iter().map(|k| self.lookup(k)).collect();
+        future::ready(locs)
     }
 }
 
@@ -769,6 +807,7 @@ fn parse_ref_entry<F>(
     budget: &mut ExpansionBudget,
     parsed_budget: &mut ParsedBudget,
     non_finite: &crate::json_lenient::NonFinite,
+    custom_resolver: bool,
     resolve_target: &mut F,
 ) -> Result<ChunkLocation, Error>
 where
@@ -800,7 +839,7 @@ where
                 let resolved = resolve_and_check_target(
                     manifest_uri,
                     &expanded,
-                    budget.per_target,
+                    custom_resolver.then_some(budget.per_target),
                     resolve_target,
                 )?;
                 Ok(ChunkLocation::External {
@@ -831,7 +870,7 @@ where
                 let resolved = resolve_and_check_target(
                     manifest_uri,
                     &expanded,
-                    budget.per_target,
+                    custom_resolver.then_some(budget.per_target),
                     resolve_target,
                 )?;
                 Ok(ChunkLocation::External {
@@ -858,7 +897,7 @@ where
 fn resolve_and_check_target<F>(
     manifest_uri: &str,
     expanded: &str,
-    per_target_cap: usize,
+    resolved_cap: Option<usize>,
     resolve_target: &mut F,
 ) -> Result<String, Error>
 where
@@ -870,11 +909,13 @@ where
             "empty external target URI in Kerchunk reference",
         ));
     }
-    if resolved.len() > per_target_cap {
+    if let Some(cap) = resolved_cap
+        && resolved.len() > cap
+    {
         return Err(Error::limit(
             "Kerchunk target URI bytes",
             resolved.len() as u64,
-            per_target_cap as u64,
+            cap as u64,
         ));
     }
     Ok(resolved)

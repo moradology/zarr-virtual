@@ -659,7 +659,14 @@ async fn walk_group<S: Store + ?Sized>(
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
-            unlistable.insert(normalize_path(&dir).to_string());
+            let path = normalize_path(&dir).to_string();
+            if !unlistable.contains(&path) {
+                let entry = std::mem::size_of::<String>()
+                    .checked_add(BTREE_ENTRY_OVERHEAD)
+                    .and_then(|n| n.checked_add(path.capacity()));
+                acc.parsed_budget.try_charge_opt(entry)?;
+                unlistable.insert(path);
+            }
             continue;
         };
         for child in children {

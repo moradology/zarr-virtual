@@ -941,6 +941,25 @@ fn kerchunk_target_resolver_hook_preserves_relative_provenance_and_signed_query(
         .parse(&manifest)
         .unwrap_err();
     assert_eq!(big_err.kind(), ErrorKind::LimitExceeded);
+
+    // KerchunkBuilder<S> preserves Send + Sync when S: Send + Sync.
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<KerchunkBuilder<MemoryStore>>();
+
+    // Without a custom target_resolver, a short relative target against a long manifest_uri
+    // still obeys the pre-resolution per-target cap (preserving existing behavior).
+    let long_base = format!("https://cdn.example/{}/refs.json", "d".repeat(128));
+    let rel_manifest = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "refs": { "a/0": ["c.bin", 0, 4] }
+    }))
+    .unwrap();
+    let rel_store = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri(&long_base)
+        .limits(ReadLimits::default().with_max_kerchunk_target_uri_bytes(16))
+        .parse(&rel_manifest)
+        .unwrap();
+    assert_eq!(rel_store.ref_count(), 1);
 }
 
 #[test]
@@ -991,12 +1010,19 @@ fn kerchunk_retained_metadata_bytes_and_budget_enforcement() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
 
-    // Exact budget succeeds.
-    assert!(
-        KerchunkStore::builder(MemoryStore::new())
-            .manifest_uri("https://cdn.example/refs.json")
-            .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(before_synth)))
-            .parse(&manifest)
-            .is_ok()
+    // Exact budget succeeds, and lazy `.zmetadata` synthesis fails cleanly when it would push
+    // retained_metadata_bytes() past max_parsed_metadata_bytes.
+    let tight_store = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri("https://cdn.example/refs.json")
+        .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(before_synth)))
+        .parse(&manifest)
+        .unwrap();
+    let err = get(&tight_store, ".zmetadata").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    assert_eq!(err.key(), Some(".zmetadata"));
+    assert_eq!(
+        tight_store.retained_metadata_bytes(),
+        before_synth,
+        "failed .zmetadata synthesis must not cache or increase retained bytes"
     );
 }

@@ -5582,6 +5582,29 @@ fn shared_inline_backing_buffer_is_charged_once_and_small_slice_charges_full_buf
         parsed_no_inline.retained_bytes,
         parsed_tiny.retained_bytes
     );
+
+    // An empty inline chunk (`Bytes::new()`) does not retain the decoded FlatBuffer either.
+    let empty_inline = build_test_manifest(
+        [33u8; 12],
+        node_id,
+        &[
+            TestChunk::Inline(vec![0], Vec::new()),
+            TestChunk::Virtual(
+                vec![1],
+                format!("https://cdn.example/{}", "x".repeat(48 * 1024)),
+                0,
+                4,
+            ),
+        ],
+    );
+    let parsed_empty_inline =
+        parse_manifest_bytes_with_limits(&empty_inline, &ReadLimits::default(), None).unwrap();
+    assert!(
+        parsed_empty_inline.retained_bytes < parsed_tiny.retained_bytes - 32 * 1024,
+        "empty inline chunk must not charge decoded buffer: empty_inline={} tiny={}",
+        parsed_empty_inline.retained_bytes,
+        parsed_tiny.retained_bytes
+    );
 }
 
 #[test]
@@ -5699,19 +5722,28 @@ fn manifest_cache_byte_budget_eviction_and_accounting() {
     assert_eq!(store.cached_manifest_bytes(), 0);
     assert_eq!(store.retained_metadata_bytes(), snap_bytes);
 
-    // Combined max_parsed_metadata_bytes rejects loading m_big when snapshot + m_big > cap.
-    let total_cap = snap_bytes + 24 * 1024;
+    // Combined max_parsed_metadata_bytes bounds snapshot + cached manifests + live manifest:
+    // loading m0, m1, m2 in sequence evicts older manifests as needed and never exceeds total_cap,
+    // while m_big alone exceeds remaining budget and fails with LimitExceeded.
+    let total_cap = snap_bytes + 14 * 1024;
     let bounded_store = open(
         builder(&rec).version(snapshot_ref(&snap_id)).limits(
             ReadLimits::default()
+                .with_max_cached_manifests(16)
                 .with_max_parsed_metadata_bytes(Some(total_cap)),
         ),
     )
     .unwrap();
     assert!(get(&bounded_store, "a/c/0").unwrap().is_some());
     assert!(bounded_store.retained_metadata_bytes() <= total_cap);
+    assert_eq!(bounded_store.cached_manifest_count(), 1);
+    // Loading m1 must evict m0 to stay within total_cap.
+    assert!(get(&bounded_store, "a/c/1").unwrap().is_some());
+    assert!(bounded_store.retained_metadata_bytes() <= total_cap);
+    assert_eq!(bounded_store.cached_manifest_count(), 1);
     let err = get(&bounded_store, "a/c/3").unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    assert!(bounded_store.retained_metadata_bytes() <= total_cap);
 }
 
 #[test]
@@ -5727,9 +5759,29 @@ fn fixture_v2_repo_manifests_containers_and_checksums_round_trip() {
         tags: &[("release-1", 1)],
         virtual_chunk_containers: Some(&["https://allowed.example/data/"]),
     });
-    // Verify genuine spec_version == 2 envelope.
-    let (repo_ver, _) = unwrap_icechunk_file(&repo, FILE_TYPE_REPO, 1 << 20).unwrap();
+    // Verify genuine spec_version == 2 envelope AND spec-conformant inner Repo fields.
+    let (repo_ver, repo_fb) = unwrap_icechunk_file(&repo, FILE_TYPE_REPO, 1 << 20).unwrap();
     assert_eq!(repo_ver, 2);
+    let repo_root = FbTable::root(&repo_fb).unwrap();
+    assert_eq!(repo_root.get_u8(0, 0).unwrap(), 2, "inner Repo.spec_version");
+    assert!(repo_root.get_table_vec_opt(1).unwrap().is_some(), "tags");
+    assert!(repo_root.get_table_vec_opt(2).unwrap().is_some(), "branches");
+    assert!(
+        repo_root.get_table_vec_opt(3).unwrap().is_some(),
+        "deleted_tags"
+    );
+    assert!(repo_root.get_table(5).unwrap().is_some(), "status");
+    assert!(
+        repo_root.get_table_vec_opt(6).unwrap().is_some(),
+        "latest_updates"
+    );
+    let first_snap = repo_root
+        .get_table_vec(4)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(first_snap.get_str(3).unwrap().is_some(), "SnapshotInfo.message");
 
     let manifest = build_icechunk_manifest_versioned(
         2,

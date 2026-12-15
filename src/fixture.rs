@@ -635,6 +635,24 @@ pub struct IcechunkRepoV2Spec<'a> {
     pub virtual_chunk_containers: Option<&'a [&'a str]>,
 }
 
+fn store_kind_for_prefix(prefix: &str) -> &'static str {
+    let lower = prefix.to_ascii_lowercase();
+    if lower.starts_with("s3://") {
+        "s3"
+    } else if lower.starts_with("gs://") {
+        "gcs"
+    } else if lower.starts_with("az://")
+        || lower.starts_with("abfs://")
+        || lower.starts_with("abfss://")
+    {
+        "azure"
+    } else if lower.starts_with("file://") {
+        "local_filesystem"
+    } else {
+        "http"
+    }
+}
+
 fn encode_v2_vcc_flexbuffer(prefixes: &[&str]) -> Vec<u8> {
     use crate::flatbuffers::flex_test::{Flex, MAP, STRING};
 
@@ -644,9 +662,24 @@ fn encode_v2_vcc_flexbuffer(prefixes: &[&str]) -> Vec<u8> {
     sorted.dedup();
     let mut container_entries = Vec::with_capacity(sorted.len());
     for prefix in sorted {
+        // Spec-conformant VirtualChunkContainer map with sorted keys:
+        // `name`, `store`, `url_prefix`.
+        let name_k = flex.key("name");
+        let name_v = flex.string(prefix);
+
+        let kind_k = flex.key(store_kind_for_prefix(prefix));
+        let kind_cfg = flex.map(&[]);
+        let store_map = flex.map(&[(kind_k, MAP, kind_cfg)]);
+        let store_k = flex.key("store");
+
         let up_k = flex.key("url_prefix");
         let up_v = flex.string(prefix);
-        let container_map = flex.map(&[(up_k, STRING, up_v)]);
+
+        let container_map = flex.map(&[
+            (name_k, STRING, name_v),
+            (store_k, MAP, store_map),
+            (up_k, STRING, up_v),
+        ]);
         let k = flex.key(prefix);
         container_entries.push((k, MAP, container_map));
     }
@@ -666,14 +699,27 @@ pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> V
     })
 }
 
-/// Build a genuinely versioned Icechunk spec-v2 `repo` metadata file with optional tags and
-/// embedded `virtual_chunk_containers` FlexBuffers config (slot 9).
+/// Build a genuinely versioned, spec-conformant Icechunk spec-v2 `repo` metadata file with
+/// optional tags and embedded `virtual_chunk_containers` FlexBuffers config (slot 9).
 pub fn build_icechunk_repo_v2_with(spec: &IcechunkRepoV2Spec<'_>) -> Vec<u8> {
     let mut fb = FbBuilder::new();
     let snap_tabs: Vec<usize> = spec
         .snaps
         .iter()
-        .map(|sid| fb.push_table(1, &[(0, FbField::Inline(sid))]))
+        .enumerate()
+        .map(|(i, sid)| {
+            let msg = fb.push_str(&format!("snapshot-{i}"));
+            let parent_off = (-1i32).to_le_bytes();
+            fb.push_table(
+                4,
+                &[
+                    (0, FbField::Inline(sid)),
+                    (1, FbField::Inline(&parent_off)),
+                    (2, FbField::U64(0)),
+                    (3, FbField::Offset(msg)),
+                ],
+            )
+        })
         .collect();
     let snap_vec = fb.push_offset_vec(&snap_tabs);
     let push_refs = |fb: &mut FbBuilder, refs: &[(&str, u32)]| -> usize {
@@ -692,26 +738,30 @@ pub fn build_icechunk_repo_v2_with(spec: &IcechunkRepoV2Spec<'_>) -> Vec<u8> {
             .collect();
         fb.push_offset_vec(&tabs)
     };
+    // Required vectors in Icechunk v2 `Repo`: tags (slot 1), branches (slot 2),
+    // deleted_tags (slot 3), snapshots (slot 4), status (slot 5), latest_updates (slot 6).
+    let tag_vec = push_refs(&mut fb, spec.tags);
     let branch_vec = push_refs(&mut fb, spec.branches);
-    let tag_vec = if spec.tags.is_empty() {
-        None
-    } else {
-        Some(push_refs(&mut fb, spec.tags))
-    };
+    let deleted_tags_vec = fb.push_offset_vec(&[]);
+    let status_tab = fb.push_table(2, &[(0, FbField::U8(0)), (1, FbField::U64(0))]);
+    let latest_updates_vec = fb.push_offset_vec(&[]);
     let config_off = spec.virtual_chunk_containers.map(|prefixes| {
         let blob = encode_v2_vcc_flexbuffer(prefixes);
         fb.push_bytes(&blob)
     });
-    let mut fields = Vec::new();
-    if let Some(tv) = tag_vec {
-        fields.push((1, FbField::Offset(tv)));
-    }
-    fields.push((2, FbField::Offset(branch_vec)));
-    fields.push((4, FbField::Offset(snap_vec)));
+    let mut fields = vec![
+        (0, FbField::U8(2)), // inner Repo.spec_version = 2
+        (1, FbField::Offset(tag_vec)),
+        (2, FbField::Offset(branch_vec)),
+        (3, FbField::Offset(deleted_tags_vec)),
+        (4, FbField::Offset(snap_vec)),
+        (5, FbField::Offset(status_tab)),
+        (6, FbField::Offset(latest_updates_vec)),
+    ];
     if let Some(cfg) = config_off {
         fields.push((9, FbField::Offset(cfg)));
     }
-    let slots = if config_off.is_some() { 10 } else { 5 };
+    let slots = if config_off.is_some() { 10 } else { 7 };
     let root = fb.push_table(slots, &fields);
     wrap_icechunk_binary_versioned(2, FILE_TYPE_REPO, true, &fb.finish(root))
 }

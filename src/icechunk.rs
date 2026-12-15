@@ -1173,19 +1173,21 @@ fn parse_snapshot_bytes_with_limits(
                 budget.try_charge_opt(node_fixed)?;
                 // Account for both the SnapshotNode's ArrayMeta and the hierarchy's cloned copy
                 // (minus the shape/dim_names already pre-charged once above).
+                let precharged_dims = meta.dimension_names.as_ref().map_or(Some(0usize), |d| {
+                    let vec_bytes = d
+                        .len()
+                        .checked_mul(std::mem::size_of::<Option<String>>())?;
+                    d.iter()
+                        .flatten()
+                        .try_fold(vec_bytes, |acc, s| acc.checked_add(s.len()))
+                });
                 let precharged = shape
                     .len()
-                    .saturating_mul(std::mem::size_of::<u64>())
-                    .saturating_add(
-                        meta.dimension_names.as_ref().map_or(0, |d| {
-                            d.len()
-                                .saturating_mul(std::mem::size_of::<Option<String>>())
-                                .saturating_add(d.iter().flatten().map(String::len).sum::<usize>())
-                        }),
-                    );
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .and_then(|s| precharged_dims.and_then(|d| s.checked_add(d)));
                 let both_meta = meta_heap
                     .and_then(|h| h.checked_mul(2))
-                    .map(|h| h.saturating_sub(precharged));
+                    .and_then(|h| precharged.map(|p| h.saturating_sub(p)));
                 budget.try_charge_opt(both_meta)?;
                 SnapshotNode {
                     zarr_json,
@@ -1577,11 +1579,15 @@ fn parse_manifest_bytes_with_limits(
                 )));
             }
             let payload = if let Some(inline) = inline {
-                if !inline_backing_charged {
-                    budget.try_charge(decoded_backing_bytes)?;
-                    inline_backing_charged = true;
+                if inline.is_empty() {
+                    DecodedChunkRef::Inline(Bytes::new())
+                } else {
+                    if !inline_backing_charged {
+                        budget.try_charge(decoded_backing_bytes)?;
+                        inline_backing_charged = true;
+                    }
+                    DecodedChunkRef::Inline(decoded.slice_ref(inline))
                 }
-                DecodedChunkRef::Inline(decoded.slice_ref(inline))
             } else if let Some(cid) = native {
                 let key = match native_intern.get(&cid) {
                     Some(k) => Arc::clone(k),
@@ -1603,7 +1609,9 @@ fn parse_manifest_bytes_with_limits(
                     match virtual_intern.get(loc) {
                         Some(u) => (Arc::clone(u), false),
                         None => {
-                            budget.try_charge_opt(arc_str_bytes(loc))?;
+                            if !needs_file_decoding(loc) {
+                                budget.try_charge_opt(arc_str_bytes(loc))?;
+                            }
                             let u: Arc<str> = Arc::from(loc);
                             virtual_intern.insert(loc, Arc::clone(&u));
                             (u, true)
@@ -1615,13 +1623,14 @@ fn parse_manifest_bytes_with_limits(
                         None => location_decoder.insert(new_location_decoder(&root, max_bytes)?),
                     };
                     let (loc, is_new) = decoder.decode_tracked(compressed)?;
-                    if is_new {
+                    if is_new && !needs_file_decoding(&loc) {
                         budget.try_charge_opt(arc_str_bytes(&loc))?;
                     }
                     (loc, is_new)
                 } else {
                     return Err(fb_err(format!("ChunkRef at {coords:?} has no payload")));
                 };
+                let _ = newly_interned;
                 let location = if needs_file_decoding(&location) {
                     if let Some(existing) = file_locations.get(&location) {
                         existing.clone()
@@ -1632,13 +1641,12 @@ fn parse_manifest_bytes_with_limits(
                                 Cow::Owned(s) => Arc::<str>::from(s),
                             })
                             .map_err(Arc::new);
-                        // Charge any newly allocated decoded string or error once.
+                        // Charge only the final retained string or error once per distinct
+                        // percent-encoded file location (the raw string is dropped after parse).
                         match &decoded_loc {
-                            Ok(u) if !Arc::ptr_eq(u, &location) => {
+                            Ok(u) => {
                                 budget.try_charge_opt(arc_str_bytes(u))?;
                             }
-                            Ok(_) if !newly_interned => {}
-                            Ok(_) => {}
                             Err(e) => {
                                 let err_bytes = std::mem::size_of::<Error>()
                                     .checked_add(e.message().len())
@@ -3002,12 +3010,57 @@ impl<S: Store> IcechunkStore<S> {
         let raw = get_bounded(&self.backing, &mkey, max_raw_object_bytes(max))
             .await?
             .ok_or_else(|| Error::not_found(&mkey))?;
-        let manifest_budget = self
-            .limits
-            .max_parsed_metadata_bytes()
-            .map(|cap| cap.saturating_sub(self.snapshot_retained_bytes));
-        let parsed = parse_manifest_bytes_with_limits(&raw, &self.limits, manifest_budget)
-            .map_err(|e| e.or_key(&mkey))?;
+        let parsed = match self.limits.max_parsed_metadata_bytes() {
+            None => parse_manifest_bytes_with_limits(&raw, &self.limits, None),
+            Some(total_cap) => {
+                let remaining_after_snap = total_cap.saturating_sub(self.snapshot_retained_bytes);
+                let cached = self.cached_manifest_bytes();
+                let headroom = remaining_after_snap.saturating_sub(cached);
+                match parse_manifest_bytes_with_limits(&raw, &self.limits, Some(headroom)) {
+                    Ok(parsed) => Ok(parsed),
+                    Err(e) if e.kind() == ErrorKind::LimitExceeded && cached > 0 => {
+                        // Evict cached manifests FIFO to reclaim headroom within
+                        // `max_parsed_metadata_bytes` before retrying once.
+                        let needed = e
+                            .limit_exceeded()
+                            .map(|(obs, _)| usize::try_from(obs).unwrap_or(usize::MAX));
+                        {
+                            let mut cache = self
+                                .manifests
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let target_cache = needed
+                                .map(|n| remaining_after_snap.saturating_sub(n))
+                                .unwrap_or(0);
+                            while cache.retained_bytes() > target_cache && cache.evict_oldest() {}
+                        }
+                        let new_headroom =
+                            remaining_after_snap.saturating_sub(self.cached_manifest_bytes());
+                        match parse_manifest_bytes_with_limits(
+                            &raw,
+                            &self.limits,
+                            Some(new_headroom),
+                        ) {
+                            Ok(parsed) => Ok(parsed),
+                            Err(e2)
+                                if e2.kind() == ErrorKind::LimitExceeded
+                                    && self.cached_manifest_bytes() > 0 =>
+                            {
+                                self.clear_manifest_cache();
+                                parse_manifest_bytes_with_limits(
+                                    &raw,
+                                    &self.limits,
+                                    Some(remaining_after_snap),
+                                )
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                }
+            }
+        }
+        .map_err(|e| e.or_key(&mkey))?;
         if parsed.manifest_id != manifest_id {
             return Err(fb_err(format!(
                 "expected manifest {manifest_id}, found {}",
