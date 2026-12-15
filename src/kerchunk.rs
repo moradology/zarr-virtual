@@ -23,9 +23,9 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
-use crate::hierarchy::{ZarrHierarchy, unsupported_version};
+use crate::hierarchy::{ArrayRef, ZarrHierarchy, unsupported_version};
 use crate::limits::ReadLimits;
-use crate::meta::ZarrVersion;
+use crate::meta::{ChunkKeyEncoding, ZarrVersion};
 use crate::policy::{AuthorizedUri, EndpointPolicy};
 use crate::read::{
     ReadCtx, VirtualParts, get_external_ranges_via, get_external_via, get_many_via, get_ranges_via,
@@ -321,6 +321,35 @@ impl<S: Store> KerchunkBuilder<S> {
 }
 
 impl<S: Store> KerchunkStore<S> {
+    /// Index one array's canonical chunk keys for repeated coordinate batches.
+    ///
+    /// Pass an array from [`Self::open_hierarchy`]. Building the index scans the refs
+    /// once and stores one numeric key and borrowed location per matching chunk.
+    /// Returns [`ErrorKind::InvalidInput`] if the array rank differs from `N`.
+    pub fn coordinate_index<'a, const N: usize>(
+        &'a self,
+        array: ArrayRef<'a>,
+    ) -> Result<KerchunkIndex<'a, N>, Error> {
+        array.validate_rank(N)?;
+        let mut chunks = KerchunkMap::new();
+        for (key, loc) in &self.refs {
+            let suffix = if array.path().is_empty() {
+                key.as_str()
+            } else if let Some(rest) = key
+                .strip_prefix(array.path())
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                rest
+            } else {
+                continue;
+            };
+            if let Some(index) = canonical_coords(suffix, array.chunk_key) {
+                chunks.insert(index, loc);
+            }
+        }
+        Ok(KerchunkIndex { array, chunks })
+    }
+
     /// Number of entries parsed from `"refs"`.
     #[inline]
     pub fn ref_count(&self) -> usize {
@@ -427,6 +456,57 @@ impl<S: Store> KerchunkStore<S> {
         }
         None
     }
+}
+
+/// Borrowed, rank-specific index built by [`KerchunkStore::coordinate_index`].
+#[derive(Debug)]
+pub struct KerchunkIndex<'a, const N: usize> {
+    array: ArrayRef<'a>,
+    chunks: KerchunkMap<[u64; N], &'a ChunkLocation>,
+}
+
+impl<const N: usize> KerchunkIndex<'_, N> {
+    /// Replace `out` with locations in input order, retaining duplicates and holes
+    /// (`None`). Invalid coordinates return [`ErrorKind::InvalidInput`].
+    /// Discard partial output on error.
+    /// Reusing a sufficiently large output buffer requires no allocations.
+    pub fn resolve_coords_batch(
+        &self,
+        coords: &[[u64; N]],
+        out: &mut Vec<Option<ChunkLocation>>,
+    ) -> Result<(), Error> {
+        out.clear();
+        out.reserve(coords.len());
+        for index in coords {
+            self.array.validate_bounds(index)?;
+            out.push(self.chunks.get(index).map(|&loc| loc.clone()));
+        }
+        Ok(())
+    }
+}
+
+// Only accept spellings that ChunkKeyEncoding::key could emit. In particular,
+// "+1" and "01" are distinct Kerchunk keys and must never shadow "1".
+fn canonical_coords<const N: usize>(suffix: &str, encoding: ChunkKeyEncoding) -> Option<[u64; N]> {
+    let mut index = [0; N];
+    let (tail, sep) = match encoding {
+        ChunkKeyEncoding::Default { .. } if N == 0 => return (suffix == "c").then_some(index),
+        ChunkKeyEncoding::V2 { .. } if N == 0 => return (suffix == "0").then_some(index),
+        ChunkKeyEncoding::Default { separator } => (
+            suffix.strip_prefix('c')?.strip_prefix(separator)?,
+            separator,
+        ),
+        ChunkKeyEncoding::V2 { separator } => (suffix, separator),
+    };
+    let mut parts = tail.split(sep);
+    for c in &mut index {
+        let part = parts.next()?;
+        if part.starts_with('+') || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *c = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(index)
 }
 
 /// Resolution never rejects: limits apply to what a read materialises.

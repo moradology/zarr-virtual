@@ -12,6 +12,8 @@ categories = ["science", "wasm", "encoding"]
 include = [
     "/src/**/*.rs",
     "/examples/**/*.rs",
+    "/benches/coords/main.rs",
+    "/benches/coords/workload.rs",
     "/tests/oracle.rs",
     "/tests/zero_alloc.rs",
     "/Cargo.toml",
@@ -72,3 +74,9 @@ required-features = ["kerchunk"]
 [[example]]
 name = "custom_store"
 path = "examples/custom_store.rs"
+
+[[bench]]
+name = "coords"
+path = "benches/coords/main.rs"
+harness = false
+required-features = ["kerchunk"]

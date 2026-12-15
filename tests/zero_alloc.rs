@@ -264,6 +264,10 @@ fn check_kerchunk_store() {
     let manifest = serde_json::json!({
         "version": 1,
         "refs": {
+            ".zgroup":{"zarr_format":2},
+            "a/.zarray":{"zarr_format":2,"shape":[6],"chunks":[2],"dtype":"|u1","compressor":null,"filters":null,"order":"C","fill_value":0},
+            "a/0":"base64:AQID",
+            "a/1":["s3://bucket/granule.bin",1024,4096],
             "a/inline": "base64:AQIDBAUGBwg=",
             "a/local": ["data/granule.bin", 1024, 4096],
             "a/https": ["https://data.example.com/granule.bin", 1024, 4096],
@@ -300,6 +304,17 @@ fn check_kerchunk_store() {
         .unwrap();
     assert_eq!(got.bytes.as_ptr(), base_ptr.wrapping_add(1024));
 
+    let hierarchy = block_on(kc_s3.open_hierarchy()).unwrap();
+    let index = kc_s3
+        .coordinate_index(hierarchy.array_ref("a").unwrap())
+        .unwrap();
+    let mut out = Vec::with_capacity(4);
+    assert_zero_allocs("KerchunkIndex::resolve_coords_batch", || {
+        index
+            .resolve_coords_batch(black_box(&[[0], [1], [2], [1]]), &mut out)
+            .unwrap();
+        black_box(&out);
+    });
     assert_zero_allocs("KerchunkStore::resolve external", || {
         let r = block_on(kc_s3.resolve("a/s3")).unwrap();
         black_box(r);
@@ -402,6 +417,17 @@ fn check_icechunk_store() {
     let opts = GetOptions::default();
     // Warm manifest cache once.
     let _ = block_on(assert_send(ic.get("temp/c/0", opts))).unwrap();
+
+    let mut out = Vec::with_capacity(5);
+    assert_zero_allocs("IcechunkStore::resolve_coords_batch", || {
+        block_on(assert_send(ic.resolve_coords_batch(
+            "temp",
+            black_box(&[[0], [1], [2], [3], [1]]),
+            &mut out,
+        )))
+        .unwrap();
+        black_box(&out);
+    });
 
     // Pointer identity checks (zero payload copy).
     let got_native = block_on(assert_send(ic.get("temp/c/1", opts)))

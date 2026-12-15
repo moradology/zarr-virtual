@@ -41,6 +41,12 @@ for array in tree.arrays() {
     assert_eq!(&bytes[..], &[1, 2]);
 }
 
+// Build the numeric index once per array and reuse it across viewports.
+let index = store.coordinate_index(tree.array_ref("temp").unwrap())?;
+let mut locations = Vec::with_capacity(3);
+index.resolve_coords_batch(&[[1, 0], [0, 0], [1, 0]], &mut locations)?;
+assert_eq!(locations[0], locations[2]);
+
 // Or ask only *where* a chunk lives, without reading it.
 match store.resolve("temp/1.0").await? {
     Some(ChunkLocation::Inline(b)) => assert_eq!(&b[..], &[9, 10]),
@@ -91,12 +97,20 @@ let repo = IcechunkStore::builder(backing)               // any `Store` (or `Dyn
     .await?;
 let hierarchy = repo.hierarchy();                        // sync & infallible (unlike KerchunkStore::open_hierarchy)
 let chunk = repo.get("temp/c/0/0", GetOptions::default()).await?; // inline, native or virtual
+let mut locations = Vec::new();
+repo.resolve_coords_batch("temp", &[[0, 0], [1, 0]], &mut locations).await?;
 # let _ = (hierarchy, chunk);
 # Ok(())
 # }
 ```
 
 `IcechunkStore` reads Icechunk v1/v2 repositories: branches, tags and snapshots, lazily loaded extent-pruned manifests, and `config.yaml` `virtual_chunk_containers`.
+
+## Resolving batches
+
+Pass a slice of chunk-grid positions (`&[[u64; N]]`) and reuse the output vector. Each successful call replaces its contents in request order, including duplicates and `None` for holes. Rank and grid bounds follow `ArrayRef::chunk_key`. Discard the output on error. Resolving a location does not read the target or authorize external I/O.
+
+Kerchunk scans the manifest once per index and borrows matching locations. Icechunk uses its existing numeric manifest maps and loads only manifests needed by unresolved positions. With warm manifests or a prepared index and enough output capacity, neither path allocates per batch.
 
 ## Implementing `Store`
 
@@ -137,6 +151,8 @@ MSRV: Rust 1.88.
 ```sh
 cargo test --all-features
 cargo test --doc --all-features
+cargo bench --bench coords
+cargo bench --manifest-path benches/criterion/Cargo.toml --target-dir target
 tests/oracle/run.sh   # differential oracle; needs `uv` and network access
 ```
 

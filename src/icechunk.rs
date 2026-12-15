@@ -565,7 +565,7 @@ enum DecodedChunkRef {
         length: u64,
     },
     Virtual {
-        location: Arc<str>,
+        location: Result<Arc<str>, Arc<Error>>,
         offset: u64,
         length: u64,
         checksum: Option<ChunkValidator>,
@@ -1263,6 +1263,9 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
     let mut out: NodeChunkMap = HashMap::new();
     let mut native_intern: HashMap<[u8; 12], Arc<str>> = HashMap::new();
     let mut virtual_intern: HashMap<&str, Arc<str>> = HashMap::new();
+    // Decode encoded file paths once per distinct URI. Keep failures lazy: an
+    // unrelated invalid target must not prevent reading a different chunk.
+    let mut file_locations = HashMap::new();
     let mut etag_intern: HashMap<&str, Arc<str>> = HashMap::new();
     // Spec v2: built on the first `compressed_location`, so manifests without any (every
     // spec-v1 manifest, and v2 manifests below Icechunk's compression threshold) pay nothing.
@@ -1341,6 +1344,18 @@ fn parse_manifest_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedManifest, 
                     decoder.decode(compressed)?
                 } else {
                     return Err(fb_err(format!("ChunkRef at {coords:?} has no payload")));
+                };
+                let location = if needs_file_decoding(&location) {
+                    file_locations
+                        .entry(location.clone())
+                        .or_insert_with(|| {
+                            decode_file_location(&location)
+                                .map(Arc::<str>::from)
+                                .map_err(Arc::new)
+                        })
+                        .clone()
+                } else {
+                    Ok(location)
                 };
                 let etag = cref.get_str(6)?;
                 let last_mod = cref.get_u32_opt(7)?.filter(|&ts| ts != 0);
@@ -1517,6 +1532,13 @@ impl VccPolicy {
     }
 }
 
+fn needs_file_decoding(location: &str) -> bool {
+    location
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        && location.contains('%')
+}
+
 /// Decode an Icechunk virtual chunk location into the form handed to [`Store::get_external`].
 ///
 /// Icechunk parses `file://` locations as URLs when writing (`url::Url`), so a file named
@@ -1537,10 +1559,7 @@ impl VccPolicy {
 /// object keys / URLs whose encoding is the adapter's concern. Traversal (`..` segments after
 /// decoding) is refused later by the [`EndpointPolicy`], which inspects the decoded form.
 fn decode_file_location(location: &str) -> Result<Cow<'_, str>, Error> {
-    let is_file = location
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file://"));
-    if !is_file || !location.contains('%') {
+    if !needs_file_decoding(location) {
         return Ok(Cow::Borrowed(location));
     }
     let path_start = location[7..].find('/').map_or(location.len(), |i| i + 7);
@@ -2239,6 +2258,69 @@ impl<S: Store> IcechunkStore<S> {
         &self.hierarchy
     }
 
+    /// Resolve chunk-grid coordinates for one array, replacing `out` in caller order.
+    /// Holes are `None`. Unknown arrays, rank mismatches and out-of-grid coordinates
+    /// return [`ErrorKind::InvalidInput`]. Discard partial output on error.
+    ///
+    /// Visits manifests in snapshot order, loading each candidate once for all
+    /// still-unresolved coordinates. With warm manifests and sufficient output
+    /// capacity, successful batches allocate nothing. No chunk data is fetched.
+    pub async fn resolve_coords_batch<const N: usize>(
+        &self,
+        path: &str,
+        coords: &[[u64; N]],
+        out: &mut Vec<Option<ChunkLocation>>,
+    ) -> Result<(), Error> {
+        let array = self
+            .hierarchy
+            .array_ref(path)
+            .ok_or_else(|| Error::invalid_input(format!("no array at path {path:?}")))?;
+        array.validate_rank(N)?;
+        for index in coords {
+            array.validate_bounds(index)?;
+        }
+        let NodeData::Array {
+            node_id, manifests, ..
+        } = &self.nodes[array.path()].data
+        else {
+            unreachable!("hierarchy built from snapshot arrays")
+        };
+        out.clear();
+        out.resize(coords.len(), None);
+        let mut remaining = coords.len();
+        for mref in manifests {
+            if remaining == 0 {
+                break;
+            }
+            let mut loaded = None;
+            for (index, slot) in coords.iter().zip(out.iter_mut()) {
+                // Icechunk stores u32 coordinates. Wider indices cannot match
+                // parse_chunk_suffix either, even if inside the Zarr grid.
+                if slot.is_some() || index.iter().any(|&c| c > u32::MAX as u64) {
+                    continue;
+                }
+                let pos = index.map(|c| c as u32);
+                if !mref.contains(&pos) {
+                    continue;
+                }
+                let manifest = match &loaded {
+                    Some(m) => m,
+                    None => loaded.insert(self.load_manifest(&mref.manifest_id).await?),
+                };
+                let Some(chunks) = manifest.get(node_id) else {
+                    break;
+                };
+                if let Some(cref) = chunks.get(pos.as_slice()) {
+                    *slot = self
+                        .finish_resolved(Some(cref.clone()))
+                        .map_err(|e| e.or_key(&array.key_unchecked(index)))?;
+                    remaining -= 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `(array path, chunk coordinates)` for a chunk key of an array in this snapshot.
     fn parse_chunk_key(&self, key: &str) -> Option<(&str, &SnapshotNode, CoordsBuf)> {
         let norm = key.trim_matches('/');
@@ -2595,12 +2677,11 @@ impl<S: Store> IcechunkStore<S> {
             return Ok(r);
         }
         let cref = self.lookup_chunk_ref(key).await?;
-        self.finish_resolved(key, cref)
+        self.finish_resolved(cref).map_err(|e| e.or_key(key))
     }
 
     fn finish_resolved(
         &self,
-        key: &str,
         cref: Option<DecodedChunkRef>,
     ) -> Result<Option<ChunkLocation>, Error> {
         let Some(cref) = cref else {
@@ -2611,7 +2692,6 @@ impl<S: Store> IcechunkStore<S> {
                 Error::invalid_metadata(format!(
                     "manifest chunk range {offset}+{length} overflows u64"
                 ))
-                .with_key(key)
             })
         };
         Ok(Some(match cref {
@@ -2630,10 +2710,7 @@ impl<S: Store> IcechunkStore<S> {
                 length,
                 checksum,
             } => {
-                let uri = match decode_file_location(&location).map_err(|e| e.or_key(key))? {
-                    Cow::Borrowed(_) => location,
-                    Cow::Owned(decoded) => Arc::from(decoded),
-                };
+                let uri = location.map_err(|e| e.replay())?;
                 self.check_container(&uri)?;
                 let range = Some(range(offset, length)?);
                 match checksum {
@@ -2685,7 +2762,7 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
             if let Some(r) = self.zarr_json_resolved(key) {
                 out.push(r);
             } else {
-                out.push(self.finish_resolved(key, cref?)?);
+                out.push(self.finish_resolved(cref?).map_err(|e| e.or_key(key))?);
             }
         }
         Ok(out)
