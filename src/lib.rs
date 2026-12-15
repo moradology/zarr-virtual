@@ -167,6 +167,7 @@
 //! With `default-features = false` the [`Store`] and [`ChunkResolver`] traits,
 //! [`VirtualStore`], [`MemoryStore`], hierarchy discovery and metadata parsing remain available.
 
+mod accounting;
 mod error;
 #[cfg(feature = "icechunk")]
 mod flatbuffers;

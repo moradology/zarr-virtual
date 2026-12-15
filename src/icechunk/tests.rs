@@ -1,9 +1,11 @@
 use super::*;
 use crate::fixture::{
     FbBuilder, FbField, IcechunkArraySpec as TestArraySpec, IcechunkManifestExtras,
-    IcechunkTestChunk as TestChunk, build_icechunk_manifest, build_icechunk_manifest_with,
-    build_icechunk_repo_v2, build_icechunk_snapshot as build_test_snapshot, wrap_icechunk_binary,
-    zstd_raw_frame,
+    IcechunkRepoV2Spec, IcechunkTestChecksum, IcechunkTestChunk as TestChunk,
+    build_icechunk_manifest, build_icechunk_manifest_versioned, build_icechunk_manifest_with,
+    build_icechunk_repo_v2, build_icechunk_repo_v2_with,
+    build_icechunk_snapshot as build_test_snapshot, build_icechunk_snapshot_versioned,
+    wrap_icechunk_binary, zstd_raw_frame,
 };
 use crate::hierarchy::Discovery;
 use crate::memory::MemoryStore;
@@ -5309,4 +5311,518 @@ fn float64_fill_roundtrip() {
         let bytes = get(&store, "a/zarr.json").unwrap().unwrap();
         assert_fill_bits(&ArrayMeta::from_v3(&bytes).unwrap(), fill);
     }
+}
+
+fn minimal_array_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0
+    }))
+    .unwrap()
+}
+
+#[test]
+fn snapshot_structural_and_parsed_metadata_limits_are_enforced() {
+    let snap_id = [10u8; 12];
+    let zarr_json = minimal_array_json();
+    let specs: Vec<TestArraySpec> = (0..4u8)
+        .map(|i| TestArraySpec {
+            node_id: [i + 1; 8],
+            path: format!("/arr{i}"),
+            zarr_json: zarr_json.clone(),
+            shape: vec![(10, 10)],
+            dim_names: vec!["x".into()],
+            manifests: vec![([i + 10; 12], vec![(0, 5)]), ([i + 20; 12], vec![(5, 10)])],
+        })
+        .collect();
+    // Root group + 4 arrays = 5 nodes; 4 * 2 = 8 manifest refs.
+    let snap = build_test_snapshot(snap_id, br#"{"attributes":{}}"#, &specs);
+    let mut mem = MemoryStore::new();
+    mem.insert(format!("snapshots/{}", encode_crockford(&snap_id)), snap);
+    let rec = recording(mem);
+
+    // 1. max_snapshot_nodes
+    let err = open(
+        builder(&rec)
+            .version(snapshot_ref(&snap_id))
+            .limits(ReadLimits::default().with_max_snapshot_nodes(Some(4))),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    assert_eq!(err.limit_exceeded(), Some((5, 4)));
+
+    // 2. max_snapshot_manifest_refs
+    let err = open(
+        builder(&rec)
+            .version(snapshot_ref(&snap_id))
+            .limits(ReadLimits::default().with_max_snapshot_manifest_refs(Some(7))),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    assert_eq!(err.limit_exceeded(), Some((8, 7)));
+
+    // 3. Exact structural limits succeed and report retained snapshot metadata bytes.
+    let store = open(
+        builder(&rec).version(snapshot_ref(&snap_id)).limits(
+            ReadLimits::default()
+                .with_max_snapshot_nodes(Some(5))
+                .with_max_snapshot_manifest_refs(Some(8)),
+        ),
+    )
+    .unwrap();
+    let snap_bytes = store.snapshot_metadata_bytes();
+    assert!(snap_bytes > store.hierarchy().retained_bytes());
+    assert_eq!(store.retained_metadata_bytes(), snap_bytes);
+    assert_eq!(store.cached_manifest_bytes(), 0);
+    assert_eq!(store.cached_manifest_count(), 0);
+
+    // 4. Tight max_parsed_metadata_bytes fails before completing snapshot open.
+    let err = open(
+        builder(&rec).version(snapshot_ref(&snap_id)).limits(
+            ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes / 2)),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+    // Exact budget succeeds.
+    assert!(
+        open(
+            builder(&rec).version(snapshot_ref(&snap_id)).limits(
+                ReadLimits::default().with_max_parsed_metadata_bytes(Some(snap_bytes)),
+            ),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn alias_heavy_snapshot_and_manifest_respect_parsed_metadata_budget() {
+    // Build a FlatBuffer snapshot where 64 distinct array nodes alias ONE 4 KiB user_data
+    // byte vector (tiny raw FlatBuffer, ~512 KiB owned expansion across nodes + hierarchy).
+    let snap_id = [21u8; 12];
+    let big_user_data = serde_json::to_vec(&serde_json::json!({
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0,
+        "attributes": { "pad": "A".repeat(4096) }
+    }))
+    .unwrap();
+
+    let mut fb = FbBuilder::new();
+    let shared_ud = fb.push_bytes(&big_user_data);
+    let dim_bytes = {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&1u64.to_le_bytes());
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        b
+    };
+    let shape_vec = fb.push_struct_vec(&[dim_bytes.as_slice()]);
+    let empty_vec = fb.push_offset_vec(&[]);
+    let shared_arr_data = fb.push_table(
+        3,
+        &[
+            (0, FbField::Offset(shape_vec)),
+            (1, FbField::Offset(empty_vec)),
+            (2, FbField::Offset(empty_vec)),
+        ],
+    );
+    let mut node_tabs = Vec::new();
+    for i in 0..64u8 {
+        let p = fb.push_str(&format!("/n{i}"));
+        let nid = [i; 8];
+        node_tabs.push(fb.push_table(
+            5,
+            &[
+                (0, FbField::Inline(&nid)),
+                (1, FbField::Offset(p)),
+                (2, FbField::Offset(shared_ud)),
+                (3, FbField::U8(1)),
+                (4, FbField::Offset(shared_arr_data)),
+            ],
+        ));
+    }
+    let nodes_vec = fb.push_offset_vec(&node_tabs);
+    let root = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
+    let snap_raw = wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(root));
+    assert!(
+        snap_raw.len() < 4096,
+        "aliased snapshot should be tiny on disk ({})",
+        snap_raw.len()
+    );
+
+    let err = parse_snapshot_bytes_with_limits(
+        &snap_raw,
+        &ReadLimits::default().with_max_parsed_metadata_bytes(Some(64 * 1024)),
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+    // Manifest with 128 chunks: enforce max_manifest_chunk_refs and max_parsed_metadata_bytes.
+    let man_id = [22u8; 12];
+    let node_id = [1u8; 8];
+    let chunks: Vec<TestChunk> = (0..128u32)
+        .map(|i| {
+            TestChunk::Virtual(
+                vec![i],
+                "https://cdn.example/shared.nc".into(),
+                u64::from(i) * 8,
+                8,
+            )
+        })
+        .collect();
+    let man_raw = build_test_manifest(man_id, node_id, &chunks);
+
+    let err = parse_manifest_bytes_with_limits(
+        &man_raw,
+        &ReadLimits::default().with_max_manifest_chunk_refs(Some(100)),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+    assert_eq!(err.limit_exceeded(), Some((128, 100)));
+
+    let err = parse_manifest_bytes_with_limits(
+        &man_raw,
+        &ReadLimits::default(),
+        Some(1024),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+}
+
+#[test]
+fn shared_inline_backing_buffer_is_charged_once_and_small_slice_charges_full_buffer() {
+    let node_id = [3u8; 8];
+    let shared_payload = Arc::new(vec![0xABu8; 64 * 1024]);
+    let shared_chunks: Vec<TestChunk> = (0..100u32)
+        .map(|i| TestChunk::InlineShared(vec![i], Arc::clone(&shared_payload)))
+        .collect();
+    let shared_man = build_test_manifest([30u8; 12], node_id, &shared_chunks);
+
+    // 100 chunks aliasing one 64 KiB inline buffer must charge the backing buffer ONCE (~64 KiB
+    // + map entries), NOT 100 * 64 KiB = 6.4 MiB.
+    let parsed_shared = parse_manifest_bytes_with_limits(
+        &shared_man,
+        &ReadLimits::default(),
+        Some(256 * 1024),
+    )
+    .unwrap();
+    assert!(
+        parsed_shared.retained_bytes >= 64 * 1024,
+        "must charge shared backing buffer at least once, got {}",
+        parsed_shared.retained_bytes
+    );
+    assert!(
+        parsed_shared.retained_bytes < 128 * 1024,
+        "must not charge shared backing buffer per ref, got {}",
+        parsed_shared.retained_bytes
+    );
+    // A budget smaller than the backing buffer must fail.
+    let err = parse_manifest_bytes_with_limits(
+        &shared_man,
+        &ReadLimits::default(),
+        Some(32 * 1024),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+    // A manifest containing one tiny 4-byte inline chunk alongside a large virtual-chunk padding
+    // string retains the entire decoded FlatBuffer backing allocation via `Bytes::slice_ref`,
+    // so retained_bytes must include the full decoded buffer size.
+    let tiny_inline_plus_pad = build_test_manifest(
+        [31u8; 12],
+        node_id,
+        &[
+            TestChunk::Inline(vec![0], b"tiny".to_vec()),
+            TestChunk::Virtual(
+                vec![1],
+                format!("https://cdn.example/{}", "x".repeat(48 * 1024)),
+                0,
+                4,
+            ),
+        ],
+    );
+    let parsed_tiny =
+        parse_manifest_bytes_with_limits(&tiny_inline_plus_pad, &ReadLimits::default(), None)
+            .unwrap();
+    assert!(
+        parsed_tiny.retained_bytes >= 96 * 1024,
+        "tiny inline slice must charge full decoded buffer + interned URI, got {}",
+        parsed_tiny.retained_bytes
+    );
+
+    // By contrast, a manifest with NO inline chunks drops the decoded FlatBuffer at the end of
+    // parsing, so retained_bytes only accounts for the owned map and interned URI.
+    let no_inline = build_test_manifest(
+        [32u8; 12],
+        node_id,
+        &[TestChunk::Virtual(
+            vec![1],
+            format!("https://cdn.example/{}", "x".repeat(48 * 1024)),
+            0,
+            4,
+        )],
+    );
+    let parsed_no_inline =
+        parse_manifest_bytes_with_limits(&no_inline, &ReadLimits::default(), None).unwrap();
+    assert!(
+        parsed_no_inline.retained_bytes < parsed_tiny.retained_bytes - 32 * 1024,
+        "non-inline manifest should not retain decoded buffer: no_inline={} tiny={}",
+        parsed_no_inline.retained_bytes,
+        parsed_tiny.retained_bytes
+    );
+}
+
+#[test]
+fn manifest_cache_byte_budget_eviction_and_accounting() {
+    let snap_id = [40u8; 12];
+    let node_id = [4u8; 8];
+    let m0 = [41u8; 12];
+    let m1 = [42u8; 12];
+    let m2 = [43u8; 12];
+    let m_big = [44u8; 12];
+
+    let mk_man = |id: [u8; 12], coord: u32, payload_len: usize| {
+        build_test_manifest(id, node_id, &[TestChunk::Inline(vec![coord], vec![coord as u8; payload_len])])
+    };
+    let man0 = mk_man(m0, 0, 8 * 1024);
+    let man1 = mk_man(m1, 1, 8 * 1024);
+    let man2 = mk_man(m2, 2, 8 * 1024);
+    let man_big = mk_man(m_big, 3, 40 * 1024);
+
+    let snap = build_test_snapshot(
+        snap_id,
+        br#"{"attributes":{}}"#,
+        &[TestArraySpec {
+            node_id,
+            path: "/a".into(),
+            zarr_json: minimal_array_json(),
+            shape: vec![(4, 4)],
+            dim_names: vec!["x".into()],
+            manifests: vec![
+                (m0, vec![(0, 1)]),
+                (m1, vec![(1, 2)]),
+                (m2, vec![(2, 3)]),
+                (m_big, vec![(3, 4)]),
+            ],
+        }],
+    );
+
+    let mut mem = MemoryStore::new();
+    mem.insert(format!("snapshots/{}", encode_crockford(&snap_id)), snap);
+    mem.insert(format!("manifests/{}", encode_crockford(&m0)), man0);
+    mem.insert(format!("manifests/{}", encode_crockford(&m1)), man1);
+    mem.insert(format!("manifests/{}", encode_crockford(&m2)), man2);
+    mem.insert(format!("manifests/{}", encode_crockford(&m_big)), man_big);
+    let rec = recording(mem);
+
+    // Allow up to 16 entries by count, but only ~22 KiB of cached manifests by bytes
+    // (fits 2 of the 8 KiB manifests, evicts oldest on the 3rd, and refuses to cache the 40 KiB one).
+    let cache_cap = 22 * 1024;
+    let store = open(
+        builder(&rec).version(snapshot_ref(&snap_id)).limits(
+            ReadLimits::default()
+                .with_max_cached_manifests(16)
+                .with_max_cached_manifest_bytes(Some(cache_cap)),
+        ),
+    )
+    .unwrap();
+
+    let snap_bytes = store.snapshot_metadata_bytes();
+    assert_eq!(store.cached_manifest_count(), 0);
+    assert_eq!(store.cached_manifest_bytes(), 0);
+
+    // Load m0 and m1: both fit in the 22 KiB cache.
+    assert_eq!(get(&store, "a/c/0").unwrap().unwrap().len(), 8 * 1024);
+    assert_eq!(store.cached_manifest_count(), 1);
+    let after_m0 = store.cached_manifest_bytes();
+    assert!(after_m0 >= 8 * 1024 && after_m0 <= cache_cap);
+
+    assert_eq!(get(&store, "a/c/1").unwrap().unwrap().len(), 8 * 1024);
+    assert_eq!(store.cached_manifest_count(), 2);
+    assert!(store.cached_manifest_bytes() <= cache_cap);
+    assert_eq!(
+        store.retained_metadata_bytes(),
+        snap_bytes + store.cached_manifest_bytes()
+    );
+
+    // Loading m2 evicts m0 (oldest) to stay under cache_cap.
+    assert_eq!(get(&store, "a/c/2").unwrap().unwrap().len(), 8 * 1024);
+    assert_eq!(store.cached_manifest_count(), 2);
+    assert!(store.cached_manifest_bytes() <= cache_cap);
+
+    // Loading m_big (40 KiB > cache_cap) still succeeds without evicting m1/m2!
+    assert_eq!(get(&store, "a/c/3").unwrap().unwrap().len(), 40 * 1024);
+    assert_eq!(store.cached_manifest_count(), 2);
+
+    // Re-reading m1 hits the cache (no new fetch), while re-reading m0 misses (1 new fetch).
+    let m0_key = format!("manifests/{}", encode_crockford(&m0));
+    let m1_key = format!("manifests/{}", encode_crockford(&m1));
+    let initial_calls = rec.take_calls();
+    let count_get = |calls: &[Call], key: &str| {
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Get(k, _) if k == key))
+            .count()
+    };
+    assert_eq!(count_get(&initial_calls, &m0_key), 1);
+    assert_eq!(count_get(&initial_calls, &m1_key), 1);
+
+    assert_eq!(get(&store, "a/c/1").unwrap().unwrap().len(), 8 * 1024);
+    assert_eq!(
+        count_get(&rec.take_calls(), &m1_key),
+        0,
+        "m1 must still be cached"
+    );
+
+    assert_eq!(get(&store, "a/c/0").unwrap().unwrap().len(), 8 * 1024);
+    assert_eq!(
+        count_get(&rec.take_calls(), &m0_key),
+        1,
+        "m0 must have been evicted by byte cap"
+    );
+
+    // clear_manifest_cache drops all cached entries and resets accounting.
+    store.clear_manifest_cache();
+    assert_eq!(store.cached_manifest_count(), 0);
+    assert_eq!(store.cached_manifest_bytes(), 0);
+    assert_eq!(store.retained_metadata_bytes(), snap_bytes);
+
+    // Combined max_parsed_metadata_bytes rejects loading m_big when snapshot + m_big > cap.
+    let total_cap = snap_bytes + 24 * 1024;
+    let bounded_store = open(
+        builder(&rec).version(snapshot_ref(&snap_id)).limits(
+            ReadLimits::default()
+                .with_max_parsed_metadata_bytes(Some(total_cap)),
+        ),
+    )
+    .unwrap();
+    assert!(get(&bounded_store, "a/c/0").unwrap().is_some());
+    assert!(bounded_store.retained_metadata_bytes() <= total_cap);
+    let err = get(&bounded_store, "a/c/3").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+}
+
+#[test]
+fn fixture_v2_repo_manifests_containers_and_checksums_round_trip() {
+    let snap_main = [50u8; 12];
+    let snap_tag = [51u8; 12];
+    let man_id = [52u8; 12];
+    let node_id = [5u8; 8];
+
+    let repo = build_icechunk_repo_v2_with(&IcechunkRepoV2Spec {
+        snaps: &[snap_main, snap_tag],
+        branches: &[("main", 0)],
+        tags: &[("release-1", 1)],
+        virtual_chunk_containers: Some(&["https://allowed.example/data/"]),
+    });
+    // Verify genuine spec_version == 2 envelope.
+    let (repo_ver, _) = unwrap_icechunk_file(&repo, FILE_TYPE_REPO, 1 << 20).unwrap();
+    assert_eq!(repo_ver, 2);
+
+    let manifest = build_icechunk_manifest_versioned(
+        2,
+        man_id,
+        &[(
+            node_id,
+            &[
+                TestChunk::VirtualChecked(
+                    vec![0],
+                    "https://allowed.example/data/a.bin".into(),
+                    16,
+                    32,
+                    IcechunkTestChecksum::Etag("\"etag-v2\"".into()),
+                ),
+                TestChunk::VirtualChecked(
+                    vec![1],
+                    "https://allowed.example/data/b.bin".into(),
+                    0,
+                    64,
+                    IcechunkTestChecksum::LastModified(1_700_000_000),
+                ),
+                TestChunk::Virtual(
+                    vec![2],
+                    "https://denied.example/other/c.bin".into(),
+                    0,
+                    16,
+                ),
+            ],
+        )],
+        &IcechunkManifestExtras::default(),
+    );
+    let (man_ver, _) = unwrap_icechunk_file(&manifest, FILE_TYPE_MANIFEST, 1 << 20).unwrap();
+    assert_eq!(man_ver, 2);
+
+    let snap = build_icechunk_snapshot_versioned(
+        2,
+        snap_tag,
+        br#"{"attributes":{}}"#,
+        &[TestArraySpec {
+            node_id,
+            path: "/v".into(),
+            zarr_json: minimal_array_json(),
+            shape: vec![(3, 3)],
+            dim_names: vec!["x".into()],
+            manifests: vec![(man_id, vec![(0, 3)])],
+        }],
+    );
+    let (snap_ver, _) = unwrap_icechunk_file(&snap, FILE_TYPE_SNAPSHOT, 1 << 20).unwrap();
+    assert_eq!(snap_ver, 2);
+
+    let mut mem = MemoryStore::new();
+    mem.insert("repo", repo);
+    mem.insert(format!("snapshots/{}", encode_crockford(&snap_tag)), snap);
+    mem.insert(format!("manifests/{}", encode_crockford(&man_id)), manifest);
+    let rec = recording(mem);
+
+    let store = open(
+        builder(&rec)
+            .version(IcechunkRef::tag("release-1").unwrap())
+            .endpoints(prefixes(&[
+                "https://allowed.example/",
+                "https://denied.example/",
+            ])),
+    )
+    .unwrap();
+    assert_eq!(store.snapshot_id().as_str(), encode_crockford(&snap_tag));
+
+    // Both checksum forms survive resolution as ValidatedExternal.
+    match resolve_key(&store, "v/c/0").unwrap().unwrap() {
+        ChunkLocation::ValidatedExternal {
+            uri,
+            range,
+            validator,
+        } => {
+            assert_eq!(&*uri, "https://allowed.example/data/a.bin");
+            assert_eq!(range, Some(br(16, 32)));
+            assert_eq!(validator, ChunkValidator::Etag(Arc::from("\"etag-v2\"")));
+        }
+        other => panic!("expected ValidatedExternal Etag, got {other:?}"),
+    }
+    match resolve_key(&store, "v/c/1").unwrap().unwrap() {
+        ChunkLocation::ValidatedExternal {
+            uri,
+            range,
+            validator,
+        } => {
+            assert_eq!(&*uri, "https://allowed.example/data/b.bin");
+            assert_eq!(range, Some(br(0, 64)));
+            assert_eq!(validator, ChunkValidator::LastModified(1_700_000_000));
+        }
+        other => panic!("expected ValidatedExternal LastModified, got {other:?}"),
+    }
+    // Embedded v2 virtual_chunk_containers allowlist refuses targets outside the container.
+    let err = resolve_key(&store, "v/c/2").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden, "{err:?}");
 }

@@ -832,3 +832,171 @@ fn float64_fill_roundtrip() {
         assert_fill_bits(&crate::ArrayMeta::from_v2(&bytes, None).unwrap(), fill);
     }
 }
+
+#[test]
+fn kerchunk_target_resolver_hook_preserves_relative_provenance_and_signed_query() {
+    let manifest_uri = "https://cdn.example/data/refs.json?sig=abc&exp=999";
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "templates": { "sub": "tiles" },
+        "refs": {
+            "a/0": ["{{sub}}/chunk0.bin", 0, 4],
+            "a/1": ["{{sub}}/chunk0.bin", 4, 4],
+            "a/2": ["chunk2.bin?v=2", 0, 4],
+            "a/3": ["https://cdn.example/other/abs.bin?own=1", 0, 4],
+            "a/4": ["https://cdn.example/other/noquery.bin"]
+        }
+    }))
+    .unwrap();
+
+    let signed_resolver = |base: &str, expanded: &str| -> Result<String, Error> {
+        let is_relative = !expanded.contains("://") && !expanded.starts_with('/');
+        let mut resolved = resolve_target_uri(base, expanded)?;
+        if is_relative
+            && !expanded.contains('?')
+            && let Some(idx) = base.find('?')
+        {
+            let query = base[idx..].split('#').next().unwrap_or("");
+            resolved.push_str(query);
+        }
+        Ok(resolved)
+    };
+
+    let store = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri(manifest_uri)
+        .target_resolver(signed_resolver)
+        .parse(&manifest)
+        .unwrap();
+
+    // Two refs resolving to the same signed URI are still interned once.
+    assert_eq!(store.unique_external_uris(), 4);
+    let loc0 = run(store.resolve("a/0")).unwrap().unwrap();
+    let loc1 = run(store.resolve("a/1")).unwrap().unwrap();
+    let loc2 = run(store.resolve("a/2")).unwrap().unwrap();
+    let loc3 = run(store.resolve("a/3")).unwrap().unwrap();
+    let loc4 = run(store.resolve("a/4")).unwrap().unwrap();
+
+    match (&loc0, &loc1) {
+        (
+            ChunkLocation::External { uri: u0, .. },
+            ChunkLocation::External { uri: u1, .. },
+        ) => {
+            assert_eq!(&**u0, "https://cdn.example/data/tiles/chunk0.bin?sig=abc&exp=999");
+            assert!(Arc::ptr_eq(u0, u1));
+        }
+        other => panic!("unexpected locations: {other:?}"),
+    }
+    match loc2 {
+        ChunkLocation::External { uri, .. } => {
+            assert_eq!(&*uri, "https://cdn.example/data/chunk2.bin?v=2");
+        }
+        other => panic!("unexpected loc2: {other:?}"),
+    }
+    match loc3 {
+        ChunkLocation::External { uri, .. } => {
+            assert_eq!(&*uri, "https://cdn.example/other/abs.bin?own=1");
+        }
+        other => panic!("unexpected loc3: {other:?}"),
+    }
+    match loc4 {
+        ChunkLocation::External { uri, range: None } => {
+            assert_eq!(&*uri, "https://cdn.example/other/noquery.bin");
+        }
+        other => panic!("unexpected loc4: {other:?}"),
+    }
+
+    // parse_with_target_resolver supports borrowing local state and rejecting raw inputs before
+    // normalization removes dot segments.
+    let mut seen = Vec::new();
+    let traversal = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "refs": { "a/0": ["../secret.bin", 0, 4] }
+    }))
+    .unwrap();
+    let err = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri(manifest_uri)
+        .parse_with_target_resolver(&traversal, |_base, expanded| {
+            seen.push(expanded.to_string());
+            if expanded.contains("..") {
+                return Err(Error::forbidden(expanded, "relative traversal refused"));
+            }
+            resolve_target_uri(manifest_uri, expanded)
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+    assert_eq!(seen, vec!["../secret.bin"]);
+
+    // Empty and oversized hook outputs are rejected.
+    let empty_err = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri(manifest_uri)
+        .target_resolver(|_, _| Ok("   ".into()))
+        .parse(&manifest)
+        .unwrap_err();
+    assert_eq!(empty_err.kind(), ErrorKind::InvalidMetadata);
+
+    let big_err = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri(manifest_uri)
+        .limits(ReadLimits::default().with_max_kerchunk_target_uri_bytes(32))
+        .target_resolver(|_, _| Ok(format!("https://cdn.example/{}", "a".repeat(64))))
+        .parse(&manifest)
+        .unwrap_err();
+    assert_eq!(big_err.kind(), ErrorKind::LimitExceeded);
+}
+
+#[test]
+fn kerchunk_retained_metadata_bytes_and_budget_enforcement() {
+    let mut refs = serde_json::Map::new();
+    refs.insert(".zgroup".into(), serde_json::json!(r#"{"zarr_format":2}"#));
+    refs.insert(
+        "a/.zarray".into(),
+        serde_json::json!(
+            r#"{"zarr_format":2,"shape":[200],"chunks":[1],"dtype":"|u1","compressor":null,"fill_value":0}"#
+        ),
+    );
+    let long_target = format!("https://cdn.example/{}/data.nc", "p".repeat(1024));
+    for i in 0..200u64 {
+        refs.insert(format!("a/{i}"), serde_json::json!([long_target, i * 4, 4]));
+    }
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "refs": refs
+    }))
+    .unwrap();
+
+    let store = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri("https://cdn.example/refs.json")
+        .parse(&manifest)
+        .unwrap();
+    let before_synth = store.retained_metadata_bytes();
+    assert!(before_synth > 1024);
+    // The 1 KiB target URI is interned once across 200 refs, not charged 200 times.
+    assert!(
+        before_synth < 64 * 1024,
+        "interned target should be charged once, got {before_synth}"
+    );
+    assert_eq!(store.unique_external_uris(), 1);
+
+    // Lazily synthesizing `.zmetadata` is reflected in retained_metadata_bytes().
+    let zmeta = get(&store, ".zmetadata").unwrap().unwrap();
+    assert_eq!(
+        store.retained_metadata_bytes(),
+        before_synth + zmeta.len()
+    );
+
+    // A tight parsed-metadata budget rejects the manifest during parse.
+    let err = KerchunkStore::builder(MemoryStore::new())
+        .manifest_uri("https://cdn.example/refs.json")
+        .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(before_synth / 2)))
+        .parse(&manifest)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{err:?}");
+
+    // Exact budget succeeds.
+    assert!(
+        KerchunkStore::builder(MemoryStore::new())
+            .manifest_uri("https://cdn.example/refs.json")
+            .limits(ReadLimits::default().with_max_parsed_metadata_bytes(Some(before_synth)))
+            .parse(&manifest)
+            .is_ok()
+    );
+}
