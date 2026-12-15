@@ -698,6 +698,7 @@ enum NodeData {
         meta: Box<ArrayMeta>,
         node_id: [u8; 8],
         manifests: Vec<ManifestRefEntry>,
+        repeated_ids: bool,
     },
 }
 
@@ -1000,11 +1001,14 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                 };
 
                 let mut manifests = Vec::new();
+                let mut ids = HashSet::new();
+                let mut repeated_ids = false;
                 for mr in arr_tab.get_table_vec(2)? {
                     let mr = mr?;
                     let mid_bytes = mr
                         .get_bytes_inline::<12>(0)?
                         .ok_or_else(|| fb_err("ManifestRef missing object_id"))?;
+                    repeated_ids |= !ids.insert(mid_bytes);
                     let mut extents = Vec::new();
                     for ex_bytes in mr.get_struct_vec_slice(1, 8)? {
                         extents.push((read_u32_le(ex_bytes, 0)?, read_u32_le(ex_bytes, 4)?));
@@ -1022,6 +1026,7 @@ fn parse_snapshot_bytes(raw: &[u8], max_bytes: usize) -> Result<ParsedSnapshot, 
                         meta: Box::new(meta),
                         node_id,
                         manifests,
+                        repeated_ids,
                     },
                 }
             }
@@ -2087,6 +2092,38 @@ impl<V> BoundedFifoCache<V> {
 // The store
 // ============================================================================
 
+struct Query {
+    slot: usize,
+    coords: CoordsBuf,
+    cursor: usize,
+    // Exclusive upper bound, tightened on each provisional hit or error.
+    end: usize,
+}
+struct ArrayBatch<'a> {
+    node_id: &'a [u8; 8],
+    manifests: &'a [ManifestRefEntry],
+    queries: Vec<Query>,
+}
+
+impl<'a> ArrayBatch<'a> {
+    fn new(node_id: &'a [u8; 8], manifests: &'a [ManifestRefEntry]) -> Self {
+        Self {
+            node_id,
+            manifests,
+            queries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, slot: usize, coords: CoordsBuf) {
+        self.queries.push(Query {
+            slot,
+            coords,
+            cursor: 0,
+            end: self.manifests.len(),
+        });
+    }
+}
+
 /// A read-only [`Store`] over one pinned snapshot of an Icechunk repository.
 ///
 /// Reading `"<node>/zarr.json"` returns the node's Zarr v3 metadata; reading
@@ -2280,7 +2317,10 @@ impl<S: Store> IcechunkStore<S> {
             array.validate_bounds(index)?;
         }
         let NodeData::Array {
-            node_id, manifests, ..
+            node_id,
+            manifests,
+            repeated_ids,
+            ..
         } = &self.nodes[array.path()].data
         else {
             unreachable!("hierarchy built from snapshot arrays")
@@ -2288,7 +2328,8 @@ impl<S: Store> IcechunkStore<S> {
         out.clear();
         out.resize(coords.len(), None);
         let mut remaining = coords.len();
-        for mref in manifests {
+        let mut cold_suffix = None;
+        'manifests: for (rank, mref) in manifests.iter().enumerate() {
             if remaining == 0 {
                 break;
             }
@@ -2305,6 +2346,13 @@ impl<S: Store> IcechunkStore<S> {
                 }
                 let manifest = match &loaded {
                     Some(m) => m,
+                    None if *repeated_ids => {
+                        let Some(hit) = self.cached_manifest(&mref.manifest_id) else {
+                            cold_suffix = Some(&manifests[rank..]);
+                            break 'manifests;
+                        };
+                        loaded.insert(hit)
+                    }
                     None => loaded.insert(self.load_manifest(&mref.manifest_id).await?),
                 };
                 let Some(chunks) = manifest.get(node_id) else {
@@ -2315,6 +2363,24 @@ impl<S: Store> IcechunkStore<S> {
                         .finish_resolved(Some(cref.clone()))
                         .map_err(|e| e.or_key(&array.key_unchecked(index)))?;
                     remaining -= 1;
+                }
+            }
+        }
+        // For repeated ids the loop above only used warm entries. On the
+        // first miss, group the remaining references without re-reading the prefix.
+        if let Some(suffix) = cold_suffix {
+            let mut batch = ArrayBatch::new(node_id, suffix);
+            for (i, pos) in coords.iter().enumerate() {
+                if out[i].is_none() && pos.iter().all(|&c| c <= u32::MAX as u64) {
+                    batch.push(i, CoordsBuf::Heap(pos.map(|c| c as u32).to_vec()));
+                }
+            }
+            let refs = self.lookup_chunk_refs(vec![batch], coords.len(), 1).await;
+            for (i, cref) in refs.into_iter().enumerate() {
+                if let Some(cref) = cref? {
+                    out[i] = self
+                        .finish_resolved(Some(cref))
+                        .map_err(|e| e.or_key(&array.key_unchecked(&coords[i])))?;
                 }
             }
         }
@@ -2379,6 +2445,7 @@ impl<S: Store> IcechunkStore<S> {
             meta,
             node_id,
             manifests,
+            ..
         } = &node.data
         else {
             return Ok(());
@@ -2487,14 +2554,16 @@ impl<S: Store> IcechunkStore<S> {
         Ok(())
     }
 
-    async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {
-        if let Some(hit) = self
-            .manifests
+    fn cached_manifest(&self, manifest_id: &str) -> Option<Arc<NodeChunkMap>> {
+        self.manifests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(manifest_id)
             .cloned()
-        {
+    }
+
+    async fn load_manifest(&self, manifest_id: &str) -> Result<Arc<NodeChunkMap>, Error> {
+        if let Some(hit) = self.cached_manifest(manifest_id) {
             return Ok(hit);
         }
         let mkey = format!("manifests/{manifest_id}");
@@ -2518,92 +2587,84 @@ impl<S: Store> IcechunkStore<S> {
         Ok(chunks)
     }
 
-    /// The id of the first manifest at or after `*cursor` whose extent contains `key`'s chunk,
-    /// advancing `*cursor` past it. `None` once the key's candidates are exhausted.
-    fn next_candidate(&self, key: &str, cursor: &mut usize) -> Option<String> {
-        let (_, node, coords) = self.parse_chunk_key(key)?;
-        let NodeData::Array { manifests, .. } = &node.data else {
-            return None;
-        };
-        while let Some(mref) = manifests.get(*cursor) {
-            *cursor += 1;
-            if mref.contains(coords.as_slice()) {
-                return Some(mref.manifest_id.clone());
-            }
-        }
-        None
-    }
-
-    /// Resolve chunk refs for a batch in waves. Wave `n` loads only the `n`th candidate manifest
-    /// of each key still unresolved (deduplicated, at most `concurrency` in flight), so like
-    /// `lookup_chunk_ref` it stops at the first manifest holding a key and never fetches later
-    /// ones. Each wave's manifests are dropped afterwards, so memory stays bounded by one wave
-    /// plus the shared cache, regardless of how many manifests overlap.
+    /// Schedule only the first untried candidate per key. When a manifest arrives,
+    /// also probe keys that might reach it later, retaining only their earliest
+    /// hit or error. This handles even opposite manifest orders across arrays.
     async fn lookup_chunk_refs(
         &self,
-        keys: &[&str],
+        mut arrays: Vec<ArrayBatch<'_>>,
+        len: usize,
         concurrency: usize,
     ) -> Vec<Result<Option<DecodedChunkRef>, Error>> {
-        let mut out: Vec<Option<Result<Option<DecodedChunkRef>, Error>>> =
-            keys.iter().map(|_| None).collect();
-        let mut cursors = vec![0usize; keys.len()];
+        let mut out: Vec<_> = (0..len).map(|_| Ok(None)).collect();
+        // Index snapshot references once per participating array, not per key.
+        // Removing an id records that it has been probed for the entire batch.
+        let mut groups: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+        for (index, array) in arrays.iter().enumerate() {
+            for (rank, mref) in array.manifests.iter().enumerate() {
+                groups
+                    .entry(&mref.manifest_id)
+                    .or_default()
+                    .push((index, rank));
+            }
+        }
         loop {
-            // (key index, manifest id) for every unresolved key's next candidate.
-            let mut pending: Vec<(usize, String)> = Vec::new();
-            for i in 0..keys.len() {
-                if out[i].is_some() {
-                    continue;
-                }
-                match self.next_candidate(keys[i], &mut cursors[i]) {
-                    Some(id) => pending.push((i, id)),
-                    None => out[i] = Some(Ok(None)),
+            let mut pending = Vec::new();
+            for array in &mut arrays {
+                for query in &mut array.queries {
+                    while query.cursor < query.end {
+                        let mref = &array.manifests[query.cursor];
+                        let id = mref.manifest_id.as_str();
+                        if mref.contains(query.coords.as_slice())
+                            && let Some(group) = groups.get_mut(id)
+                        {
+                            // An empty group is already scheduled in this wave.
+                            if !group.is_empty() {
+                                pending.push((id, std::mem::take(group)));
+                            }
+                            break;
+                        }
+                        query.cursor += 1;
+                    }
                 }
             }
             if pending.is_empty() {
                 break;
             }
-            let mut ids: Vec<&str> = Vec::new();
-            let mut seen = HashSet::new();
-            for (_, id) in &pending {
-                if seen.insert(id.as_str()) {
-                    ids.push(id.as_str());
-                }
-            }
-            // Failures are kept per manifest, not propagated: a broken manifest must only error
-            // for keys that reach it. Index rather than iterate so the future stays `Send`
-            // (rust-lang/rust#102211).
-            let loaded: HashMap<&str, Result<Arc<NodeChunkMap>, Error>> =
-                stream::iter(0..ids.len())
-                    .map(|j| {
-                        let id = ids[j];
-                        async move { (id, self.load_manifest(id).await) }
-                    })
-                    .buffer_unordered(concurrency.max(1))
-                    .collect()
-                    .await;
-            for (i, id) in &pending {
-                match &loaded[id.as_str()] {
-                    Err(e) => out[*i] = Some(Err(e.replay())),
-                    Ok(manifest) => {
-                        let Some((_, node, coords)) = self.parse_chunk_key(keys[*i]) else {
-                            out[*i] = Some(Ok(None));
+            // Stream completions so uncached maps drop before polling the next one.
+            let mut loads = stream::iter(0..pending.len())
+                .map(|j| {
+                    let id = pending[j].0;
+                    async move { (j, self.load_manifest(id).await) }
+                })
+                .buffer_unordered(concurrency.max(1));
+            while let Some((j, loaded)) = loads.next().await {
+                let (id, group) = &pending[j];
+                groups.remove(id);
+                for &(index, rank) in group {
+                    let array = &mut arrays[index];
+                    let mref = &array.manifests[rank];
+                    for query in &mut array.queries {
+                        let coords = query.coords.as_slice();
+                        if rank < query.cursor || rank >= query.end || !mref.contains(coords) {
                             continue;
-                        };
-                        let NodeData::Array { node_id, .. } = &node.data else {
-                            out[*i] = Some(Ok(None));
-                            continue;
-                        };
-                        if let Some(cref) =
-                            manifest.get(node_id).and_then(|m| m.get(coords.as_slice()))
-                        {
-                            out[*i] = Some(Ok(Some(cref.clone())));
                         }
+                        out[query.slot] = match &loaded {
+                            Err(e) => Err(e.replay()),
+                            Ok(map) => {
+                                let Some(cref) = map.get(array.node_id).and_then(|m| m.get(coords))
+                                else {
+                                    continue;
+                                };
+                                Ok(Some(cref.clone()))
+                            }
+                        };
+                        query.end = rank;
                     }
                 }
             }
-            // `loaded` (uncached temporaries) drops here, before the next wave.
         }
-        out.into_iter().map(|r| r.unwrap_or(Ok(None))).collect()
+        out
     }
 
     async fn lookup_chunk_ref(&self, key: &str) -> Result<Option<DecodedChunkRef>, Error> {
@@ -2734,7 +2795,7 @@ impl<S: Store> ChunkResolver for IcechunkStore<S> {
         self.locate(key)
     }
 
-    /// Manifests are fetched in waves (first candidate per key, then second, ...), concurrently and deduplicated per wave, stopping at each key's first hit.
+    /// Fetch each needed manifest at most once per batch, stopping at each key's first hit.
     async fn resolve_many(&self, keys: &[&str]) -> Result<Vec<Option<ChunkLocation>>, Error> {
         VirtualParts::resolve_chunks(self, keys, 16).await
     }
@@ -2756,7 +2817,24 @@ impl<S: Store> VirtualParts for IcechunkStore<S> {
         keys: &[&str],
         concurrency: usize,
     ) -> Result<Vec<Option<ChunkLocation>>, Error> {
-        let refs = self.lookup_chunk_refs(keys, concurrency).await;
+        let mut arrays = HashMap::new();
+        for (slot, key) in keys.iter().enumerate() {
+            let Some((path, node, coords)) = self.parse_chunk_key(key) else {
+                continue;
+            };
+            if let NodeData::Array {
+                node_id, manifests, ..
+            } = &node.data
+            {
+                arrays
+                    .entry(path)
+                    .or_insert_with(|| ArrayBatch::new(node_id, manifests))
+                    .push(slot, coords);
+            }
+        }
+        let refs = self
+            .lookup_chunk_refs(arrays.into_values().collect(), keys.len(), concurrency)
+            .await;
         let mut out = Vec::with_capacity(keys.len());
         for (key, cref) in keys.iter().zip(refs) {
             if let Some(r) = self.zarr_json_resolved(key) {
