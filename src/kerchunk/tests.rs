@@ -810,3 +810,25 @@ fn coordinate_index_matches_checked_keys() {
         }
     }
 }
+
+#[test]
+fn float64_fill_roundtrip() {
+    use crate::testutil::{assert_fill_bits, float64_fills};
+
+    for fill in float64_fills() {
+        // Object-valued metadata exercises Kerchunk's JSON re-serialization.
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "refs": {".zarray": {
+                "zarr_format": 2, "shape": [1], "chunks": [1], "dtype": "<f8",
+                "fill_value": fill, "order": "C", "filters": null, "compressor": null
+            }}
+        }))
+        .unwrap();
+        let store = parse(MemoryStore::new(), "refs.json", &manifest).unwrap();
+        let hierarchy = run(store.open_hierarchy()).unwrap();
+        assert_fill_bits(hierarchy.array("").unwrap(), fill);
+        let bytes = get(&store, ".zarray").unwrap().unwrap();
+        assert_fill_bits(&crate::ArrayMeta::from_v2(&bytes, None).unwrap(), fill);
+    }
+}
