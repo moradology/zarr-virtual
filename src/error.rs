@@ -137,10 +137,17 @@ impl Error {
         key: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        let mut err = Self::new(ErrorKind::Backend, "transport failure");
-        err.inner.key = Some(key.into());
-        err.inner.source = Some(Box::new(source));
-        err
+        Self::new(ErrorKind::Backend, "transport failure")
+            .with_key(key)
+            .with_source(source)
+    }
+
+    pub(crate) fn with_source(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.inner.source = Some(Box::new(source));
+        self
     }
 
     /// Attach the key (or URI) the error concerns, replacing any previous one.
@@ -263,7 +270,7 @@ impl std::error::Error for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
-        Self::invalid_metadata(format!("invalid JSON: {err}"))
+        Self::invalid_metadata("invalid JSON").with_source(err)
     }
 }
 
@@ -290,6 +297,22 @@ mod tests {
         let src = std::error::Error::source(&err).expect("backend source");
         assert_eq!(src.downcast_ref::<Custom>().map(|c| c.0), Some(403));
         assert!(std::error::Error::source(&Error::forbidden("x", "denied")).is_none());
+    }
+
+    #[test]
+    fn json_error_preserves_source_without_repeating_it() {
+        use std::error::Error as _;
+
+        let json = serde_json::from_str::<serde_json::Value>("[\n  ?]").unwrap_err();
+        let err = Error::from(json);
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+        let source = err
+            .source()
+            .and_then(|s| s.downcast_ref::<serde_json::Error>())
+            .expect("JSON source");
+        assert_eq!((source.line(), source.column()), (2, 3));
+        assert!(source.is_syntax());
+        assert_eq!(err.to_string(), "invalid metadata: invalid JSON");
     }
 
     #[test]

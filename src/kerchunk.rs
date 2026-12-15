@@ -279,9 +279,8 @@ impl<S: Store> KerchunkBuilder<S> {
                 match (&loc, name) {
                     (ChunkLocation::Inline(bytes), ".zgroup" | ".zarray" | ".zattrs") => {
                         let v = crate::json_lenient::from_slice(bytes).map_err(|e| {
-                            Error::invalid_metadata(format!(
-                                "invalid JSON metadata for {key:?}: {e}"
-                            ))
+                            Error::invalid_metadata(format!("invalid JSON metadata for {key:?}"))
+                                .with_source(e)
                         })?;
                         v2_inline.push((key.clone(), v));
                     }

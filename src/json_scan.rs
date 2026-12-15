@@ -112,7 +112,7 @@ impl Scanner<'_> {
         let start = self.i;
         self.string()?;
         let key = serde_json::from_str::<String>(&self.s[start..self.i])
-            .map_err(|e| self.err(&format!("bad object key ({e})")))?;
+            .map_err(|e| self.err("bad object key").with_source(e))?;
         self.ws();
         if !self.eat(b':') {
             return Err(self.err("expected ':'"));
