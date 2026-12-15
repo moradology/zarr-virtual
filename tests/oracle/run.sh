@@ -12,6 +12,7 @@ if [[ -e "$out/kerchunk" || -e "$out/icechunk" ]]; then
   exit 1
 fi
 mkdir -p "$out"
+out="$(cd "$out" && pwd -P)"
 
 # Reference pins. Bump deliberately; the oracle is only meaningful against known versions.
 FSSPEC=2026.9.0
