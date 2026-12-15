@@ -715,3 +715,98 @@ fn non_finite_tokens_are_only_values_of_metadata_and_nothing_else_is_relaxed() {
         );
     }
 }
+
+#[test]
+fn coordinate_index_matches_checked_keys() {
+    use serde_json::json;
+    fn check<const N: usize>(v3: bool, sep: char) {
+        let shape = vec![23; N];
+        let chunks = vec![2; N];
+        let (metadata, prefix, encoding) = if v3 {
+            (
+                json!({"zarr.json": {
+                    "zarr_format":3, "node_type":"array", "shape":shape, "data_type":"uint8",
+                    "chunk_grid":{"name":"regular","configuration":{"chunk_shape":chunks}},
+                    "chunk_key_encoding":{"name":"default","configuration":{"separator":sep}},
+                    "fill_value":0, "codecs":[{"name":"bytes"}]
+                }}),
+                "",
+                ChunkKeyEncoding::Default { separator: sep },
+            )
+        } else {
+            (
+                json!({".zgroup":{"zarr_format":2}, "a/.zarray":{
+                    "zarr_format":2, "shape":shape, "chunks":chunks, "dtype":"|u1",
+                    "compressor":null, "filters":null, "order":"C", "fill_value":0,
+                    "dimension_separator":sep
+                }}),
+                "a/",
+                ChunkKeyEncoding::V2 { separator: sep },
+            )
+        };
+        let mut refs = metadata;
+        for (n, loc) in [
+            json!(""),
+            json!("base64:AQID"),
+            json!(["s3://bucket/data", 12, 3]),
+            json!(["s3://bucket/data", 15, 0]),
+            json!(["s3://bucket/whole"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            refs[format!("{prefix}{}", encoding.key(&[n as u64; N]))] = loc;
+        }
+        let last = std::array::from_fn::<_, N, _>(|i| 11 - i as u64);
+        refs[format!("{prefix}{}", encoding.key(&last))] = json!(["s3://bucket/data", 15, 7]);
+        let hole = format!("{prefix}{}", encoding.key(&[7; N]));
+        for alias in ["07", "+7", "7/", "7.0"] {
+            refs[hole.replacen('7', alias, 1)] = json!("wrong");
+        }
+        let store = parse(
+            MemoryStore::new(),
+            "refs.json",
+            &serde_json::to_vec(&json!({"version":1,"refs":refs})).unwrap(),
+        )
+        .unwrap();
+        let hierarchy = run(store.open_hierarchy()).unwrap();
+        let array = hierarchy.array_ref(prefix).unwrap();
+        let index = store.coordinate_index::<N>(array).unwrap();
+        let coords = [last, [7; N], [0; N], [2; N], [1; N], [3; N], [4; N], last];
+        let mut out = Vec::new();
+        index.resolve_coords_batch(&coords, &mut out).unwrap();
+        let expected: Vec<_> = coords
+            .iter()
+            .map(|c| {
+                let key = array.chunk_key(&c.map(|v| v as usize)).unwrap();
+                run(store.resolve(&key)).unwrap()
+            })
+            .collect();
+        assert_eq!(out, expected);
+        assert!(out[1].is_none());
+        assert_eq!(out.iter().flatten().count(), 7);
+        index.resolve_coords_batch(&[], &mut out).unwrap();
+        assert!(out.is_empty());
+        for bad in [12, u64::MAX] {
+            assert_eq!(
+                index
+                    .resolve_coords_batch(&[[bad; N]], &mut out)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            store.coordinate_index::<0>(array).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    for sep in ['/', '.'] {
+        for v3 in [true, false] {
+            check::<1>(v3, sep);
+            check::<2>(v3, sep);
+            check::<3>(v3, sep);
+            check::<4>(v3, sep);
+        }
+    }
+}

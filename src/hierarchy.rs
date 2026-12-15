@@ -514,7 +514,8 @@ impl ZarrHierarchy {
         array.chunk_key(coords)
     }
 
-    fn array_ref(&self, path: &str) -> Option<ArrayRef<'_>> {
+    /// Borrow an array together with its normalized path.
+    pub fn array_ref(&self, path: &str) -> Option<ArrayRef<'_>> {
         let (path, node) = self.nodes.get_key_value(normalize_path(path))?;
         match node {
             ZarrNode::Array(meta) => Some(ArrayRef {
@@ -565,23 +566,38 @@ impl<'a> ArrayRef<'a> {
     /// Returns [`ErrorKind::InvalidInput`] if `coords.len()` differs from the array rank, or any
     /// `coords[i]` is not below the chunk-grid size `ceil(shape[i] / chunk_shape[i])`.
     pub fn chunk_key(&self, coords: &[usize]) -> Result<String, Error> {
+        self.validate_rank(coords.len())?;
+        let index: Vec<_> = coords.iter().map(|&c| c as u64).collect();
+        self.validate_bounds(&index)?;
+        Ok(self.key_unchecked(&index))
+    }
+
+    pub(crate) fn key_unchecked(&self, index: &[u64]) -> String {
+        join_path(self.path, &self.meta.chunk_key.key(index))
+    }
+
+    pub(crate) fn validate_rank(&self, rank: usize) -> Result<(), Error> {
         let meta = self.meta;
-        if coords.len() != meta.shape.len() {
+        if rank != meta.shape.len() {
             return Err(Error::invalid_input(format!(
                 "chunk coordinates have rank {} but array {:?} has rank {}",
-                coords.len(),
+                rank,
                 self.path,
                 meta.shape.len()
             )));
         }
-        let mut index = Vec::with_capacity(coords.len());
+        Ok(())
+    }
+
+    pub(crate) fn validate_bounds(&self, coords: &[u64]) -> Result<(), Error> {
+        debug_assert_eq!(coords.len(), self.rank());
+        let meta = self.meta;
         for (axis, ((&c, &dim), &chunk)) in coords
             .iter()
             .zip(&meta.shape)
             .zip(&meta.chunk_shape)
             .enumerate()
         {
-            let c = c as u64;
             // `chunk_shape` entries are validated positive at parse time.
             let grid = dim.div_ceil(chunk);
             if c >= grid {
@@ -590,10 +606,8 @@ impl<'a> ArrayRef<'a> {
                     self.path
                 )));
             }
-            index.push(c);
         }
-        let key = meta.chunk_key.key(&index);
-        Ok(join_path(self.path, &key))
+        Ok(())
     }
 }
 
