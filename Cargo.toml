@@ -38,7 +38,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true, default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", optional = true, default-features = false, features = ["alloc"] }
 blosc-decode = { version = "0.1", default-features = false, features = ["zstd"], optional = true }
 bytes = { version = "1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
