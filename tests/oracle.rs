@@ -8,8 +8,9 @@
 //! tests/oracle/run.sh            # generates fixtures, then runs this test
 //! ```
 //!
-//! or, with fixtures already generated, `ZARR_VIRTUAL_ORACLE_DIR=<dir> cargo test --test oracle
-//! -- --ignored`. Expectations (the *reference* behaviour) come only from the Python generators;
+//! With fixtures already generated, run
+//! `ZARR_VIRTUAL_ORACLE_DIR=<dir> cargo test --features icechunk-dictionaries --test oracle -- --ignored`.
+//! Expectations (the *reference* behaviour) come only from the Python generators;
 //! authorization expectations deliberately stay in the recording-mock tests, so the I/O policy
 //! used here (local files allowed) can never decide a security result.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

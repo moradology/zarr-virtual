@@ -54,7 +54,10 @@ fn hot_paths_are_zero_alloc_and_zero_copy() {
     #[cfg(feature = "kerchunk")]
     check_kerchunk_store();
     #[cfg(all(feature = "icechunk", feature = "__fixtures"))]
-    check_icechunk_store();
+    {
+        check_icechunk_store();
+        check_icechunk_metadata_allocation();
+    }
     check_dyn_store_and_dyn_resolver();
 }
 
@@ -339,6 +342,31 @@ fn check_kerchunk_store() {
         let r = block_on(kc_s3.get("a/missing", opts)).unwrap();
         black_box(r);
     });
+}
+
+#[cfg(all(feature = "icechunk", feature = "__fixtures"))]
+fn check_icechunk_metadata_allocation() {
+    use zarr_virtual::ErrorKind;
+    use zarr_virtual::fixture::{MANIFEST_FILE_TYPE, unwrap_icechunk_file, wrap_icechunk_binary};
+
+    // An empty raw block with a forged 32 MiB content size. Neither a single segment
+    // nor a small explicit window should cause allocation of the full allowed output.
+    let cap = 32 * 1024 * 1024u32;
+    for descriptor in [0xa0, 0x80] {
+        let mut raw = wrap_icechunk_binary(MANIFEST_FILE_TYPE, false, &[]);
+        *raw.last_mut().unwrap() = 1; // Zstd compression
+        raw.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, descriptor]);
+        if descriptor == 0x80 {
+            raw.push(0x08);
+        }
+        raw.extend_from_slice(&cap.to_le_bytes());
+        raw.extend_from_slice(&[1, 0, 0]);
+        let region = Region::new(GLOBAL);
+        let err = unwrap_icechunk_file(&raw, MANIFEST_FILE_TYPE, cap as usize).unwrap_err();
+        let stats = region.change();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+        assert!(stats.bytes_allocated < 1024 * 1024, "{stats:?}");
+    }
 }
 
 #[cfg(all(feature = "icechunk", feature = "__fixtures"))]

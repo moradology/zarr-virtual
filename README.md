@@ -134,7 +134,10 @@ The crate does no I/O, so network adapters must still check *resolved* addresses
 | Feature | Default | Enables |
 |---|---|---|
 | `kerchunk` | yes | `KerchunkStore` (pulls in `base64`) |
-| `icechunk` | yes | `IcechunkStore` (pulls in `ruzstd`) |
+| `icechunk` | yes | `IcechunkStore` with Zstd metadata decoding via `blosc-decode` |
+| `icechunk-dictionaries` | no | `icechunk` plus trained Zstd dictionaries for compressed v2 virtual chunk locations via `ruzstd` |
+
+Enable `icechunk-dictionaries` for repositories with compressed virtual chunk locations. Icechunk 2.x can write these by default starting at 1,000 virtual references per manifest. Without the feature, reading such a manifest returns `ErrorKind::Unsupported`.
 
 With `default-features = false` you keep the `Store` / `ChunkResolver` traits, `VirtualStore`, `MemoryStore`, hierarchy discovery and metadata parsing. `serde_json` (`serde_json::Value` in metadata types) and `bytes` (`Bytes` payloads) are public dependencies and follow their 1.x semver.
 
@@ -144,7 +147,7 @@ MSRV: Rust 1.88.
 
 - **Read-only.** If you need commits, transactions, or writes, use the official `icechunk` crate.
 - **No chunk codecs or sharding.** This resolves and fetches raw chunk bytes and array metadata JSON; decode them with `zarrs`, `blosc-decode`, etc.
-- **Not a full Icechunk client.** The FlatBuffer and FlexBuffers parsers are hand-written and track the published format. Compressed location dictionaries and non-regular chunk grids return `ErrorKind::Unsupported`.
+- **Not a full Icechunk client.** The FlatBuffer and FlexBuffers parsers are hand-written and track the published format. Non-regular chunk grids return `ErrorKind::Unsupported`.
 
 ## Testing
 

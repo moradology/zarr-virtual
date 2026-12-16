@@ -162,7 +162,9 @@
 //! # Cargo features
 //!
 //! - `kerchunk` (default): [`KerchunkStore`] (pulls in `base64`).
-//! - `icechunk` (default): [`IcechunkStore`] (pulls in `ruzstd`).
+//! - `icechunk` (default) provides [`IcechunkStore`] with Zstd metadata decoding via `blosc-decode`.
+//! - `icechunk-dictionaries` enables `icechunk` and adds `ruzstd` for compressed v2 virtual
+//!   chunk locations. Without it, manifests using these locations return [`ErrorKind::Unsupported`].
 //!
 //! With `default-features = false` the [`Store`] and [`ChunkResolver`] traits,
 //! [`VirtualStore`], [`MemoryStore`], hierarchy discovery and metadata parsing remain available.

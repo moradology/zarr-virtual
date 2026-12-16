@@ -37,4 +37,4 @@ for spec in 1 2; do
 done
 
 cd "$repo"
-ZARR_VIRTUAL_ORACLE_DIR="$out" cargo test --test oracle -- --ignored --nocapture
+ZARR_VIRTUAL_ORACLE_DIR="$out" cargo test --features icechunk-dictionaries --test oracle -- --ignored --nocapture

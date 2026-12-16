@@ -1131,6 +1131,100 @@ fn icechunk_file_header_is_validated_and_decompression_is_capped() {
 }
 
 #[test]
+fn zstd_metadata_shares_one_limit_across_frames() {
+    let empty = zstd_raw_frame(b"", None);
+    assert_eq!(zstd_decompress_capped(&empty, 0).unwrap(), b"");
+    let mut frames = zstd_raw_frame(b"abc", None);
+    frames.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 42]);
+    frames.extend_from_slice(&zstd_windowed_frame(0x08, &[(BLOCK_RAW, 3, b"def")]));
+    assert_eq!(zstd_decompress_capped(&frames, 6).unwrap(), b"abcdef");
+    for cap in [0, 2, 3, 5] {
+        let err = zstd_decompress_capped(&frames, cap).unwrap_err();
+        assert_eq!(err.limit_exceeded(), Some((cap as u64 + 1, cap as u64)));
+    }
+    frames.pop();
+    assert_eq!(
+        zstd_decompress_capped(&frames, 6).unwrap_err().kind(),
+        ErrorKind::InvalidMetadata
+    );
+}
+
+#[test]
+fn zstd_metadata_bounds_declared_and_streaming_output() {
+    // A streaming encoder can omit the size. Two tiny RLE blocks expand to 256 KiB.
+    let run = 128 * 1024;
+    let frame = zstd_windowed_frame(0x38, &[(BLOCK_RLE, run, b"x".as_slice()); 2]);
+    let len = 2 * run as usize;
+    assert_eq!(
+        zstd_decompress_capped(&frame, len).unwrap(),
+        vec![b'x'; len]
+    );
+    let err = zstd_decompress_capped(&frame, len - 1).unwrap_err();
+    assert_eq!(err.limit_exceeded(), Some((len as u64, len as u64 - 1)));
+
+    // The same blocks with a declared size, with and without an explicit window.
+    for descriptor in [0xa0, 0x80] {
+        let mut declared = vec![0x28, 0xb5, 0x2f, 0xfd, descriptor];
+        if descriptor == 0x80 {
+            declared.push(0x38);
+        }
+        declared.extend_from_slice(&(len as u32).to_le_bytes());
+        declared.extend_from_slice(&frame[6..]);
+        assert_eq!(
+            zstd_decompress_capped(&declared, len).unwrap(),
+            vec![b'x'; len]
+        );
+        let err = zstd_decompress_capped(&declared, len - 1).unwrap_err();
+        assert_eq!(err.limit_exceeded(), Some((len as u64, len as u64 - 1)));
+    }
+
+    // Neither a single segment nor an explicit small window makes this size safe.
+    for descriptor in [0xe0, 0xc0] {
+        let mut huge = vec![0x28, 0xb5, 0x2f, 0xfd, descriptor];
+        if descriptor == 0xc0 {
+            huge.push(0x08);
+        }
+        huge.extend_from_slice(&u64::MAX.to_le_bytes());
+        huge.extend_from_slice(&[1, 0, 0]);
+        let err = zstd_decompress_capped(&huge, 4096).unwrap_err();
+        assert_eq!(err.limit_exceeded(), Some((4097, 4096)));
+        // Only a 64-bit cap can accommodate the declaration.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            zstd_decompress_capped(&huge, usize::MAX)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
+    }
+    let small = zstd_raw_frame(b"x", None);
+    let decoded = zstd_decompress_capped(&small, usize::MAX).unwrap();
+    assert_eq!(decoded, b"x");
+    assert!(decoded.capacity() < 1024);
+}
+
+#[test]
+fn zstd_metadata_rejects_corrupt_and_truncated_frames() {
+    let invalid = |src: &[u8]| {
+        let err = zstd_decompress_capped(src, 4096).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
+    };
+    let mut frame = zstd_raw_frame(b"abc", None);
+    for cut in 0..frame.len() {
+        invalid(&frame[..cut]);
+    }
+    invalid(&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    invalid(&[0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0]);
+    frame[5] += 1;
+    invalid(&frame);
+    frame[5] -= 1;
+    frame[4] |= 4; // content checksum present, but incorrect
+    frame.extend_from_slice(&[0; 4]);
+    invalid(&frame);
+    invalid(&zstd_windowed_frame(0x70, &[(BLOCK_RAW, 1, b"x")]));
+}
+
+#[test]
 fn truncated_flatbuffers_are_rejected_without_panicking() {
     let snap = simple_snapshot([3; 12], [4; 12], [5; 8]);
     let man = build_icechunk_manifest(
@@ -4626,6 +4720,7 @@ fn real_compressed_manifest() -> Vec<u8> {
         .collect()
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 fn real_location(i: u32) -> String {
     format!(
         "s3://zv-fixture-bucket/zarr-virtual/issue-83/year={}/part-{:05}.nc",
@@ -4652,6 +4747,7 @@ fn real_dictionary_and_frames() -> (Vec<u8>, Vec<Vec<u8>>) {
     (dictionary, frames)
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 fn virtual_parts(chunk: &DecodedChunkRef) -> (&Arc<str>, u64, u64) {
     match chunk {
         DecodedChunkRef::Virtual {
@@ -4682,6 +4778,7 @@ fn with_dictionary(dictionary: &[u8]) -> IcechunkManifestExtras {
 }
 
 /// Parse a manifest whose only chunk is the compressed location `frame`.
+#[cfg(feature = "icechunk-dictionaries")]
 fn parse_one_frame(frame: &[u8], dictionary: &[u8]) -> Result<String, Error> {
     let chunks = [TestChunk::VirtualCompressed(vec![0], frame.to_vec(), 3, 4)];
     let parsed = parse_compressed(&chunks, &with_dictionary(dictionary))?;
@@ -4706,6 +4803,7 @@ fn zstd_windowed_frame(window_descriptor: u8, blocks: &[(u8, u32, &[u8])]) -> Ve
 const BLOCK_RAW: u8 = 0;
 const BLOCK_RLE: u8 = 1;
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn real_icechunk_2_4_1_compressed_locations_decode() {
     let parsed = parse_manifest_bytes(&real_compressed_manifest(), 1 << 20).unwrap();
@@ -4723,6 +4821,7 @@ fn real_icechunk_2_4_1_compressed_locations_decode() {
     assert!(Arc::ptr_eq(a, b));
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn compressed_locations_read_through_the_store_and_obey_containers() {
     let (dictionary, frames) = real_dictionary_and_frames();
@@ -4813,6 +4912,7 @@ fn compressed_locations_read_through_the_store_and_obey_containers() {
     assert!(!backing.take_calls().iter().any(is_external));
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn compressed_location_frames_may_omit_the_dictionary_id() {
     let (dictionary, frames) = real_dictionary_and_frames();
@@ -4845,6 +4945,7 @@ fn compressed_location_frames_may_omit_the_dictionary_id() {
     assert_eq!(err.kind(), ErrorKind::InvalidMetadata, "{err}");
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn compressed_location_frames_must_match_their_declared_content_size() {
     let (dictionary, _) = real_dictionary_and_frames();
@@ -4899,6 +5000,7 @@ fn compressed_location_frames_must_match_their_declared_content_size() {
     assert_eq!(parse(&undeclared).unwrap(), "s3://bucket/x.nc");
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn compressed_location_content_checksums_are_verified() {
     let (dictionary, _) = real_dictionary_and_frames();
@@ -4977,8 +5079,17 @@ fn compressed_locations_need_a_usable_dictionary() {
         .map(|_| ())
     };
     let kind = |r: Result<(), Error>| r.unwrap_err().kind();
-    parse(Some(dictionary.clone()), None).unwrap();
-    parse(Some(dictionary.clone()), Some(1)).unwrap();
+    for algorithm in [None, Some(1)] {
+        let result = parse(Some(dictionary.clone()), algorithm);
+        #[cfg(feature = "icechunk-dictionaries")]
+        result.unwrap();
+        #[cfg(not(feature = "icechunk-dictionaries"))]
+        {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+            assert!(err.message().contains("icechunk-dictionaries"));
+        }
+    }
     // No dictionary, or a manifest that says its locations are not compressed.
     assert_eq!(kind(parse(None, None)), ErrorKind::InvalidMetadata);
     assert_eq!(kind(parse(None, Some(1))), ErrorKind::InvalidMetadata);
@@ -5064,6 +5175,7 @@ fn compressed_locations_need_a_usable_dictionary() {
     );
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn hostile_compressed_locations_are_bounded_and_never_panic() {
     let (dictionary, frames) = real_dictionary_and_frames();
@@ -5166,6 +5278,7 @@ fn hostile_compressed_locations_are_bounded_and_never_panic() {
     }
 }
 
+#[cfg(feature = "icechunk-dictionaries")]
 #[test]
 fn compressed_location_decoding_work_is_budgeted() {
     let (dictionary, frames) = real_dictionary_and_frames();
