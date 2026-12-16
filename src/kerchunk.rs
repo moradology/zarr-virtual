@@ -50,9 +50,39 @@ enum MetaMode {
     },
     /// A root v3 `zarr.json`.
     V3Root,
-    /// Some metadata lives outside the manifest (or is an explicit `.zmetadata` / nested v3
+    /// Some metadata lives outside the manifest (or is a nested `.zmetadata` / nested v3
     /// document): open by probing like any store.
     External,
+}
+
+impl MetaMode {
+    // Decide before parsing any inline v2 documents. Later external metadata or a v3 root
+    // means we only need to validate those documents, never retain their parsed values.
+    fn for_refs(refs: &serde_json::Map<String, Value>) -> Self {
+        let mut external = false;
+        for (raw_key, value) in refs {
+            let key = raw_key.trim_start_matches('/');
+            if key == "zarr.json" {
+                return Self::V3Root;
+            }
+            // Array references are external. Nested v3 or consolidated metadata also
+            // requires probing, even when its contents are inline.
+            if key.ends_with("/zarr.json")
+                || key.ends_with("/.zmetadata")
+                || (value.is_array() && is_metadata_key(key))
+            {
+                external = true;
+            }
+        }
+        if external {
+            Self::External
+        } else {
+            Self::InlineV2 {
+                entries: Vec::new(),
+                consolidated: OnceLock::new(),
+            }
+        }
+    }
 }
 
 /// A virtual Zarr store backed by a parsed Kerchunk v1 JSON reference manifest.
@@ -79,7 +109,8 @@ pub struct KerchunkStore<S> {
 
 impl<S> KerchunkStore<S> {
     /// Estimated metadata bytes retained in memory by this store (parsed references, interned
-    /// target URIs, inline payloads, and any synthesized consolidated metadata).
+    /// target URIs, inline payloads, parsed inline v2 entries, and any synthesized consolidated
+    /// metadata). Temporary JSON values used only for validation are excluded.
     pub fn retained_metadata_bytes(&self) -> usize {
         let consolidated = match &self.meta {
             MetaMode::InlineV2 { consolidated, .. } => consolidated.get().map_or(0, Bytes::len),
@@ -332,11 +363,7 @@ impl<S: Store> KerchunkBuilder<S> {
             ))?;
             refs_charged_cap = refs.capacity();
         }
-        let mut v2_inline: Vec<(String, Value)> = Vec::new();
-        let mut v2_inline_bytes = 0usize;
-        let mut v2_inline_charged_cap = 0usize;
-        let mut external_meta = false;
-        let mut v3_root = false;
+        let mut meta = MetaMode::for_refs(refs_obj);
         let mut budget = ExpansionBudget {
             per_target: limits.max_kerchunk_target_uri_bytes(),
             remaining: limits.max_kerchunk_expanded_bytes(),
@@ -355,7 +382,6 @@ impl<S: Store> KerchunkBuilder<S> {
             }
             parsed_budget.try_charge(trimmed_key.len())?;
             let key = trimmed_key.to_string();
-            v3_root |= key == "zarr.json";
 
             let loc = parse_ref_entry(
                 &key,
@@ -370,32 +396,23 @@ impl<S: Store> KerchunkBuilder<S> {
                 &mut resolve_target,
             )?;
 
-            if is_metadata_key(&key) {
-                let name = key.rsplit('/').next().unwrap_or(&key);
-                match (&loc, name) {
-                    (ChunkLocation::Inline(bytes), ".zgroup" | ".zarray" | ".zattrs") => {
-                        let v = crate::json_lenient::from_slice(bytes).map_err(|e| {
-                            Error::invalid_metadata(format!("invalid JSON metadata for {key:?}"))
-                                .with_source(e)
-                        })?;
-                        let entry_extra = key
-                            .len()
-                            .checked_add(value_heap_bytes(&v).unwrap_or(usize::MAX));
-                        parsed_budget.try_charge_opt(entry_extra)?;
-                        v2_inline_bytes =
-                            v2_inline_bytes.saturating_add(entry_extra.unwrap_or(usize::MAX));
-                        v2_inline.push((key.clone(), v));
-                        if v2_inline.capacity() > v2_inline_charged_cap {
-                            let cap_delta = (v2_inline.capacity() - v2_inline_charged_cap)
-                                .checked_mul(std::mem::size_of::<(String, Value)>());
-                            parsed_budget.try_charge_opt(cap_delta)?;
-                            v2_inline_bytes =
-                                v2_inline_bytes.saturating_add(cap_delta.unwrap_or(usize::MAX));
-                            v2_inline_charged_cap = v2_inline.capacity();
-                        }
+            if let ChunkLocation::Inline(bytes) = &loc
+                && is_v2_entry_key(&key)
+            {
+                let value = crate::json_lenient::from_slice(bytes).map_err(|e| {
+                    Error::invalid_metadata(format!("invalid JSON metadata for {key:?}"))
+                        .with_source(e)
+                })?;
+                if let MetaMode::InlineV2 { entries, .. } = &mut meta {
+                    parsed_budget.try_charge(key.len())?;
+                    parsed_budget.try_charge_opt(value_heap_bytes(&value))?;
+                    let old_cap = entries.capacity();
+                    entries.push((key.clone(), value));
+                    if entries.capacity() > old_cap {
+                        let cap_delta = (entries.capacity() - old_cap)
+                            .checked_mul(std::mem::size_of::<(String, Value)>());
+                        parsed_budget.try_charge_opt(cap_delta)?;
                     }
-                    (ChunkLocation::Inline(_), ".zmetadata") if key == ".zmetadata" => {}
-                    _ => external_meta = true,
                 }
             }
 
@@ -408,32 +425,12 @@ impl<S: Store> KerchunkBuilder<S> {
             }
         }
 
-        let (meta, retained_base_bytes) = if v3_root {
-            (
-                MetaMode::V3Root,
-                parsed_budget.used().saturating_sub(v2_inline_bytes),
-            )
-        } else if external_meta {
-            (
-                MetaMode::External,
-                parsed_budget.used().saturating_sub(v2_inline_bytes),
-            )
-        } else {
-            (
-                MetaMode::InlineV2 {
-                    entries: v2_inline,
-                    consolidated: OnceLock::new(),
-                },
-                parsed_budget.used(),
-            )
-        };
-
         Ok(KerchunkStore {
             inner,
             refs,
             meta,
             unique_external_uris: uri_interner.len(),
-            retained_base_bytes,
+            retained_base_bytes: parsed_budget.used(),
             manifest_origin: if is_remote_uri(&manifest_uri) {
                 Origin::Remote
             } else {
@@ -787,13 +784,16 @@ pub fn is_kerchunk_json_path(uri: &str) -> bool {
     lower.ends_with(".json") && !lower.ends_with("/zarr.json") && lower != "zarr.json"
 }
 
-fn is_metadata_key(key: &str) -> bool {
-    matches!(
-        key,
-        ".zgroup" | ".zarray" | ".zattrs" | ".zmetadata" | "zarr.json"
-    ) || key.ends_with("/.zgroup")
+fn is_v2_entry_key(key: &str) -> bool {
+    matches!(key, ".zgroup" | ".zarray" | ".zattrs")
+        || key.ends_with("/.zgroup")
         || key.ends_with("/.zarray")
         || key.ends_with("/.zattrs")
+}
+
+fn is_metadata_key(key: &str) -> bool {
+    is_v2_entry_key(key)
+        || matches!(key, ".zmetadata" | "zarr.json")
         || key.ends_with("/.zmetadata")
         || key.ends_with("/zarr.json")
 }
