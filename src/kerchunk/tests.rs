@@ -1023,3 +1023,84 @@ fn kerchunk_retained_metadata_bytes_and_budget_enforcement() {
         "failed .zmetadata synthesis must not cache or increase retained bytes"
     );
 }
+
+fn parse_at_retained_limit(inner: MemoryStore, manifest: &[u8]) -> KerchunkStore<MemoryStore> {
+    let parse = |cap| {
+        KerchunkStore::builder(inner.clone())
+            .endpoints(EndpointPolicy::default().local_targets(LocalTargets::AnyPath))
+            .limits(ReadLimits::default().with_max_parsed_metadata_bytes(cap))
+            .parse(manifest)
+    };
+    let retained = parse(None).unwrap().retained_metadata_bytes();
+    let store = parse(Some(retained)).unwrap();
+    assert_eq!(store.retained_metadata_bytes(), retained);
+
+    let err = parse(Some(retained - 1)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        err.limit_exceeded(),
+        Some((retained as u64, (retained - 1) as u64))
+    );
+    store
+}
+
+#[test]
+fn mixed_v2_metadata_fits_its_retained_budget() {
+    let manifest =
+        br#"{"version": 1, "refs": {".zgroup": "{\"zarr_format\":2}", ".zattrs": ["attrs"]}}"#;
+    let store = parse_at_retained_limit(MemoryStore::from([("attrs", r#"{"a":1}"#)]), manifest);
+    assert!(matches!(store.meta, MetaMode::External));
+    assert!(get(&store, ".zmetadata").unwrap().is_none());
+    let hierarchy = run(store.open_hierarchy()).unwrap();
+    assert_eq!(hierarchy.version(), ZarrVersion::V2);
+    assert_eq!(hierarchy.group("").unwrap().attributes["a"], 1);
+}
+
+#[test]
+fn v3_root_with_inline_v2_metadata_fits_its_retained_budget() {
+    let manifest = br#"{"version":1,"refs":{
+        ".zgroup":{"zarr_format":2},
+        ".zattrs":"base64:e30=",
+        "/zarr.json":{"zarr_format":3,"node_type":"group","attributes":{"v":3}}
+    }}"#;
+    let store = parse_at_retained_limit(MemoryStore::new(), manifest);
+    assert_eq!(store.version(), ZarrVersion::V3);
+    assert_eq!(get(&store, ".zattrs").unwrap().unwrap(), b"{}"[..]);
+    assert!(get(&store, ".zmetadata").unwrap().is_none());
+    let hierarchy = run(store.open_hierarchy()).unwrap();
+    assert_eq!(hierarchy.version(), ZarrVersion::V3);
+    assert_eq!(hierarchy.group("").unwrap().attributes["v"], 3);
+}
+
+#[test]
+fn late_external_metadata_keeps_only_inline_payload_bytes() {
+    // Equal-length chunk keys give the same retained cost without any parsed v2 entries.
+    let manifest = |name: &str| {
+        let mut refs = serde_json::Map::new();
+        for i in 0..32 {
+            refs.insert(
+                format!("a{i}/{name}"),
+                serde_json::json!(r#"{"x":[1,2,3]}"#),
+            );
+        }
+        refs.insert("z/.zarray".into(), serde_json::json!(["array", 0, 8]));
+        serde_json::to_vec(&serde_json::json!({"version":1, "refs":refs})).unwrap()
+    };
+    let store = parse_at_retained_limit(MemoryStore::new(), &manifest(".zattrs"));
+    let control = parse(MemoryStore::new(), "", &manifest("payload")).unwrap();
+    assert_eq!(
+        store.retained_metadata_bytes(),
+        control.retained_metadata_bytes()
+    );
+}
+
+#[test]
+fn mixed_metadata_still_validates_inline_v2_json() {
+    for manifest in [
+        r#"{"version":1,"refs":{".zattrs":["attrs"],".zgroup":"{"}}"#,
+        r#"{"version":1,"refs":{".zattrs":"{","zarr.json":{}}}"#,
+    ] {
+        let err = parse(MemoryStore::new(), "", manifest.as_bytes()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMetadata);
+    }
+}
