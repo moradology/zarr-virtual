@@ -32,5 +32,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "hierarchy_equivalence"
+path = "fuzz_targets/hierarchy_equivalence.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1
