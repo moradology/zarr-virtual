@@ -106,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [kerchunk_policy, icechunk_snapshot]
+        target: [kerchunk_policy, icechunk_snapshot, hierarchy_equivalence]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
