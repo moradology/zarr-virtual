@@ -1061,6 +1061,32 @@ fn v2_repo_file_resolves_branches_without_ref_objects() {
 // ============================================================================
 
 #[test]
+fn metadata_zstd_requires_one_intact_frame() {
+    let mut frame = zstd_raw_frame(b"s3://bucket/x.nc", None);
+    frame[4] |= 4; // Content_Checksum_flag
+    frame.extend_from_slice(&[0xE9, 0x6D, 0xB0, 0x85]);
+    assert_eq!(
+        zstd_decompress_capped(&frame, 16).unwrap(),
+        b"s3://bucket/x.nc"
+    );
+    let invalid = |bytes: &[u8]| {
+        assert_eq!(
+            zstd_decompress_capped(bytes, usize::MAX)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidMetadata
+        );
+    };
+    invalid(&[&frame[..], &frame[..]].concat());
+    invalid(&frame[..frame.len() - 1]);
+    frame[5] += 1;
+    invalid(&frame);
+    frame[5] -= 1;
+    *frame.last_mut().unwrap() ^= 1;
+    invalid(&frame);
+}
+
+#[test]
 fn icechunk_file_header_is_validated_and_decompression_is_capped() {
     let payload = vec![0x42u8; 4096];
     for zstd in [false, true] {
@@ -4808,6 +4834,25 @@ fn compressed_locations_read_through_the_store_and_obey_containers() {
         ErrorKind::Forbidden
     );
     assert!(!backing.take_calls().iter().any(is_external));
+}
+
+#[test]
+fn concatenated_trained_frames_reset_history_and_charge_each_frame() {
+    let (dictionary, frames) = real_dictionary_and_frames();
+    let mut multi = frames[0].clone();
+    multi.extend_from_slice(&[0x5f, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    // Omit the second frame's dictionary ID while retaining its dictionary references.
+    let mut second = frames[1].clone();
+    second[4] &= !3;
+    second.drain(5..9);
+    multi.extend_from_slice(&second);
+    let mut decoder = LocationDecoder::new(&dictionary, 4096).unwrap();
+    let expected = format!("{}{}", real_location(0), real_location(1));
+    assert_eq!(&*decoder.decode(&multi).unwrap(), expected);
+    assert_eq!(
+        decoder.work_cap - decoder.work_left,
+        3 * dictionary.len() as u64
+    );
 }
 
 #[test]

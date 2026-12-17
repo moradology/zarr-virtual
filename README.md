@@ -152,7 +152,7 @@ The crate does no I/O, so network adapters must still check *resolved* addresses
 | Feature | Default | Enables |
 |---|---|---|
 | `kerchunk` | yes | `KerchunkStore` (pulls in `base64`) |
-| `icechunk` | yes | `IcechunkStore` (pulls in `ruzstd`) |
+| `icechunk` | yes | `IcechunkStore` (pulls in `blosc-decode`, Zstd only) |
 
 With `default-features = false` you keep the `Store` / `ChunkResolver` traits, `VirtualStore`, `MemoryStore`, hierarchy discovery and metadata parsing. `serde_json` (`serde_json::Value` in metadata types) and `bytes` (`Bytes` payloads) are public dependencies and follow their 1.x semver.
 

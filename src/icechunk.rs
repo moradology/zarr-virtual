@@ -25,10 +25,10 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use blosc_decode::zstd;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
@@ -424,7 +424,7 @@ pub(crate) fn encode_crockford(bytes: &[u8]) -> String {
 // ============================================================================
 
 /// Minimum zstd window limit, so small caps still accept frames from streaming encoders.
-const MIN_ZSTD_WINDOW_ALLOWANCE: u64 = 8 * 1024 * 1024;
+const MIN_ZSTD_WINDOW_ALLOWANCE: usize = 8 * 1024 * 1024;
 
 fn manifest_limit(observed: usize, cap: usize) -> Error {
     Error::limit(
@@ -436,28 +436,15 @@ fn manifest_limit(observed: usize, cap: usize) -> Error {
 
 /// Decompress a Zstd frame, failing once the output would exceed `cap` bytes.
 fn zstd_decompress_capped(payload: &[u8], cap: usize) -> Result<Vec<u8>, Error> {
-    let decode_err = |detail: String| {
-        Error::invalid_metadata(format!("cannot decompress Icechunk metadata: {detail}"))
-    };
-    // The decoder buffers a whole window (plus blocks) internally before yielding bytes, so the
-    // window limit, not just the `Read` cap below, bounds its allocation. Frames that declare a
-    // window beyond the cap (floored at a small allowance for streaming encoders) are refused.
-    let window = u64::try_from(cap).unwrap_or(u64::MAX).clamp(
-        MIN_ZSTD_WINDOW_ALLOWANCE,
-        ruzstd::decoding::DEFAULT_MAX_WINDOW_SIZE,
-    );
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(payload, window)
-        .map_err(|e| decode_err(e.to_string()))?;
-    let mut out = Vec::new();
-    decoder
-        .by_ref()
-        .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| decode_err(e.to_string()))?;
-    if out.len() > cap {
-        return Err(manifest_limit(out.len(), cap));
-    }
-    Ok(out)
+    // The growing decoder enforces a 128 MiB window. Apply our tighter per-object
+    // bound before decoding, even for frames without a declared content size.
+    let window = cap.clamp(MIN_ZSTD_WINDOW_ALLOWANCE, 128 * 1024 * 1024);
+    zstd::validate_frame_header(payload, window)
+        .and_then(|_| zstd::decompress_capped(payload, cap))
+        .map_err(|e| match e {
+            zstd::Error::OutputTooSmall => manifest_limit(cap.saturating_add(1), cap),
+            _ => Error::invalid_metadata(format!("cannot decompress Icechunk metadata: {e}")),
+        })
 }
 
 /// Upper bound on the raw (on-disk) size of an Icechunk metadata object whose decoded payload is
@@ -1239,12 +1226,10 @@ const MAX_COMPRESSED_LOCATION_BYTES: usize = 1024;
 /// Largest accepted `Manifest.location_dictionary`. Icechunk trains 16 KiB dictionaries by
 /// default (`dictionary_max_size_bytes`); Zstd's own trainer defaults to 110 KiB.
 const MAX_LOCATION_DICTIONARY_BYTES: usize = 1024 * 1024;
-/// Zstd window a compressed location may declare. A location is at most
-/// [`MAX_COMPRESSED_LOCATION_BYTES`] long, so real frames need next to nothing; this is the
-/// most a hostile frame can make the decoder buffer before its output is seen to be oversized.
-const MAX_LOCATION_WINDOW_BYTES: u64 = 1024 * 1024;
-/// Decoding one location costs time proportional to the dictionary (the decoder is re-primed
-/// with it for every frame), so a manifest may spend at most this many dictionary bytes per
+/// Maximum declared Zstd window for a compressed location.
+const MAX_LOCATION_WINDOW_BYTES: usize = 1024 * 1024;
+/// Charge each frame conservatively for the full dictionary, even though the decoder
+/// shares its history. A manifest may spend at most this many dictionary bytes per
 /// byte of [`ReadLimits::max_manifest_bytes`] on distinct compressed locations. At the default
 /// 32 MiB limit that is 16 GiB of priming: about a million distinct locations against a default
 /// 16 KiB dictionary, more than a 32 MiB manifest can hold.
@@ -1257,8 +1242,8 @@ const LOCATION_DICTIONARY_WORK_PER_MANIFEST_BYTE: u64 = 512;
 /// window, the decoded length ([`MAX_COMPRESSED_LOCATION_BYTES`]) and the total priming work.
 /// Identical compressed bytes (many chunks in one object) are decoded once and share an `Arc`.
 struct LocationDecoder<'a> {
-    decoder: ruzstd::decoding::FrameDecoder,
-    dictionary_id: u32,
+    dictionary: zstd::ZstdDictionary,
+    scratch: zstd::ZstdScratch,
     dictionary_len: u64,
     /// Remaining priming work, in dictionary bytes.
     work_left: u64,
@@ -1269,7 +1254,7 @@ struct LocationDecoder<'a> {
 impl std::fmt::Debug for LocationDecoder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocationDecoder")
-            .field("dictionary_id", &self.dictionary_id)
+            .field("dictionary_id", &self.dictionary.id())
             .field("dictionary_len", &self.dictionary_len)
             .field("work_left", &self.work_left)
             .finish_non_exhaustive()
@@ -1279,7 +1264,6 @@ impl std::fmt::Debug for LocationDecoder<'_> {
 impl<'a> LocationDecoder<'a> {
     /// `max_manifest_bytes` is the decoded-manifest size limit, which scales the work budget.
     fn new(dictionary: &[u8], max_manifest_bytes: usize) -> Result<Self, Error> {
-        use ruzstd::decoding::errors::DictionaryDecodeError;
         if dictionary.len() > MAX_LOCATION_DICTIONARY_BYTES {
             return Err(Error::limit(
                 "Icechunk location dictionary bytes",
@@ -1287,26 +1271,21 @@ impl<'a> LocationDecoder<'a> {
                 MAX_LOCATION_DICTIONARY_BYTES as u64,
             ));
         }
-        let dict = ruzstd::decoding::Dictionary::decode_dict(dictionary).map_err(|e| match e {
-            // Without the magic number Zstd would use the bytes as a "raw content" dictionary.
-            // Icechunk only ever writes trained dictionaries.
-            DictionaryDecodeError::BadMagicNum { .. } => Error::unsupported(
+        // A truncated dictionary header is corrupt. A complete header without
+        // the trained dictionary magic denotes unsupported raw content.
+        if dictionary.len() >= 8 && !dictionary.starts_with(&0xEC30_A437u32.to_le_bytes()) {
+            return Err(Error::unsupported(
                 "Icechunk location dictionary is not a trained Zstd dictionary (raw-content dictionaries are not supported)",
-            ),
-            other => fb_err(format!("invalid Icechunk location dictionary: {other}")),
-        })?;
-        let dictionary_id = dict.id;
-        let mut decoder = ruzstd::decoding::FrameDecoder::new();
-        decoder.set_max_window_size(MAX_LOCATION_WINDOW_BYTES);
-        decoder
-            .add_dict(dict)
+            ));
+        }
+        let dict = zstd::ZstdDictionary::parse(dictionary)
             .map_err(|e| fb_err(format!("invalid Icechunk location dictionary: {e}")))?;
         let work_cap = u64::try_from(max_manifest_bytes)
             .unwrap_or(u64::MAX)
             .saturating_mul(LOCATION_DICTIONARY_WORK_PER_MANIFEST_BYTE);
         Ok(Self {
-            decoder,
-            dictionary_id,
+            dictionary: dict,
+            scratch: zstd::ZstdScratch::new(),
             dictionary_len: dictionary.len() as u64,
             work_left: work_cap,
             work_cap,
@@ -1339,20 +1318,10 @@ impl<'a> LocationDecoder<'a> {
     /// Like `ZSTD_decompress`, accepts concatenated and skippable frames; fails with
     /// [`ErrorKind::LimitExceeded`] as soon as the output is known not to fit.
     fn decompress(&mut self, mut src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        use ruzstd::decoding::BlockDecodingStrategy;
-        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-        let bad = |detail: String| fb_err(format!("invalid compressed chunk location: {detail}"));
         let cap = out.len();
-        let too_long = |observed: usize| {
-            Error::limit(
-                "Icechunk compressed chunk location bytes",
-                observed as u64,
-                cap as u64,
-            )
-        };
         let mut written = 0usize;
         while !src.is_empty() {
-            // Priming the decoder copies the dictionary: charge it before doing it.
+            // Charge every frame, including skippable ones, before inspecting it.
             let cost = self.dictionary_len.max(1);
             if self.work_left < cost {
                 return Err(Error::limit(
@@ -1362,80 +1331,103 @@ impl<'a> LocationDecoder<'a> {
                 ));
             }
             self.work_left -= cost;
-            // Frame_Header_Descriptor (meaningless for a skippable frame, which `reset` reports).
-            // Bits 0-1: whether the frame names its dictionary. Zstd uses the loaded dictionary
-            // either way (and refuses a frame naming another one).
-            let descriptor = src.get(4).copied().unwrap_or(0);
-            let names_dictionary = descriptor & 0b11 != 0;
-            // Bit 2: a content checksum follows the last block. Bits 6-7 / bit 5: the header
-            // declares the content size (`Frame_Content_Size_flag` or `Single_Segment_flag`).
-            let has_checksum = descriptor & 0b100 != 0;
-            let declares_size = descriptor >> 6 != 0 || descriptor & 0b10_0000 != 0;
-            let frame_start = written;
-            match self.decoder.reset(&mut src) {
-                Ok(()) => {}
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    src = src
-                        .get(length as usize..)
-                        .ok_or_else(|| bad("truncated skippable frame".into()))?;
-                    continue;
-                }
-                Err(e) => return Err(bad(e.to_string())),
+            let (frame, rest) = split_location_frame(src, cap, written)?;
+            src = rest;
+            if frame.is_empty() {
+                continue; // skippable
             }
-            if !names_dictionary {
-                self.decoder
-                    .force_dict(self.dictionary_id)
-                    .map_err(|e| bad(e.to_string()))?;
-            }
-            loop {
-                // One block at a time: a block decodes to at most 128 KiB, and anything beyond
-                // the (capped) window shows up in `can_collect` before the frame ends.
-                let finished = self
-                    .decoder
-                    .decode_blocks(&mut src, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(|e| bad(e.to_string()))?;
-                let pending = self.decoder.can_collect();
-                if pending > cap - written {
-                    return Err(too_long(written.saturating_add(pending)));
-                }
-                if finished {
-                    break;
-                }
-            }
-            while self.decoder.can_collect() > 0 {
-                let n = self
-                    .decoder
-                    .read(&mut out[written..])
-                    .map_err(|e| bad(e.to_string()))?;
-                if n == 0 {
-                    return Err(too_long(written.saturating_add(self.decoder.can_collect())));
-                }
-                written += n;
-            }
-            // `ruzstd` reads the declared content size and the checksum but verifies neither;
-            // libzstd (and so Icechunk) refuses a frame that contradicts either one.
-            let frame_len = (written - frame_start) as u64;
-            let declared = self.decoder.content_size();
-            if declares_size && declared != frame_len {
-                return Err(bad(format!(
-                    "frame declares {declared} content bytes but decodes to {frame_len}"
-                )));
-            }
-            // The checksum is the low 32 bits of the xxHash64 of the frame's content, which the
-            // decoder has hashed in full now that everything is collected.
-            if has_checksum
-                && (self.decoder.get_checksum_from_data().is_none()
-                    || self.decoder.get_checksum_from_data()
-                        != self.decoder.get_calculated_checksum())
-            {
-                return Err(bad("content checksum mismatch".into()));
-            }
+            written += zstd::decompress_with_dict_into(
+                frame,
+                &self.dictionary,
+                &mut out[written..],
+                MAX_LOCATION_WINDOW_BYTES,
+                &mut self.scratch,
+            )
+            .map_err(|e| match e {
+                zstd::Error::OutputTooSmall => location_limit(cap + 1, cap),
+                _ => bad_location_frame(e),
+            })?;
         }
         Ok(written)
     }
+}
+
+fn bad_location_frame(detail: impl fmt::Display) -> Error {
+    fb_err(format!("invalid compressed chunk location: {detail}"))
+}
+
+fn location_limit(observed: usize, cap: usize) -> Error {
+    Error::limit(
+        "Icechunk compressed chunk location bytes",
+        observed as u64,
+        cap as u64,
+    )
+}
+
+/// The dictionary API accepts exactly one frame. Walk RFC 8878 block headers to
+/// isolate it without copying the payload. Return an empty slice for skippable frames.
+fn split_location_frame(src: &[u8], cap: usize, written: usize) -> Result<(&[u8], &[u8]), Error> {
+    let truncated = || bad_location_frame(zstd::Error::Malformed);
+    let (&magic, tail) = src.split_first_chunk().ok_or_else(truncated)?;
+    if (0x184D_2A50..=0x184D_2A5F).contains(&u32::from_le_bytes(magic)) {
+        let (&len, rest) = tail.split_first_chunk().ok_or_else(truncated)?;
+        return Ok((
+            &[],
+            rest.get(u32::from_le_bytes(len) as usize..)
+                .ok_or_else(truncated)?,
+        ));
+    }
+
+    // validate_frame_header has no dictionary argument. Mask only the ID in a
+    // bounded header copy. The dictionary decoder checks the original ID below.
+    let mut header = [0; 18];
+    let n = src.len().min(header.len());
+    header[..n].copy_from_slice(&src[..n]);
+    let descriptor = header[4];
+    let id_start = 5 + usize::from(descriptor & 0x20 == 0);
+    let id_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    header[id_start..id_start + id_len].fill(0);
+    let hdr = zstd::validate_frame_header(&header[..n], MAX_LOCATION_WINDOW_BYTES)
+        .map_err(bad_location_frame)?;
+    let mut rest = &src[hdr.header_len()..];
+    let mut known = 0;
+    let mut compressed = false;
+    loop {
+        let (&[a, b, c], tail) = rest.split_first_chunk().ok_or_else(truncated)?;
+        let block = u32::from_le_bytes([a, b, c, 0]);
+        let size = (block >> 3) as usize;
+        let kind = (block >> 1) & 3;
+        if kind == 3 || size > hdr.block_max_size() {
+            return Err(bad_location_frame(zstd::Error::Malformed));
+        }
+        let stored = if kind == 1 { 1 } else { size };
+        rest = tail.get(stored..).ok_or_else(truncated)?;
+        if kind == 2 {
+            compressed = true;
+        } else {
+            known += size; // raw or RLE
+            if known > cap - written {
+                return Err(location_limit(written + known, cap));
+            }
+        }
+        if block & 1 != 0 {
+            break;
+        }
+    }
+    // The decoder reports oversized declarations as OutputTooSmall. For raw
+    // and RLE blocks we know the exact output, so distinguish a lying header.
+    if !compressed
+        && let Some(declared) = hdr.content_size()
+        && declared != known as u64
+    {
+        return Err(bad_location_frame(format_args!(
+            "frame declares {declared} content bytes but decodes to {known}"
+        )));
+    }
+    if hdr.has_checksum() {
+        rest = rest.get(4..).ok_or_else(truncated)?;
+    }
+    Ok((&src[..src.len() - rest.len()], rest))
 }
 
 #[derive(Debug)]
