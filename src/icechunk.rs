@@ -2750,11 +2750,11 @@ impl<S: Store> IcechunkStore<S> {
     ) -> Result<(), Error> {
         let array = self
             .hierarchy
-            .array_ref(path)
+            .array(path)
             .ok_or_else(|| Error::invalid_input(format!("no array at path {path:?}")))?;
         array.validate_rank(N)?;
         for index in coords {
-            array.validate_bounds(index)?;
+            array.validate_bounds(index.iter().copied())?;
         }
         let NodeData::Array {
             node_id,
@@ -3241,7 +3241,7 @@ impl<S: Store> IcechunkStore<S> {
             return Ok(None);
         };
         let range = |offset: u64, length: u64| {
-            ByteRange::new(offset, length).map_err(|_| {
+            ByteRange::from_offset_len(offset, length).map_err(|_| {
                 Error::invalid_metadata(format!(
                     "manifest chunk range {offset}+{length} overflows u64"
                 ))
@@ -3413,9 +3413,10 @@ impl<S: Store> Store for IcechunkStore<S> {
         &self,
         uri: &AuthorizedUri,
         ranges: &[ByteRange],
+        opts: GetOptions<'_>,
     ) -> Result<Option<Vec<Bytes>>, Error> {
         self.check_container(uri.as_str())?;
-        get_external_ranges_via(self, uri, ranges).await
+        get_external_ranges_via(self, uri, ranges, opts).await
     }
 }
 

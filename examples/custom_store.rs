@@ -6,8 +6,8 @@ use std::future::{self, Future};
 use std::sync::Arc;
 
 use zarr_virtual::{
-    ByteRange, Bytes, ChunkLocation, ChunkResolver, EndpointPolicy, Error, ErrorKind, GetOptions,
-    GetRange, GetResult, MaybeSend, Origin, ReadLimits, Store, Unresolved, VirtualStore,
+    ByteRange, Bytes, ChunkLocation, ChunkResolver, Error, ErrorKind, GetOptions, GetRange,
+    GetResult, MaybeSend, Origin, Store, Unresolved, VirtualStore,
 };
 
 struct MapStore(HashMap<String, Bytes>);
@@ -25,13 +25,13 @@ impl Store for MapStore {
                     Error::new(ErrorKind::InvalidInput, "range out of bounds").with_key(key)
                 );
             }
-            Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
+            Some(GetRange::Bounded(r)) => data.slice(r.start() as usize..r.end() as usize),
             Some(GetRange::Suffix(n)) => data.slice((total - n.min(total)) as usize..),
         };
         if let Some(max) = opts.max_bytes
             && slice.len() as u64 > max
         {
-            return Err(Error::new_limit("response bytes", slice.len() as u64, max).with_key(key));
+            return Err(Error::limit("response bytes", slice.len() as u64, max).with_key(key));
         }
         Ok(Some(GetResult::new(slice).with_total_size(total)))
     }
@@ -74,15 +74,14 @@ fn main() -> Result<(), Error> {
                 Bytes::from_static(b"{\"zarr_format\":3,\"node_type\":\"group\"}"),
             ),
         ]));
-        let store = VirtualStore::new(
+        let store = VirtualStore::builder(
             backing,
             PackedResolver {
                 key: Arc::from("packed.bin"),
             },
-            Unresolved::PassThrough,
-            EndpointPolicy::default(),
-            ReadLimits::default(),
-        );
+        )
+        .unresolved(Unresolved::PassThrough)
+        .build();
 
         let chunks = store.get_many(&["a/0", "a/1", "zarr.json"], 4).await?;
         assert_eq!(chunks[0].as_deref(), Some(&b"AAAA"[..]));

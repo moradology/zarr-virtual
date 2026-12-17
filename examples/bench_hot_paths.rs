@@ -163,8 +163,9 @@ fn main() {
     // Warm manifest cache in IcechunkStore
     let _ = block_on(ic_store.get("temp/c/0", GetOptions::default())).unwrap();
 
-    let range_opts =
-        GetOptions::default().with_range(GetRange::Bounded(ByteRange::new(1024, 4096).unwrap()));
+    let range_opts = GetOptions::default().with_range(GetRange::Bounded(
+        ByteRange::from_offset_len(1024, 4096).unwrap(),
+    ));
     let default_opts = GetOptions::default();
 
     println!("=== ALLOCATIONS PER SINGLE OP ===");

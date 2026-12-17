@@ -288,7 +288,7 @@ fn serve(
         Some(GetRange::Bounded(r)) if r.end() > total => {
             return Err(Error::new(ErrorKind::InvalidInput, "range out of bounds").with_key(key));
         }
-        Some(GetRange::Bounded(r)) => (r.offset(), r.end()),
+        Some(GetRange::Bounded(r)) => (r.start(), r.end()),
         Some(GetRange::Suffix(n)) => (total - n.min(total), total),
     };
     if opts.max_bytes.is_some_and(|max| end - start > max) {
@@ -545,7 +545,7 @@ impl Harness {
                 if let (Ok(Some(part)), Ok(Some(whole))) = (&res, self.read(&key, None))
                     && r.end() <= whole.len() as u64
                 {
-                    assert_eq!(part[..], whole[r.offset() as usize..r.end() as usize]);
+                    assert_eq!(part[..], whole[r.start() as usize..r.end() as usize]);
                 }
             }
             Op::Batch(idx, wide) => {
@@ -585,7 +585,7 @@ impl Harness {
                 let rs: Vec<ByteRange> = rs
                     .iter()
                     .take(8)
-                    .map(|&(o, l)| ByteRange::new(u64::from(o), u64::from(l)).unwrap())
+                    .map(|&(o, l)| ByteRange::from_offset_len(u64::from(o), u64::from(l)).unwrap())
                     .collect();
                 let res = self.get_ranges(&key, &rs);
                 let singles: Vec<Read> = rs.iter().map(|&r| self.bounded(&key, r)).collect();
@@ -666,7 +666,7 @@ impl Harness {
     /// `max_bytes` reads.
     fn check_agreement(&self, key: &str, bytes: &Bytes) {
         let n = bytes.len() as u64;
-        let full = ByteRange::new(0, n).unwrap();
+        let full = ByteRange::from_offset_len(0, n).unwrap();
         assert_eq!(
             self.bounded(key, full).ok().flatten().as_ref(),
             Some(bytes),

@@ -203,7 +203,7 @@ fn serve(key: &str, all: Option<&[u8]>, opts: &GetOptions<'_>) -> Result<Option<
         Some(GetRange::Bounded(r)) if r.end() > total => {
             return Err(Error::new(ErrorKind::InvalidInput, "range out of bounds").with_key(key));
         }
-        Some(GetRange::Bounded(r)) => (r.offset(), r.end()),
+        Some(GetRange::Bounded(r)) => (r.start(), r.end()),
         Some(GetRange::Suffix(n)) => (total - n.min(total), total),
     };
     if opts.max_bytes.is_some_and(|max| end - start > max) {
@@ -686,7 +686,7 @@ fn run(input: Input) {
                     "chunk {key:?} returned bytes matching no servable declared ref"
                 );
             }
-            let full = ByteRange::new(0, bytes.len() as u64).unwrap();
+            let full = ByteRange::from_offset_len(0, bytes.len() as u64).unwrap();
             let opts = GetOptions::default().with_range(GetRange::Bounded(full));
             let (ranged, _) = call(&rules, &objects, store.get(&key, opts));
             assert_eq!(

@@ -132,12 +132,12 @@ impl MemoryStore {
             Some(GetRange::Bounded(r)) if r.end() > total => {
                 return Err(Error::invalid_input(format!(
                     "range {}..{} is out of bounds for a {total}-byte object",
-                    r.offset(),
+                    r.start(),
                     r.end()
                 ))
                 .with_key(key));
             }
-            Some(GetRange::Bounded(r)) => (r.offset(), r.end()),
+            Some(GetRange::Bounded(r)) => (r.start(), r.end()),
             Some(GetRange::Suffix(n)) => (total - n.min(total), total),
         };
         if let Some(max) = opts.max_bytes
@@ -165,7 +165,7 @@ impl MemoryStore {
             if r.end() > total {
                 return Err(Error::invalid_input(format!(
                     "range {}..{} is out of bounds for a {total}-byte object",
-                    r.offset(),
+                    r.start(),
                     r.end()
                 ))
                 .with_key(key));
@@ -175,7 +175,7 @@ impl MemoryStore {
             {
                 return Err(Error::limit("response size in bytes", r.len(), max).with_key(key));
             }
-            let slice = all.slice(r.offset() as usize..r.end() as usize);
+            let slice = all.slice(r.start() as usize..r.end() as usize);
             out.push(check_len(key, slice, r.len())?);
         }
         Ok(Some(out))
@@ -255,8 +255,9 @@ impl Store for MemoryStore {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-        future::ready(self.serve_ranges(uri.as_str(), ranges, &GetOptions::default()))
+        future::ready(self.serve_ranges(uri.as_str(), ranges, &opts))
     }
 }
 
@@ -281,11 +282,11 @@ mod tests {
         let mut mem = MemoryStore::new();
         mem.insert("/x/y/", b"0123456789".to_vec());
         let get = |opts| block_on(mem.get("x/y", opts));
-        let bounded =
-            GetOptions::default().with_range(GetRange::Bounded(ByteRange::new(2, 3).unwrap()));
+        let bounded = GetOptions::default()
+            .with_range(GetRange::Bounded(ByteRange::from_offset_len(2, 3).unwrap()));
         assert_eq!(&get(bounded).unwrap().unwrap().bytes[..], b"234");
-        let past =
-            GetOptions::default().with_range(GetRange::Bounded(ByteRange::new(8, 3).unwrap()));
+        let past = GetOptions::default()
+            .with_range(GetRange::Bounded(ByteRange::from_offset_len(8, 3).unwrap()));
         assert_eq!(get(past).unwrap_err().kind(), ErrorKind::InvalidInput);
         let suffix = GetOptions::default().with_range(GetRange::Suffix(0));
         let probe = get(suffix).unwrap().unwrap();

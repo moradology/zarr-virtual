@@ -11,8 +11,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "version": 1,
             "templates": { "d": "data" },
             "refs": {
-                ".zgroup": "{\"zarr_format\":2}",
-                "temp/.zarray": "{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[1,2],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":0}",
+                ".zgroup": {"zarr_format": 2},
+                "temp/.zarray": {
+                    "zarr_format": 2, "shape": [2, 2], "chunks": [1, 2],
+                    "dtype": "|u1", "compressor": null, "fill_value": 0
+                },
                 "temp/0.0": ["{{d}}/granule.bin", 0, 2],
                 "temp/1.0": "base64:CQo="
             }

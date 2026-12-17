@@ -632,7 +632,7 @@ impl<const N: usize> KerchunkIndex<'_, N> {
         out.clear();
         out.reserve(coords.len());
         for index in coords {
-            self.array.validate_bounds(index)?;
+            self.array.validate_bounds(index.iter().copied())?;
             out.push(self.chunks.get(index).map(|&loc| loc.clone()));
         }
         Ok(())
@@ -771,8 +771,9 @@ impl<S: Store> Store for KerchunkStore<S> {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-        get_external_ranges_via(self, uri, ranges)
+        get_external_ranges_via(self, uri, ranges, opts)
     }
 }
 
@@ -862,7 +863,7 @@ where
                         "byte length at {key:?} must be a non-negative integer"
                     ))
                 })?;
-                let range = ByteRange::new(offset, length).map_err(|_| {
+                let range = ByteRange::from_offset_len(offset, length).map_err(|_| {
                     Error::invalid_metadata(format!(
                         "byte range {offset}+{length} at {key:?} overflows u64"
                     ))
@@ -1033,7 +1034,7 @@ fn intern_uri(
 /// rules on them.
 ///
 /// ```
-/// use zarr_virtual::resolve_target_uri;
+/// use zarr_virtual::kerchunk::resolve_target_uri;
 ///
 /// assert_eq!(
 ///     resolve_target_uri("https://cdn.example/refs/manifest.json", "../data/a.nc").unwrap(),

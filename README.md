@@ -21,8 +21,11 @@ let manifest = serde_json::json!({
     "version": 1,
     "templates": { "d": "data" },
     "refs": {
-        ".zgroup": "{\"zarr_format\":2}",
-        "temp/.zarray": "{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[1,2],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":0}",
+        ".zgroup": {"zarr_format": 2},
+        "temp/.zarray": {
+            "zarr_format": 2, "shape": [2, 2], "chunks": [1, 2],
+            "dtype": "|u1", "compressor": null, "fill_value": 0
+        },
         "temp/0.0": ["{{d}}/granule.bin", 0, 2],  // byte range
         "temp/1.0": "base64:CQo="                 // inline payload
     }
@@ -42,7 +45,7 @@ for array in tree.arrays() {
 }
 
 // Build the numeric index once per array and reuse it across viewports.
-let index = store.coordinate_index(tree.array_ref("temp").unwrap())?;
+let index = store.coordinate_index(tree.array("temp").unwrap())?;
 let mut locations = Vec::with_capacity(3);
 index.resolve_coords_batch(&[[1, 0], [0, 0], [1, 0]], &mut locations)?;
 assert_eq!(locations[0], locations[2]);
@@ -52,20 +55,11 @@ match store.resolve("temp/1.0").await? {
     Some(ChunkLocation::Inline(b)) => assert_eq!(&b[..], &[9, 10]),
     other => panic!("unexpected {other:?}"),
 }
-assert!(store.read("temp/9.9").await?.is_none()); // hole
+let batch = store.get_many(&["temp/1.0", "temp/0.0"], 4).await?;
+assert_eq!(batch[0].as_deref(), Some(&[9, 10][..]));
+assert_eq!(batch[1].as_deref(), Some(&[1, 2][..]));
 # Ok::<(), Box<dyn std::error::Error>>(())
 # }).unwrap();
-```
-
-Bring your own transport by implementing `Store` (see [`examples/custom_store.rs`](examples/custom_store.rs)):
-
-```rust,ignore
-impl Store for MyHttpStore {
-    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
-        /* fetch `key`, honour opts.range / opts.max_bytes; None on 404 */
-    }
-    fn origin(&self) -> Origin { Origin::Remote }
-}
 ```
 
 ## Install
@@ -114,7 +108,31 @@ Kerchunk scans the manifest once per index and borrows matching locations. Icech
 
 ## Implementing `Store`
 
-`get(key, GetOptions)` returns `Option<GetResult>`; `GetOptions` carries the range (`GetRange::Bounded(ByteRange)` or `GetRange::Suffix(n)`), an `if_match` validator (mismatch → `ErrorKind::SourceChanged`) and a `max_bytes` bound your transport should enforce early (reporting `Error::new_limit` so callers can inspect `Error::limit_exceeded()`). `origin()` says whether the data is `Local` or `Remote`. Override `get_ranges` to coalesce ranges, `list_dir` to support listing (returning both immediate leaf objects and sub-directories), and `get_external` / `get_external_ranges` to serve virtual chunk targets: those take an `AuthorizedUri`, which only `EndpointPolicy::authorize` can produce. `file://` targets always carry a literal (not percent-encoded) path: Kerchunk references pass through as written, and Icechunk's URL-encoded `file://` locations (`sp%20ace.bin`) are decoded exactly once (`sp ace.bin`), so do not decode them again. Wrap transport failures with `Error::backend(key, err)`; the original error stays reachable through `source()`.
+Only `get` and `origin` are required. This adapter serves one local object and delegates range and byte-limit checks to `MemoryStore`. See [the custom store example](examples/custom_store.rs) for a standalone implementation and a `VirtualStore` builder.
+
+```rust
+use zarr_virtual::{Error, GetOptions, GetResult, MemoryStore, Origin, Store};
+
+struct OneObject(MemoryStore);
+
+impl Store for OneObject {
+    fn origin(&self) -> Origin {
+        Origin::Local
+    }
+
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, Error> {
+        if key != "zarr.json" {
+            return Ok(None);
+        }
+        self.0.get(key, opts).await
+    }
+}
+```
+
+- Network transports return `Origin::Remote`. Enforce `max_bytes` early with `Error::limit` and report validator mismatches as `ErrorKind::SourceChanged`. Wrap transport errors with `Error::backend(key, err)` to preserve their source.
+- Override `get_ranges` and `get_external_ranges` to coalesce reads. Both defaults issue up to four reads at once. Each range replaces `opts.range` and retains the validators and byte cap.
+- Implement `list_dir` to return both immediate leaf objects and subdirectories.
+- External reads take an `AuthorizedUri` issued by `EndpointPolicy::authorize`. Treat `file://` paths literally. Kerchunk passes them through as written and Icechunk percent-decodes them once before authorization.
 
 ## Untrusted manifests & safety caps
 

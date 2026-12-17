@@ -514,7 +514,7 @@ fn kerchunk_inline_payloads_obey_max_chunk_bytes_on_the_bytes_materialised() {
         .policy()
         .authorize(Origin::Local, "/data/x.bin")
         .unwrap();
-    let err = run(store.get_external_ranges(&uri, &[br(0, 9)])).unwrap_err();
+    let err = run(store.get_external_ranges(&uri, &[br(0, 9)], GetOptions::default())).unwrap_err();
     assert_eq!(err.kind(), limit);
     let nine = GetOptions::default().with_range(GetRange::Bounded(br(0, 9)));
     assert_eq!(

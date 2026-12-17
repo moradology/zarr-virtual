@@ -24,7 +24,7 @@ pub(crate) enum Call {
     Ranges(String, Vec<ByteRange>),
     /// `get_external(uri, opts)` with the requested range.
     External(String, Option<GetRange>),
-    /// `get_external_ranges(uri, ranges)`.
+    /// `get_external_ranges(uri, ranges, opts)`.
     ExternalRanges(String, Vec<ByteRange>),
     /// `list_dir(prefix)`.
     List(String),
@@ -133,22 +133,13 @@ impl Store for RecordingStore {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         self.record(Call::ExternalRanges(
             uri.as_str().to_string(),
             ranges.to_vec(),
         ));
-        async move {
-            let mut out = Vec::with_capacity(ranges.len());
-            for r in ranges {
-                let o = GetOptions::default().with_range(GetRange::Bounded(*r));
-                match self.mem.get_external(uri, o).await? {
-                    Some(res) => out.push(res.bytes),
-                    None => return Ok(None),
-                }
-            }
-            Ok(Some(out))
-        }
+        self.mem.get_external_ranges(uri, ranges, opts)
     }
 }
 
@@ -183,9 +174,9 @@ pub(crate) fn get_many(
     run(store.get_many(keys, 4)).map(|v| v.into_iter().map(|b| b.map(|b| b.to_vec())).collect())
 }
 
-/// `ByteRange::new(offset, len)`, unwrapped.
+/// `ByteRange::from_offset_len(offset, len)`, unwrapped.
 pub(crate) fn br(offset: u64, len: u64) -> ByteRange {
-    ByteRange::new(offset, len).unwrap()
+    ByteRange::from_offset_len(offset, len).unwrap()
 }
 
 /// Start with the exact little-endian bytes from #89, then sweep adjacent

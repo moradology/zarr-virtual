@@ -52,7 +52,7 @@ fn serve(path: &Path, opts: &GetOptions<'_>) -> Result<Option<GetResult>, Error>
                 "range past end of object",
             ));
         }
-        Some(GetRange::Bounded(r)) => (r.offset(), r.end()),
+        Some(GetRange::Bounded(r)) => (r.start(), r.end()),
         Some(GetRange::Suffix(n)) => (total - n.min(total), total),
     };
     Ok(Some(
@@ -288,7 +288,7 @@ async fn check_kerchunk(root: &Path, mismatches: &mut Vec<String>) -> usize {
                     .iter()
                     .map(|r| {
                         let hexs = c["bytes"].as_str().unwrap();
-                        hexs[2 * r.offset() as usize..2 * r.end() as usize].to_owned()
+                        hexs[2 * r.start() as usize..2 * r.end() as usize].to_owned()
                     })
                     .collect();
                 let got = match got {

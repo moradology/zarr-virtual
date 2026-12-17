@@ -73,7 +73,7 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a
 /// use zarr_virtual::{ByteRange, ErrorKind};
 ///
 /// let r = ByteRange::from_offset_len(10, 5).unwrap();
-/// assert_eq!((r.offset(), r.len(), r.end()), (10, 5, 15));
+/// assert_eq!((r.start(), r.len(), r.end()), (10, 5, 15));
 /// assert_eq!(ByteRange::try_from(10..15).unwrap(), r);
 /// assert_eq!(r.to_string(), "10..15");
 /// assert_eq!(ByteRange::from_offset_len(u64::MAX, 1).unwrap_err().kind(), ErrorKind::InvalidInput);
@@ -87,10 +87,6 @@ pub struct ByteRange {
 impl ByteRange {
     /// A range of `len` bytes starting at `offset`; [`ErrorKind::InvalidInput`] if
     /// `offset + len` overflows `u64`.
-    ///
-    /// Prefer this over [`Self::new`] when you want the `(offset, len)` convention explicit at the
-    /// call site, or [`Self::from_bounds`] / `ByteRange::try_from(start..end)` for half-open
-    /// `[start, end)` bounds.
     #[inline]
     pub fn from_offset_len(offset: u64, len: u64) -> Result<Self, Error> {
         if offset.checked_add(len).is_none() {
@@ -99,12 +95,6 @@ impl ByteRange {
             )));
         }
         Ok(Self { offset, len })
-    }
-
-    /// Alias for [`Self::from_offset_len`]: a range of `len` bytes starting at `offset`.
-    #[inline]
-    pub fn new(offset: u64, len: u64) -> Result<Self, Error> {
-        Self::from_offset_len(offset, len)
     }
 
     /// The half-open range `[start, end)`; [`ErrorKind::InvalidInput`] if `start > end`.
@@ -123,7 +113,7 @@ impl ByteRange {
 
     /// First byte of the range.
     #[inline]
-    pub fn offset(&self) -> u64 {
+    pub fn start(&self) -> u64 {
         self.offset
     }
 
@@ -157,7 +147,7 @@ impl From<ByteRange> for Range<u64> {
     /// The half-open `offset..end` range.
     #[inline]
     fn from(r: ByteRange) -> Self {
-        r.offset()..r.end()
+        r.start()..r.end()
     }
 }
 
@@ -194,7 +184,7 @@ impl From<ByteRange> for GetRange {
 /// use zarr_virtual::{ByteRange, GetOptions, GetRange};
 ///
 /// let opts = GetOptions::default()
-///     .with_range(GetRange::Bounded(ByteRange::new(0, 16).unwrap()))
+///     .with_range(GetRange::Bounded(ByteRange::from_offset_len(0, 16).unwrap()))
 ///     .with_if_match("\"etag-1\"")
 ///     .with_max_bytes(1 << 20);
 /// assert_eq!(opts.if_match, Some("\"etag-1\""));
@@ -402,11 +392,8 @@ pub trait Store: MaybeSend + MaybeSync {
         async move {
             // Index rather than iterate `keys` so the future stays `Send` (rust-lang/rust#102211).
             stream::iter(0..keys.len())
-                .map(|i| async move {
-                    let res = self.get(keys[i], GetOptions::default()).await?;
-                    Ok::<_, Error>(res.map(|r| r.bytes))
-                })
-                .buffered(concurrency.max(1))
+                .map(|i| self.read(keys[i]))
+                .buffered(concurrency.min(keys.len()).max(1))
                 .try_collect()
                 .await
         }
@@ -461,19 +448,19 @@ pub trait Store: MaybeSend + MaybeSync {
     }
 
     /// Read several ranges of an authorized external target, in caller order. The default issues
-    /// one bounded [`get_external`](Self::get_external) per range.
+    /// one bounded [`get_external`](Self::get_external) per range, four at a time.
+    /// As in [`Self::get_ranges`], each range replaces [`GetOptions::range`]. Validators
+    /// and the response byte limit apply to each range.
     fn get_external_ranges<'a>(
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
         async move {
             // Index rather than iterate `ranges` so the future stays `Send` (rust-lang/rust#102211).
             let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
-                .map(|i| {
-                    let opts = GetOptions::default().with_range(GetRange::Bounded(ranges[i]));
-                    self.get_external(uri, opts)
-                })
+                .map(|i| self.get_external(uri, opts.with_range(GetRange::Bounded(ranges[i]))))
                 .buffered(4)
                 .try_collect()
                 .await?;
@@ -547,8 +534,9 @@ macro_rules! forward_store {
                 &'a self,
                 uri: &'a AuthorizedUri,
                 ranges: &'a [ByteRange],
+                opts: GetOptions<'a>,
             ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-                (**self).get_external_ranges(uri, ranges)
+                (**self).get_external_ranges(uri, ranges, opts)
             }
         }
     )+};
@@ -580,6 +568,7 @@ trait ErasedStore: MaybeSend + MaybeSync {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> StoreFuture<'a, Option<Vec<Bytes>>>;
 }
 
@@ -625,8 +614,9 @@ impl<S: Store> ErasedStore for S {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        Box::pin(Store::get_external_ranges(self, uri, ranges))
+        Box::pin(Store::get_external_ranges(self, uri, ranges, opts))
     }
 }
 
@@ -702,8 +692,9 @@ impl Store for DynStore {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-        self.0.get_external_ranges(uri, ranges)
+        self.0.get_external_ranges(uri, ranges, opts)
     }
 }
 
@@ -878,9 +869,9 @@ mod tests {
 
     #[test]
     fn byte_range_rejects_overflow_and_reversal() {
-        assert!(ByteRange::new(u64::MAX - 1, 1).is_ok());
+        assert!(ByteRange::from_offset_len(u64::MAX - 1, 1).is_ok());
         assert_eq!(
-            ByteRange::new(u64::MAX, 1).unwrap_err().kind(),
+            ByteRange::from_offset_len(u64::MAX, 1).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
         assert_eq!(
@@ -889,7 +880,7 @@ mod tests {
         );
         let r = ByteRange::from_bounds(4, 9).unwrap();
         assert_eq!(
-            (r.offset(), r.len(), r.end(), r.is_empty()),
+            (r.start(), r.len(), r.end(), r.is_empty()),
             (4, 5, 9, false)
         );
         assert_eq!(ByteRange::from_offset_len(4, 5).unwrap(), r);

@@ -103,7 +103,7 @@ impl Error {
     /// Transport implementations can use this when a response or object exceeds
     /// [`GetOptions::max_bytes`](crate::GetOptions::max_bytes) so callers do not have to parse
     /// numeric limits out of [`Self::message`].
-    pub fn new_limit(what: &str, observed: u64, cap: u64) -> Self {
+    pub fn limit(what: &str, observed: u64, cap: u64) -> Self {
         let mut err = Self::new(
             ErrorKind::LimitExceeded,
             format!("{what} ({observed}) exceeds the configured limit ({cap})"),
@@ -176,7 +176,7 @@ impl Error {
     }
 
     /// Structured `(observed, cap)` figures for an [`ErrorKind::LimitExceeded`] error constructed
-    /// with [`Self::new_limit`], or `None` otherwise.
+    /// with [`Self::limit`], or `None` otherwise.
     #[inline]
     pub fn limit_exceeded(&self) -> Option<(u64, u64)> {
         self.inner.limit
@@ -224,10 +224,6 @@ impl Error {
 
     pub(crate) fn forbidden(target: &str, reason: impl Into<String>) -> Self {
         Self::new(ErrorKind::Forbidden, reason).with_key(target)
-    }
-
-    pub(crate) fn limit(what: &str, observed: u64, cap: u64) -> Self {
-        Self::new_limit(what, observed, cap)
     }
 }
 
@@ -317,7 +313,7 @@ mod tests {
 
     #[test]
     fn limit_error_exposes_structured_figures() {
-        let err = Error::new_limit("chunk bytes", 2048, 1024).with_key("a/0");
+        let err = Error::limit("chunk bytes", 2048, 1024).with_key("a/0");
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         assert_eq!(err.key(), Some("a/0"));
         assert_eq!(err.limit_exceeded(), Some((2048, 1024)));
