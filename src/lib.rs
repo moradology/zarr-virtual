@@ -165,7 +165,7 @@
 //! # Cargo features
 //!
 //! - `kerchunk` (default): [`KerchunkStore`] (pulls in `base64`).
-//! - `icechunk` (default): [`IcechunkStore`] (pulls in `ruzstd`).
+//! - `icechunk` (default): [`IcechunkStore`] (pulls in `blosc-decode`, Zstd only).
 //!
 //! With `default-features = false` the [`Store`] and [`ChunkResolver`] traits,
 //! [`VirtualStore`], [`MemoryStore`], hierarchy discovery and metadata parsing remain available.

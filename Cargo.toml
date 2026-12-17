@@ -26,10 +26,10 @@ include = [
 default = ["kerchunk", "icechunk"]
 ## Kerchunk v1 JSON reference stores (`KerchunkStore`); pulls in `base64`.
 kerchunk = ["dep:base64"]
-## Icechunk v1/v2 repositories (`IcechunkStore`); pulls in `ruzstd`.
-icechunk = ["dep:ruzstd"]
+## Icechunk v1/v2 repositories (`IcechunkStore`); pulls in `blosc-decode` (Zstd only).
+icechunk = ["dep:blosc-decode"]
 ## Private: exposes Icechunk test-file builders to the `fuzz/` harness. Not covered by semver.
-__fixtures = ["icechunk"]
+__fixtures = ["icechunk", "dep:ruzstd"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -37,14 +37,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 base64 = { version = "0.23", optional = true, default-features = false, features = ["alloc"] }
+blosc-decode = { version = "0.3", optional = true, default-features = false, features = ["zstd"] }
 bytes = { version = "1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# `hash`: ruzstd only computes a frame's content checksum (xxHash64, via `twox-hash`) with it.
-ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std", "hash"] }
+# Only pulled in by the private `__fixtures` feature for synthetic test-file encoding.
+ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 stats_alloc = "0.1"
