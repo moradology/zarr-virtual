@@ -394,7 +394,7 @@ fn array_zarr_json_round_trips_through_the_store() {
     let actual = ArrayMeta::from_v3(&bytes).unwrap();
     let hierarchy = store.hierarchy();
     let expected = hierarchy.array("temp").unwrap();
-    assert_eq!(&actual, expected);
+    assert_eq!(&actual, expected.meta());
     assert_eq!(actual.shape, vec![4, 6]);
     assert_eq!(actual.chunk_shape, vec![2, 3]);
     assert_eq!(
@@ -728,7 +728,8 @@ fn oversized_chunk_lengths_are_capped_on_materialised_bytes() {
         .authorize(Origin::Local, huge_uri)
         .unwrap();
     backing.take_calls();
-    let err = run(store.get_external_ranges(&auth, &[br(0, huge_len)])).unwrap_err();
+    let err = run(store.get_external_ranges(&auth, &[br(0, huge_len)], GetOptions::default()))
+        .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     let opts = GetOptions::default().with_range(GetRange::Bounded(br(0, huge_len)));
     let err = run(store.get_external(&auth, opts)).unwrap_err();
@@ -1756,7 +1757,7 @@ fn empty_virtual_chunk_containers_deny_all_virtual_targets() {
             .authorize(Origin::Local, uri)
             .unwrap();
         assert!(forbidden(
-            run(store.get_external_ranges(&auth, &[br(0, 4)])).map(|_| ())
+            run(store.get_external_ranges(&auth, &[br(0, 4)], GetOptions::default())).map(|_| ())
         ));
         assert!(forbidden(
             run(store.get_external(&auth, GetOptions::default())).map(|_| ())
@@ -3081,7 +3082,7 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
             let data = Bytes::from_static(b"01234567");
             let slice = match opts.range {
                 None => data,
-                Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
+                Some(GetRange::Bounded(r)) => data.slice(r.start() as usize..r.end() as usize),
                 Some(GetRange::Suffix(n)) => data.slice((8 - n.min(8)) as usize..),
             };
             core::future::ready(Ok(Some(GetResult::new(slice).with_total_size(8))))
@@ -3274,13 +3275,9 @@ fn virtual_chunk_checksums_enforced_across_get_ranges_and_many() {
         (stale_etag.inner(), "arr/c/0"),
         (stale_lm.inner(), "arr/c/1"),
     ] {
-        let wrapped = crate::VirtualStore::new(
-            backing,
-            &fresh,
-            crate::Unresolved::Missing,
-            fresh.policy.clone(),
-            ReadLimits::default(),
-        );
+        let wrapped = crate::VirtualStore::builder(backing, &fresh)
+            .endpoints(fresh.policy.clone())
+            .build();
         assert_eq!(
             run(wrapped.get(key, GetOptions::default()))
                 .unwrap_err()
@@ -5307,7 +5304,7 @@ fn float64_fill_roundtrip() {
         backing.insert(format!("snapshots/{}", encode_crockford(&id)), snapshot);
         let store =
             open(IcechunkStore::builder(Arc::new(backing)).version(snapshot_ref(&id))).unwrap();
-        assert_fill_bits(store.hierarchy().array("a").unwrap(), fill);
+        assert_fill_bits(store.hierarchy().array("a").unwrap().meta(), fill);
         let bytes = get(&store, "a/zarr.json").unwrap().unwrap();
         assert_fill_bits(&ArrayMeta::from_v3(&bytes).unwrap(), fill);
     }

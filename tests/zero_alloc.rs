@@ -16,8 +16,8 @@ use futures_executor::block_on;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use zarr_virtual::{
     ByteRange, Bytes, ChunkLocation, ChunkResolver, DynChunkResolver, DynStore, EndpointPolicy,
-    Error, GetOptions, GetRange, MaybeSend, MemoryStore, Origin, ReadLimits, RemoteTargets, Store,
-    Unresolved, UrlPrefix, VirtualStore,
+    Error, GetOptions, GetRange, MaybeSend, MemoryStore, Origin, RemoteTargets, Store, Unresolved,
+    UrlPrefix, VirtualStore,
 };
 
 #[global_allocator]
@@ -67,8 +67,9 @@ fn check_memory_store() {
     mem.insert("https://data.example.com/granule.bin", backing_bytes);
 
     let default_opts = GetOptions::default();
-    let range_opts =
-        GetOptions::default().with_range(GetRange::Bounded(ByteRange::new(1024, 4096).unwrap()));
+    let range_opts = GetOptions::default().with_range(GetRange::Bounded(
+        ByteRange::from_offset_len(1024, 4096).unwrap(),
+    ));
     let suffix_opts = GetOptions::default().with_range(GetRange::Suffix(512));
 
     // Verify exact pointer identity (zero payload copy).
@@ -138,15 +139,15 @@ impl ChunkResolver for StaticResolver {
             "inline" => Some(ChunkLocation::Inline(self.inline.clone())),
             "store_slice" => Some(ChunkLocation::Store {
                 key: Arc::clone(&self.store_key),
-                range: Some(ByteRange::new(1024, 4096).unwrap()),
+                range: Some(ByteRange::from_offset_len(1024, 4096).unwrap()),
             }),
             "https_slice" => Some(ChunkLocation::External {
                 uri: Arc::clone(&self.https_uri),
-                range: Some(ByteRange::new(1024, 4096).unwrap()),
+                range: Some(ByteRange::from_offset_len(1024, 4096).unwrap()),
             }),
             "s3_slice" => Some(ChunkLocation::External {
                 uri: Arc::clone(&self.s3_uri),
-                range: Some(ByteRange::new(1024, 4096).unwrap()),
+                range: Some(ByteRange::from_offset_len(1024, 4096).unwrap()),
             }),
             _ => None,
         };
@@ -175,13 +176,10 @@ fn check_virtual_store() {
         s3_uri: Arc::from("s3://bucket/granule.bin"),
     };
 
-    let vs_https = VirtualStore::new(
-        mem.clone(),
-        resolver,
-        Unresolved::PassThrough,
-        EndpointPolicy::default().remote_targets(RemoteTargets::PublicOnly),
-        ReadLimits::default(),
-    );
+    let vs_https = VirtualStore::builder(mem.clone(), resolver)
+        .unresolved(Unresolved::PassThrough)
+        .endpoints(EndpointPolicy::default().remote_targets(RemoteTargets::PublicOnly))
+        .build();
 
     let default_opts = GetOptions::default();
 
@@ -222,7 +220,7 @@ fn check_virtual_store() {
     });
 
     // S3 prefix allowlist check must also be zero-alloc.
-    let vs_s3 = VirtualStore::new(
+    let vs_s3 = VirtualStore::builder(
         mem,
         StaticResolver {
             inline: inline_bytes,
@@ -230,12 +228,13 @@ fn check_virtual_store() {
             https_uri: Arc::from("https://data.example.com/granule.bin"),
             s3_uri: Arc::from("s3://bucket/granule.bin"),
         },
-        Unresolved::Missing,
+    )
+    .endpoints(
         EndpointPolicy::default().remote_targets(RemoteTargets::Prefixes(vec![
             UrlPrefix::new("s3://bucket/").unwrap(),
         ])),
-        ReadLimits::default(),
-    );
+    )
+    .build();
     assert_zero_allocs("VirtualStore::get external s3 Prefixes", || {
         let r = block_on(vs_s3.get("s3_slice", default_opts)).unwrap();
         black_box(r);
@@ -306,7 +305,7 @@ fn check_kerchunk_store() {
 
     let hierarchy = block_on(kc_s3.open_hierarchy()).unwrap();
     let index = kc_s3
-        .coordinate_index(hierarchy.array_ref("a").unwrap())
+        .coordinate_index(hierarchy.array("a").unwrap())
         .unwrap();
     let mut out = Vec::with_capacity(4);
     assert_zero_allocs("KerchunkIndex::resolve_coords_batch", || {
@@ -475,13 +474,9 @@ fn check_dyn_store_and_dyn_resolver() {
         https_uri: Arc::from("https://data.example.com/a"),
         s3_uri: Arc::from("s3://bucket/a"),
     });
-    let vs = VirtualStore::new(
-        DynStore::new(mem.clone()),
-        resolver,
-        Unresolved::PassThrough,
-        EndpointPolicy::default(),
-        ReadLimits::default(),
-    );
+    let vs = VirtualStore::builder(DynStore::new(mem.clone()), resolver)
+        .unresolved(Unresolved::PassThrough)
+        .build();
 
     let stores: Vec<DynStore> = vec![DynStore::new(mem), DynStore::new(vs)];
     let a = block_on(assert_send(stores[0].get("k", GetOptions::default())))

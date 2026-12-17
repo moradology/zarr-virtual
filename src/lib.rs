@@ -28,7 +28,7 @@
 //! # #[cfg(feature = "kerchunk")]
 //! # fn main() {
 //! use zarr_virtual::{
-//!     EndpointPolicy, GetOptions, KerchunkStore, LocalTargets, MemoryStore, Store,
+//!     EndpointPolicy, KerchunkStore, LocalTargets, MemoryStore, Store,
 //! };
 //!
 //! # futures_executor::block_on(async {
@@ -40,8 +40,11 @@
 //!     "version": 1,
 //!     "templates": { "d": "data" },
 //!     "refs": {
-//!         ".zgroup": "{\"zarr_format\":2}",
-//!         "temp/.zarray": "{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[1,2],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":0}",
+//!         ".zgroup": {"zarr_format": 2},
+//!         "temp/.zarray": {
+//!             "zarr_format": 2, "shape": [2, 2], "chunks": [1, 2],
+//!             "dtype": "|u1", "compressor": null, "fill_value": 0
+//!         },
 //!         "temp/0.0": ["{{d}}/granule.bin", 0, 2],   // byte range
 //!         "temp/1.0": "base64:CQo="                  // inline payload
 //!     }
@@ -55,10 +58,10 @@
 //! let hierarchy = store.open_hierarchy().await?;
 //! assert_eq!(hierarchy.array("temp").unwrap().shape, vec![2, 2]);
 //!
-//! let read = |key| store.get(key, GetOptions::default());
-//! assert_eq!(&read("temp/0.0").await?.unwrap().bytes[..], &[1, 2]);
-//! assert_eq!(&read("temp/1.0").await?.unwrap().bytes[..], &[9, 10]);
-//! assert!(read("temp/9.9").await?.is_none()); // hole: use the fill value
+//! let key = hierarchy.array("temp").unwrap().chunk_key(&[0, 0])?;
+//! assert_eq!(&store.read(&key).await?.unwrap()[..], &[1, 2]);
+//! let batch = store.get_many(&[&key, "temp/1.0"], 4).await?;
+//! assert_eq!(batch[1].as_deref(), Some(&[9, 10][..]));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! # }).unwrap();
 //! # }
@@ -122,14 +125,14 @@
 //!                     Error::new(ErrorKind::InvalidInput, "range out of bounds").with_key(key),
 //!                 );
 //!             }
-//!             Some(GetRange::Bounded(r)) => data.slice(r.offset() as usize..r.end() as usize),
+//!             Some(GetRange::Bounded(r)) => data.slice(r.start() as usize..r.end() as usize),
 //!             Some(GetRange::Suffix(n)) => data.slice((total - n.min(total)) as usize..),
 //!         };
 //!         if let Some(max) = opts.max_bytes
 //!             && slice.len() as u64 > max
 //!         {
 //!             return Err(
-//!                 Error::new_limit("response bytes", slice.len() as u64, max).with_key(key),
+//!                 Error::limit("response bytes", slice.len() as u64, max).with_key(key),
 //!             );
 //!         }
 //!         Ok(Some(GetResult::new(slice).with_total_size(total)))
@@ -178,7 +181,7 @@ mod json_lenient;
 #[cfg(feature = "icechunk")]
 mod json_scan;
 #[cfg(feature = "kerchunk")]
-mod kerchunk;
+pub mod kerchunk;
 mod limits;
 mod memory;
 mod meta;
@@ -209,16 +212,14 @@ pub use icechunk::{
 };
 #[cfg(feature = "kerchunk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "kerchunk")))]
-pub use kerchunk::{
-    KerchunkBuilder, KerchunkIndex, KerchunkStore, is_kerchunk_json_path, resolve_target_uri,
-};
+pub use kerchunk::{KerchunkBuilder, KerchunkIndex, KerchunkStore};
 pub use limits::ReadLimits;
 pub use memory::MemoryStore;
 pub use meta::{
     ArrayMeta, ArrayOrder, ChunkKeyEncoding, CodecSpec, GroupMeta, ZarrVersion, validate_v3_array,
 };
 pub use policy::{AuthorizedUri, EndpointPolicy, LocalTargets, RemoteTargets, UrlPrefix};
-pub use read::{Unresolved, VirtualStore};
+pub use read::{Unresolved, VirtualStore, VirtualStoreBuilder};
 pub use store::{
     ByteRange, ChunkLocation, ChunkResolver, ChunkValidator, DynChunkResolver, DynStore,
     GetOptions, GetRange, GetResult, MaybeSend, MaybeSync, Origin, Store, StoreFuture,

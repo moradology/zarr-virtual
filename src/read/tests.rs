@@ -71,13 +71,9 @@ fn vstore<S: Store>(
     map: MapResolver,
     unresolved: Unresolved,
 ) -> VirtualStore<S, MapResolver> {
-    VirtualStore::new(
-        inner,
-        map,
-        unresolved,
-        EndpointPolicy::default(),
-        ReadLimits::default(),
-    )
+    VirtualStore::builder(inner, map)
+        .unresolved(unresolved)
+        .build()
 }
 
 fn with_range(range: GetRange) -> GetOptions<'static> {
@@ -117,7 +113,7 @@ fn f32_bytes(vs: &[f32]) -> Vec<u8> {
 }
 
 /// A recording backend that stamps `validator` on every store-key read and refuses a stale
-/// `if_match` with `SourceChanged` (external reads carry no validator). Every call is recorded,
+/// `if_match` with `SourceChanged`. Every call is recorded,
 /// including refused ones.
 #[derive(Debug)]
 struct ValidatedStore {
@@ -182,8 +178,13 @@ impl Store for ValidatedStore {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-        self.rec.get_external_ranges(uri, ranges)
+        let fut = self.rec.get_external_ranges(uri, ranges, opts);
+        async move {
+            self.check(uri.as_str(), opts.if_match)?;
+            fut.await
+        }
     }
 }
 
@@ -846,11 +847,13 @@ fn ranged_store_slices_pass_validators_through_and_reject_stale_ones() {
 fn base_offset_overflow_is_rejected_at_byte_range_construction() {
     // Overflowing base + length can no longer be expressed: construction refuses it.
     assert_eq!(
-        ByteRange::new(u64::MAX - 1, 4).unwrap_err().kind(),
+        ByteRange::from_offset_len(u64::MAX - 1, 4)
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
-        ByteRange::new(u64::MAX, 2).unwrap_err().kind(),
+        ByteRange::from_offset_len(u64::MAX, 2).unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
@@ -1131,13 +1134,10 @@ fn cap_applies_to_whole_objects_from_an_uncapped_backend() {
     // A backend that ignores `max_bytes`: the pipeline re-checks what comes back, for
     // pass-through keys and whole-object store locations alike.
     let limits = ReadLimits::default().with_max_chunk_bytes(16);
-    let store = VirtualStore::new(
-        BigNativeStore,
-        resolver([("v/0", store_whole("raw"))]),
-        Unresolved::PassThrough,
-        EndpointPolicy::default(),
-        limits,
-    );
+    let store = VirtualStore::builder(BigNativeStore, resolver([("v/0", store_whole("raw"))]))
+        .unresolved(Unresolved::PassThrough)
+        .limits(limits)
+        .build();
     for key in ["a/0", "v/0"] {
         assert_eq!(
             kind_of(get_many(&store, &[key])),
@@ -1161,7 +1161,7 @@ fn per_read_cap_applies_on_every_path_and_location() {
         &[(uri, payload.as_slice()), ("blob", payload.as_slice())],
         Origin::Remote,
     );
-    let store = VirtualStore::new(
+    let store = VirtualStore::builder(
         rec,
         resolver([
             ("inline", inline(&payload)),
@@ -1170,10 +1170,9 @@ fn per_read_cap_applies_on_every_path_and_location() {
             ("ext_slice", ext_slice(uri, 0, 16)),
             ("ext_whole", ext_whole(uri)),
         ]),
-        Unresolved::Missing,
-        EndpointPolicy::default(),
-        ReadLimits::default().with_max_chunk_bytes(8),
-    );
+    )
+    .limits(ReadLimits::default().with_max_chunk_bytes(8))
+    .build();
     let rec = store.inner();
 
     for key in [
@@ -1268,7 +1267,7 @@ fn per_read_cap_applies_on_every_path_and_location() {
     }
 
     // Every cap check in a batch happens before the first backend read.
-    let small = VirtualStore::new(
+    let small = VirtualStore::builder(
         recording(
             &[(uri, payload.as_slice()), ("blob", payload.as_slice())],
             Origin::Remote,
@@ -1279,10 +1278,9 @@ fn per_read_cap_applies_on_every_path_and_location() {
             ("c", inline(&payload[..4])),
             ("big", store_slice("blob", 0, 16)),
         ]),
-        Unresolved::Missing,
-        EndpointPolicy::default(),
-        ReadLimits::default().with_max_chunk_bytes(8),
-    );
+    )
+    .limits(ReadLimits::default().with_max_chunk_bytes(8))
+    .build();
     assert_eq!(
         kind_of(get_many(&small, &["a", "b", "c", "big"])),
         ErrorKind::LimitExceeded
@@ -1298,18 +1296,20 @@ fn per_read_cap_applies_on_every_path_and_location() {
 fn wrapper_get_external_paths_enforce_cap_and_reauthorize() {
     let limits = ReadLimits::default().with_max_chunk_bytes(16);
     let any_path = EndpointPolicy::default().local_targets(LocalTargets::AnyPath);
-    let store = VirtualStore::new(
+    let store = VirtualStore::builder(
         recording(&[("/tmp/x", &[7u8; 32][..])], Origin::Local),
         resolver(Vec::<(String, ChunkLocation)>::new()),
-        Unresolved::Missing,
-        any_path.clone(),
-        limits.clone(),
-    );
+    )
+    .endpoints(any_path.clone())
+    .limits(limits.clone())
+    .build();
     let rec = store.inner();
     let auth = any_path.authorize(Origin::Local, "/tmp/x").unwrap();
     let cap = store.limits().max_chunk_bytes() as u64;
 
-    let err = run(store.get_external_ranges(&auth, &[br(0, 4), br(0, cap + 1)])).unwrap_err();
+    let err =
+        run(store.get_external_ranges(&auth, &[br(0, 4), br(0, cap + 1)], GetOptions::default()))
+            .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     let opts = with_range(GetRange::Bounded(br(0, cap + 1)));
     assert_eq!(
@@ -1324,7 +1324,8 @@ fn wrapper_get_external_paths_enforce_cap_and_reauthorize() {
     );
     rec.take_calls();
     // Within the cap: one backend call.
-    let got = run(store.get_external_ranges(&auth, &[br(0, 4), br(4, 4)])).unwrap();
+    let got = run(store.get_external_ranges(&auth, &[br(0, 4), br(4, 4)], GetOptions::default()))
+        .unwrap();
     assert_eq!(got, Some(vec![Bytes::from(vec![7u8; 4]); 2]));
     assert_eq!(rec.take_calls().len(), 1);
     // `max_bytes` lowers the cap on `get_external` too.
@@ -1335,33 +1336,36 @@ fn wrapper_get_external_paths_enforce_cap_and_reauthorize() {
     );
     // Overflowing ranges are unrepresentable.
     assert_eq!(
-        ByteRange::new(u64::MAX, 2).unwrap_err().kind(),
+        ByteRange::from_offset_len(u64::MAX, 2).unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
 
     // A capability minted under a more permissive policy is re-checked under the wrapper's.
     for strict in [
-        VirtualStore::new(
+        VirtualStore::builder(
             recording(&[("/tmp/x", &[7u8; 4][..])], Origin::Local),
             resolver(Vec::<(String, ChunkLocation)>::new()),
-            Unresolved::Missing,
-            EndpointPolicy::default(),
-            limits.clone(),
-        ),
-        VirtualStore::new(
+        )
+        .limits(limits.clone())
+        .build(),
+        VirtualStore::builder(
             recording(&[("/tmp/x", &[7u8; 4][..])], Origin::Remote),
             resolver(Vec::<(String, ChunkLocation)>::new()),
-            Unresolved::Missing,
-            any_path.clone(),
-            limits.clone(),
-        ),
+        )
+        .endpoints(any_path.clone())
+        .limits(limits.clone())
+        .build(),
     ] {
         assert_eq!(
             kind_of(run(strict.get_external(&auth, GetOptions::default()))),
             ErrorKind::Forbidden
         );
         assert_eq!(
-            kind_of(run(strict.get_external_ranges(&auth, &[br(0, 4)]))),
+            kind_of(run(strict.get_external_ranges(
+                &auth,
+                &[br(0, 4)],
+                GetOptions::default()
+            ))),
             ErrorKind::Forbidden
         );
         assert_eq!(strict.inner().call_count(), 0);
@@ -1584,28 +1588,26 @@ impl ChunkResolver for MiscountingResolver {
 }
 
 #[test]
+fn virtual_builder_defaults_to_holes_and_accepts_non_debug_resolvers() {
+    let mem = MemoryStore::from([("unmapped", "payload")]);
+    let builder = VirtualStore::builder(mem, MapResolver(HashMap::new()));
+    assert!(format!("{builder:?}").starts_with("VirtualStoreBuilder"));
+    assert_eq!(run(builder.build().read("unmapped")).unwrap(), None);
+}
+
+#[test]
 fn get_many_rejects_a_resolver_returning_too_few_locations() {
     for mode in [Unresolved::Missing, Unresolved::PassThrough] {
-        let store = VirtualStore::new(
-            MemoryStore::new(),
-            MiscountingResolver(1),
-            mode,
-            EndpointPolicy::default(),
-            ReadLimits::default(),
-        );
+        let store = VirtualStore::builder(MemoryStore::new(), MiscountingResolver(1))
+            .unresolved(mode)
+            .build();
         assert_eq!(kind_of(get_many(&store, &["a", "b"])), ErrorKind::Backend);
     }
 }
 
 #[test]
 fn get_many_rejects_a_resolver_returning_too_many_locations() {
-    let store = VirtualStore::new(
-        MemoryStore::new(),
-        MiscountingResolver(3),
-        Unresolved::Missing,
-        EndpointPolicy::default(),
-        ReadLimits::default(),
-    );
+    let store = VirtualStore::builder(MemoryStore::new(), MiscountingResolver(3)).build();
     assert_eq!(kind_of(get_many(&store, &["a", "b"])), ErrorKind::Backend);
 }
 
@@ -1619,6 +1621,10 @@ fn external_slice_range_lists_honour_if_match() {
         .unwrap()
         .unwrap();
     assert_eq!(got.concat(), shards.real);
+    assert!(matches!(
+        store.inner().rec.take_calls().as_slice(),
+        [Call::ExternalRanges(..)]
+    ));
     let stale = GetOptions::default().with_if_match("rev-0");
     assert_eq!(
         kind_of(read_ranges(&store, "arr/c/0/0", &ranges, stale)),
@@ -1638,16 +1644,15 @@ fn external_slice_range_lists_honour_if_match() {
 fn range_lists_refuse_in_the_same_order_as_single_reads() {
     // Forbidden target + oversized range: authorization wins over the cap, as in `get`.
     let limits = ReadLimits::default().with_max_chunk_bytes(4);
-    let store = VirtualStore::new(
+    let store = VirtualStore::builder(
         recording(&[], Origin::Remote),
         resolver([
             ("evil", ext_slice("http://169.254.169.254/x", 0, 100)),
             ("small", inline(&[1, 2, 3])),
         ]),
-        Unresolved::Missing,
-        EndpointPolicy::default(),
-        limits,
-    );
+    )
+    .limits(limits)
+    .build();
     assert_eq!(
         kind_of(read(&store, "evil", bounded(0, 50))),
         ErrorKind::Forbidden
@@ -1766,7 +1771,7 @@ impl Future for YieldOnce {
 }
 
 /// Backing store that tracks peak in-flight reads across `get`, `get_ranges`, and
-/// `get_external_ranges`.
+/// `get_external`.
 #[derive(Debug)]
 struct ConcurrencyStore {
     inner: MemoryStore,
@@ -1820,18 +1825,50 @@ impl Store for ConcurrencyStore {
         self.inner.get_ranges(key, ranges, opts).await
     }
 
-    async fn get_external_ranges(
+    async fn get_external(
         &self,
         uri: &AuthorizedUri,
-        ranges: &[ByteRange],
-    ) -> Result<Option<Vec<Bytes>>, Error> {
-        let _guard = self.enter();
-        YieldOnce(false).await;
-        self.inner.get_external_ranges(uri, ranges).await
+        opts: GetOptions<'_>,
+    ) -> Result<Option<GetResult>, Error> {
+        self.get(uri.as_str(), opts).await
     }
 
     fn origin(&self) -> Origin {
         Origin::Remote
+    }
+}
+
+#[test]
+fn default_batches_bound_in_flight_reads_and_preserve_order() {
+    let key = "https://example.com/blob";
+    let auth = EndpointPolicy::default()
+        .authorize(Origin::Remote, key)
+        .unwrap();
+    let store = ConcurrencyStore::new(MemoryStore::from([(key, "abcdef")]));
+    let ranges = [5, 1, 3, 0, 4, 2].map(|i| br(i, 1));
+    let opts = GetOptions::default()
+        .with_range(GetRange::Suffix(0))
+        .with_max_bytes(1);
+    let got = run(store.get_external_ranges(&auth, &ranges, opts))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.concat(), b"fbdaec");
+    assert_eq!(store.take_max_in_flight(), 4);
+    let err = run(store.get_external_ranges(&auth, &[br(0, 2)], opts)).unwrap_err();
+    assert_eq!(err.limit_exceeded(), Some((2, 1)));
+    store.take_max_in_flight();
+
+    for (limit, peak) in [(0, 1), (2, 2), (usize::MAX, 3)] {
+        let got = run(store.get_many(&[key, "missing", key], limit)).unwrap();
+        assert_eq!(
+            got,
+            [
+                Some(Bytes::from("abcdef")),
+                None,
+                Some(Bytes::from("abcdef"))
+            ]
+        );
+        assert_eq!(store.take_max_in_flight(), peak);
     }
 }
 
@@ -1876,7 +1913,7 @@ fn get_many_enforces_concurrency_limit_across_all_work_types() {
 fn get_ranges_empty_is_uniform_across_chunk_locations() {
     let rec = RecordingStore::new(MemoryStore::new(), Origin::Remote);
     let policy = EndpointPolicy::allow_prefixes(["https://example.com/"]).unwrap();
-    let store = VirtualStore::new(
+    let store = VirtualStore::builder(
         rec,
         resolver([
             ("inline", ChunkLocation::Inline(Bytes::from_static(b"abc"))),
@@ -1905,10 +1942,9 @@ fn get_ranges_empty_is_uniform_across_chunk_locations() {
                 },
             ),
         ]),
-        Unresolved::Missing,
-        policy,
-        ReadLimits::default(),
-    );
+    )
+    .endpoints(policy)
+    .build();
 
     for key in [
         "inline",

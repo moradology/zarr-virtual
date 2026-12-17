@@ -105,17 +105,17 @@ fn check_cap(key: &str, len: u64, cap: u64) -> Result<(), Error> {
 /// The span `range` selects inside an object of known length `total`.
 fn sub_range(key: &str, total: u64, range: Option<GetRange>) -> Result<ByteRange, Error> {
     match range {
-        None => ByteRange::new(0, total),
+        None => ByteRange::from_offset_len(0, total),
         Some(GetRange::Bounded(r)) if r.end() > total => Err(Error::invalid_input(format!(
             "range {}..{} is out of bounds for a {total}-byte object",
-            r.offset(),
+            r.start(),
             r.end()
         ))
         .with_key(key)),
         Some(GetRange::Bounded(r)) => Ok(r),
         Some(GetRange::Suffix(n)) => {
             let len = n.min(total);
-            ByteRange::new(total - len, len)
+            ByteRange::from_offset_len(total - len, len)
         }
     }
     .map_err(|e| e.or_key(key))
@@ -124,7 +124,7 @@ fn sub_range(key: &str, total: u64, range: Option<GetRange>) -> Result<ByteRange
 /// Translate `sub` (relative to `slice`) into an absolute range.
 fn absolute(slice: ByteRange, sub: ByteRange) -> ByteRange {
     // `sub.end() <= slice.len()` and `slice.end()` fits in `u64`, so this cannot overflow.
-    ByteRange::new(slice.offset() + sub.offset(), sub.len()).unwrap_or(slice)
+    ByteRange::from_offset_len(slice.start() + sub.start(), sub.len()).unwrap_or(slice)
 }
 
 fn missing_target(key: &str, target: &str) -> Error {
@@ -222,21 +222,7 @@ impl Target<'_> {
     ) -> Result<Option<Vec<Bytes>>, Error> {
         match self {
             Self::Store(k) => ctx.backing.get_ranges(k, ranges, opts).await,
-            // `get_external_ranges` carries no validators, so honour `if_match` /
-            // `if_unmodified_since` range by range.
-            Self::External(u) if has_validator(&opts) => {
-                // Index rather than iterate `ranges` so the future stays `Send` (rust-lang/rust#102211).
-                let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
-                    .map(|i| {
-                        ctx.backing
-                            .get_external(u, opts.with_range(GetRange::Bounded(ranges[i])))
-                    })
-                    .buffered(4)
-                    .try_collect()
-                    .await?;
-                Ok(results.into_iter().map(|r| r.map(|r| r.bytes)).collect())
-            }
-            Self::External(u) => ctx.backing.get_external_ranges(u, ranges).await,
+            Self::External(u) => ctx.backing.get_external_ranges(u, ranges, opts).await,
         }
     }
 }
@@ -324,7 +310,7 @@ pub(crate) async fn read_location<S: Store + ?Sized>(
             let sub = sub_range(key, total, opts.range)?;
             check_cap(key, sub.len(), cap)?;
             // `sub` lies within `bytes`, whose length is a `usize`.
-            let slice = bytes.slice(sub.offset() as usize..sub.end() as usize);
+            let slice = bytes.slice(sub.start() as usize..sub.end() as usize);
             Ok(Some(GetResult::new(slice).with_total_size(total)))
         }
         ChunkLocation::Store {
@@ -509,7 +495,7 @@ pub(crate) async fn read_location_ranges<S: Store + ?Sized>(
             let mut out = Vec::with_capacity(ranges.len());
             for &r in ranges {
                 let sub = sub_range(key, total, Some(GetRange::Bounded(r)))?;
-                out.push(bytes.slice(sub.offset() as usize..sub.end() as usize));
+                out.push(bytes.slice(sub.start() as usize..sub.end() as usize));
             }
             Ok(Some(out))
         }
@@ -606,7 +592,7 @@ async fn read_batch_work<S: Store + ?Sized>(
             let wanted: Vec<ByteRange> = items.iter().map(|&(_, r)| r).collect();
             let got = ctx
                 .backing
-                .get_external_ranges(&auth, &wanted)
+                .get_external_ranges(&auth, &wanted, opts)
                 .await
                 .map_err(|e| target_error(first, &uri, e))?
                 .ok_or_else(|| missing_target(first, &uri))?;
@@ -884,14 +870,19 @@ pub(crate) async fn get_external_ranges_via<T: VirtualParts + ?Sized>(
     this: &T,
     uri: &AuthorizedUri,
     ranges: &[ByteRange],
+    opts: GetOptions<'_>,
 ) -> Result<Option<Vec<Bytes>>, Error> {
     let ctx = this.ctx();
     let auth = ctx.authorize_arc(Arc::clone(uri.as_arc()))?;
-    let cap = ctx.cap(&GetOptions::default());
+    let cap = ctx.cap(&opts);
     for r in ranges {
         check_cap(uri.as_str(), r.len(), cap)?;
     }
-    match ctx.backing.get_external_ranges(&auth, ranges).await? {
+    let opts = GetOptions {
+        range: None,
+        ..opts.with_max_bytes(cap)
+    };
+    match ctx.backing.get_external_ranges(&auth, ranges, opts).await? {
         None => Ok(None),
         Some(got) => check_batch(uri.as_str(), got, ranges).map(Some),
     }
@@ -915,8 +906,8 @@ pub enum Unresolved {
 /// ```
 /// use std::future::{self, Future};
 /// use zarr_virtual::{
-///     ChunkLocation, ChunkResolver, EndpointPolicy, Error, GetOptions, MaybeSend, MemoryStore,
-///     ReadLimits, Store, Unresolved, VirtualStore,
+///     ChunkLocation, ChunkResolver, Error, GetOptions, MaybeSend, MemoryStore,
+///     Store, Unresolved, VirtualStore,
 /// };
 ///
 /// struct Renamer;
@@ -934,13 +925,9 @@ pub enum Unresolved {
 /// let mut inner = MemoryStore::new();
 /// inner.insert("blob", b"payload".to_vec());
 /// inner.insert("zarr.json", b"{}".to_vec());
-/// let store = VirtualStore::new(
-///     inner,
-///     Renamer,
-///     Unresolved::PassThrough,
-///     EndpointPolicy::default(),
-///     ReadLimits::default(),
-/// );
+/// let store = VirtualStore::builder(inner, Renamer)
+///     .unresolved(Unresolved::PassThrough)
+///     .build();
 /// let got = store.get("a/0", GetOptions::default()).await?.unwrap();
 /// assert_eq!(&got.bytes[..], b"payload");
 /// assert!(store.get("zarr.json", GetOptions::default()).await?.is_some());
@@ -965,23 +952,52 @@ impl<S, R> std::fmt::Debug for VirtualStore<S, R> {
     }
 }
 
+/// Configuration for a [`VirtualStore`]. Start with [`VirtualStore::builder`].
+#[must_use]
+pub struct VirtualStoreBuilder<S, R>(VirtualStore<S, R>);
+
+impl<S, R> std::fmt::Debug for VirtualStoreBuilder<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("VirtualStoreBuilder").field(&self.0).finish()
+    }
+}
+
+impl<S, R> VirtualStoreBuilder<S, R> {
+    /// Choose how unknown keys are handled (default [`Unresolved::Missing`]).
+    pub fn unresolved(mut self, mode: Unresolved) -> Self {
+        self.0.unresolved = mode;
+        self
+    }
+
+    /// Set the endpoint policy for external targets.
+    pub fn endpoints(mut self, policy: EndpointPolicy) -> Self {
+        self.0.policy = policy;
+        self
+    }
+
+    /// Set per-read limits.
+    pub fn limits(mut self, limits: ReadLimits) -> Self {
+        self.0.limits = limits;
+        self
+    }
+
+    /// Finish configuring the store.
+    pub fn build(self) -> VirtualStore<S, R> {
+        self.0
+    }
+}
+
 impl<S, R> VirtualStore<S, R> {
-    /// Wrap `inner` with `resolver`. Unknown keys follow `unresolved`; external targets must
-    /// pass `policy` under `inner`'s [`Origin`]; every read obeys `limits`.
-    pub fn new(
-        inner: S,
-        resolver: R,
-        unresolved: Unresolved,
-        policy: EndpointPolicy,
-        limits: ReadLimits,
-    ) -> Self {
-        Self {
+    /// Wrap `inner` with `resolver` using default endpoint policy and read limits.
+    /// Unknown keys are holes unless [`VirtualStoreBuilder::unresolved`] selects pass-through.
+    pub fn builder(inner: S, resolver: R) -> VirtualStoreBuilder<S, R> {
+        VirtualStoreBuilder(Self {
             inner,
             resolver,
-            unresolved,
-            policy,
-            limits,
-        }
+            unresolved: Unresolved::Missing,
+            policy: EndpointPolicy::default(),
+            limits: ReadLimits::default(),
+        })
     }
 
     /// The backing store.
@@ -1132,8 +1148,9 @@ impl<S: Store, R: ChunkResolver> Store for VirtualStore<S, R> {
         &'a self,
         uri: &'a AuthorizedUri,
         ranges: &'a [ByteRange],
+        opts: GetOptions<'a>,
     ) -> impl Future<Output = Result<Option<Vec<Bytes>>, Error>> + MaybeSend {
-        get_external_ranges_via(self, uri, ranges)
+        get_external_ranges_via(self, uri, ranges, opts)
     }
 }
 

@@ -57,29 +57,36 @@ pub enum ChunkKeyEncoding {
 impl ChunkKeyEncoding {
     /// Store key (relative to the array path) for chunk `index`.
     pub fn key(&self, index: &[u64]) -> String {
-        let join = |sep: char| {
-            index
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(&sep.to_string())
+        self.key_at("", index.iter().copied())
+    }
+
+    pub(crate) fn key_at(&self, path: &str, index: impl ExactSizeIterator<Item = u64>) -> String {
+        use std::fmt::Write;
+
+        let separator = match *self {
+            Self::Default { separator } | Self::V2 { separator } => separator,
         };
-        match *self {
-            Self::Default { separator } => {
-                if index.is_empty() {
-                    "c".to_string()
-                } else {
-                    format!("c{separator}{}", join(separator))
-                }
-            }
-            Self::V2 { separator } => {
-                if index.is_empty() {
-                    "0".to_string()
-                } else {
-                    join(separator)
-                }
-            }
+        // Reserve space for the path, optional "c", separators and up to 20 digits per axis.
+        let mut key =
+            String::with_capacity(path.len() + 2 + index.len() * (20 + separator.len_utf8()));
+        if !path.is_empty() {
+            key.push_str(path);
+            key.push('/');
         }
+        let default = matches!(self, Self::Default { .. });
+        if default {
+            key.push('c');
+        } else if index.len() == 0 {
+            key.push('0');
+        }
+        for (axis, coord) in index.enumerate() {
+            if default || axis != 0 {
+                key.push(separator);
+            }
+            // Formatting a u64 into a String is infallible.
+            let _ = write!(key, "{coord}");
+        }
+        key
     }
 }
 

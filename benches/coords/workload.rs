@@ -27,7 +27,7 @@ pub(crate) fn compare(mut measure: impl FnMut(&str, &mut dyn FnMut())) {
         .parse(&manifest)
         .unwrap();
     let hierarchy = block_on(store.open_hierarchy()).unwrap();
-    let array = hierarchy.array_ref("a").unwrap();
+    let array = hierarchy.array("a").unwrap();
     let index = store.coordinate_index(array).unwrap();
     let mut single = Vec::with_capacity(COUNT);
     let mut batch = Vec::with_capacity(COUNT);

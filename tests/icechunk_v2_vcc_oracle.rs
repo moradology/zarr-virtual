@@ -72,7 +72,7 @@ impl FakeStore {
 
 fn slice_bytes(b: &Bytes, range: Option<GetRange>) -> Bytes {
     match range {
-        Some(GetRange::Bounded(r)) => b.slice(r.offset() as usize..r.end() as usize),
+        Some(GetRange::Bounded(r)) => b.slice(r.start() as usize..r.end() as usize),
         Some(GetRange::Suffix(n)) => b.slice(b.len().saturating_sub(n as usize)..),
         None => b.clone(),
     }

@@ -454,7 +454,7 @@ fn get_external_reauthorizes_capabilities_minted_by_a_more_permissive_policy() {
     for uri in [&private, &local] {
         let err = run(ks.get_external(uri, GetOptions::default())).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Forbidden, "{uri}");
-        let err = run(ks.get_external_ranges(uri, &[br(0, 2)])).unwrap_err();
+        let err = run(ks.get_external_ranges(uri, &[br(0, 2)], GetOptions::default())).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Forbidden, "{uri}");
     }
     assert_eq!(ks.inner().call_count(), 0);
@@ -470,7 +470,8 @@ fn get_external_reauthorizes_capabilities_minted_by_a_more_permissive_policy() {
     let got = run(ks.get_external(&private, opts)).unwrap().unwrap();
     assert_eq!(&got.bytes[..], b"sec");
     assert_eq!(
-        run(ks.get_external_ranges(&private, &[br(0, 2), br(4, 2)])).unwrap(),
+        run(ks.get_external_ranges(&private, &[br(0, 2), br(4, 2)], GetOptions::default()))
+            .unwrap(),
         Some(vec![Bytes::from_static(b"se"), Bytes::from_static(b"et")])
     );
     let err = run(ks.get_external(&private, GetOptions::default())).unwrap_err();
@@ -770,7 +771,7 @@ fn coordinate_index_matches_checked_keys() {
         )
         .unwrap();
         let hierarchy = run(store.open_hierarchy()).unwrap();
-        let array = hierarchy.array_ref(prefix).unwrap();
+        let array = hierarchy.array(prefix).unwrap();
         let index = store.coordinate_index::<N>(array).unwrap();
         let coords = [last, [7; N], [0; N], [2; N], [1; N], [3; N], [4; N], last];
         let mut out = Vec::new();
@@ -827,7 +828,7 @@ fn float64_fill_roundtrip() {
         .unwrap();
         let store = parse(MemoryStore::new(), "refs.json", &manifest).unwrap();
         let hierarchy = run(store.open_hierarchy()).unwrap();
-        assert_fill_bits(hierarchy.array("").unwrap(), fill);
+        assert_fill_bits(hierarchy.array("").unwrap().meta(), fill);
         let bytes = get(&store, ".zarray").unwrap().unwrap();
         assert_fill_bits(&crate::ArrayMeta::from_v2(&bytes, None).unwrap(), fill);
     }

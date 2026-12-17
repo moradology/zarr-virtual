@@ -13,7 +13,7 @@
 
 use zarr_virtual::{
     ChunkLocation, ChunkResolver, EndpointPolicy, KerchunkStore, MemoryStore, Origin,
-    resolve_target_uri,
+    kerchunk::resolve_target_uri,
 };
 
 /// Pinned RFC 3986 §5.2 vectors verified against Python 3.9.6 `urllib.parse.urljoin`.

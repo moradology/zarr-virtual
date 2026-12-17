@@ -161,7 +161,8 @@ fn check(tree: &Tree, version: ZarrVersion) {
                 assert_eq!(json!(h.group(path).unwrap().attributes), node.attrs);
                 continue;
             };
-            let meta = h.array(path).unwrap();
+            let array = h.array(path).unwrap();
+            let meta = array.meta();
             assert_eq!(meta, &arrays[path.as_str()]);
             assert_eq!(meta.shape, a.shape);
             assert_eq!(meta.chunk_shape, a.chunks);
@@ -184,8 +185,14 @@ fn check(tree: &Tree, version: ZarrVersion) {
                 (false, false) => parts.join(if a.slash { "/" } else { "." }),
             };
             assert_eq!(meta.chunk_key.key(&index), expected);
-            if !a.shape.contains(&0) {
-                let coords: Vec<_> = index.iter().map(|&i| i as usize).collect();
+            let coords: Vec<_> = index.iter().map(|&i| i as usize).collect();
+            if a.shape.contains(&0) {
+                assert!(array.chunk_key(&coords).is_err());
+            } else {
+                assert_eq!(
+                    array.chunk_key(&coords).unwrap(),
+                    format!("{path}/{expected}")
+                );
                 assert_eq!(
                     h.chunk_key(path, &coords).unwrap(),
                     format!("{path}/{expected}")

@@ -487,15 +487,7 @@ impl ZarrHierarchy {
 
     /// If the store is a bare root array, its metadata.
     pub fn root_array(&self) -> Option<&ArrayMeta> {
-        self.array("")
-    }
-
-    /// Look up an array by path (`""` for a root array).
-    pub fn array(&self, path: &str) -> Option<&ArrayMeta> {
-        match self.node(path) {
-            Some(ZarrNode::Array(meta)) => Some(meta),
-            _ => None,
-        }
+        self.array("").map(|a| a.meta())
     }
 
     /// Look up a group by path (`""` for the root group).
@@ -537,14 +529,14 @@ impl ZarrHierarchy {
     /// # }).unwrap();
     /// ```
     pub fn chunk_key(&self, path: &str, coords: &[usize]) -> Result<String, Error> {
-        let array = self.array_ref(path).ok_or_else(|| {
+        let array = self.array(path).ok_or_else(|| {
             Error::invalid_input(format!("no array at path {:?}", normalize_path(path)))
         })?;
         array.chunk_key(coords)
     }
 
     /// Borrow an array together with its normalized path.
-    pub fn array_ref(&self, path: &str) -> Option<ArrayRef<'_>> {
+    pub fn array(&self, path: &str) -> Option<ArrayRef<'_>> {
         let (path, node) = self.nodes.get_key_value(normalize_path(path))?;
         match node {
             ZarrNode::Array(meta) => Some(ArrayRef {
@@ -553,6 +545,11 @@ impl ZarrHierarchy {
             }),
             ZarrNode::Group(_) => None,
         }
+    }
+
+    /// Alias for [`Self::array`].
+    pub fn array_ref(&self, path: &str) -> Option<ArrayRef<'_>> {
+        self.array(path)
     }
 
     /// Paths of every array in the hierarchy, in sorted order.
@@ -566,7 +563,7 @@ impl ZarrHierarchy {
 
 /// A borrowed array node: its path plus [`ArrayMeta`] (which it derefs to).
 ///
-/// Obtained from [`ZarrHierarchy::arrays`].
+/// Obtained from [`ZarrHierarchy::array`] or [`ZarrHierarchy::arrays`].
 #[derive(Debug, Clone, Copy)]
 pub struct ArrayRef<'a> {
     path: &'a str,
@@ -596,13 +593,14 @@ impl<'a> ArrayRef<'a> {
     /// `coords[i]` is not below the chunk-grid size `ceil(shape[i] / chunk_shape[i])`.
     pub fn chunk_key(&self, coords: &[usize]) -> Result<String, Error> {
         self.validate_rank(coords.len())?;
-        let index: Vec<_> = coords.iter().map(|&c| c as u64).collect();
-        self.validate_bounds(&index)?;
-        Ok(self.key_unchecked(&index))
+        let index = coords.iter().map(|&c| c as u64);
+        self.validate_bounds(index.clone())?;
+        Ok(self.meta.chunk_key.key_at(self.path, index))
     }
 
+    #[cfg(feature = "icechunk")]
     pub(crate) fn key_unchecked(&self, index: &[u64]) -> String {
-        join_path(self.path, &self.meta.chunk_key.key(index))
+        self.meta.chunk_key.key_at(self.path, index.iter().copied())
     }
 
     pub(crate) fn validate_rank(&self, rank: usize) -> Result<(), Error> {
@@ -618,14 +616,14 @@ impl<'a> ArrayRef<'a> {
         Ok(())
     }
 
-    pub(crate) fn validate_bounds(&self, coords: &[u64]) -> Result<(), Error> {
+    pub(crate) fn validate_bounds(
+        &self,
+        coords: impl ExactSizeIterator<Item = u64>,
+    ) -> Result<(), Error> {
         debug_assert_eq!(coords.len(), self.rank());
         let meta = self.meta;
-        for (axis, ((&c, &dim), &chunk)) in coords
-            .iter()
-            .zip(&meta.shape)
-            .zip(&meta.chunk_shape)
-            .enumerate()
+        for (axis, ((c, &dim), &chunk)) in
+            coords.zip(&meta.shape).zip(&meta.chunk_shape).enumerate()
         {
             // `chunk_shape` entries are validated positive at parse time.
             let grid = dim.div_ceil(chunk);
